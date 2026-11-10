@@ -15,6 +15,7 @@ import sys
 import tempfile
 
 from themes import THEME_NAMES, THEMES
+from portable_common import PORTABLE_DATA_DIR_NAME, PORTABLE_MARKER_FILE
 
 # Display-name fixups for the single words that title-casing gets wrong.
 _THEME_NAME_OVERRIDES = {
@@ -40,9 +41,9 @@ def _theme_display_name(slug: str) -> str:
 # every per-copy behavior scoped to it: the update asset the updater looks
 # for, the autostart Run value's name and whether the single-instance lock
 # lives beside the data or in the machine's temp dir. The marker file binds
-# the decision to what actually shipped, not to a build flag.
-PORTABLE_MARKER_FILE = "portable.flag"
-PORTABLE_DATA_DIR_NAME = "Data"
+# the decision to what actually shipped, not to a build flag. Its name and
+# the Data folder name live in portable_common: the Qt-free updater module
+# must not import this one, so the constants belong to the leaf.
 
 
 def _installed_data_home(app_name: str) -> Path:

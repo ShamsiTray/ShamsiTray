@@ -528,10 +528,10 @@ def test_file_sha256_matches_hashlib(tmp_path):
     assert file_sha256(tmp_path / "missing.bin") is None
 
 
-# --- installer download ----------------------------------------------------------
+# --- update download ----------------------------------------------------------
 
 
-def test_download_installer_streams_and_verifies(http_server, checker, qtbot, tmp_path):
+def test_download_update_streams_and_verifies(http_server, checker, qtbot, tmp_path):
     handler, base = http_server
     payload = b"A" * 70000 + b"B" * 30000  # 100 KB: several readyRead chunks
     handler.routes["/installer.exe"] = (200, {}, payload)
@@ -541,11 +541,11 @@ def test_download_installer_streams_and_verifies(http_server, checker, qtbot, tm
     checker.download_progress.connect(lambda r, t: progress.append((r, t)))
     checker.download_failed.connect(lambda reason: failed.append(reason))
 
-    with qtbot.waitSignal(checker.installer_downloaded, timeout=15000) as blocker:
-        checker.download_installer(f"{base}/installer.exe", destination,
+    with qtbot.waitSignal(checker.update_downloaded, timeout=15000) as blocker:
+        checker.download_update(f"{base}/installer.exe", destination,
                                    hashlib.sha256(payload).hexdigest())
 
-    assert blocker.args == [str(destination)]
+    assert blocker.args == [str(destination), ""]
     assert destination.read_bytes() == payload          # byte-exact
     assert not destination.with_name(destination.name + ".part").exists()
     assert failed == []
@@ -560,8 +560,8 @@ def test_download_progress_reports_totals(http_server, checker, qtbot, tmp_path)
 
     progress = []
     checker.download_progress.connect(lambda r, t: progress.append((r, t)))
-    with qtbot.waitSignal(checker.installer_downloaded, timeout=15000):
-        checker.download_installer(f"{base}/installer.exe", destination, "")
+    with qtbot.waitSignal(checker.update_downloaded, timeout=15000):
+        checker.download_update(f"{base}/installer.exe", destination, "")
 
     received, total = progress[-1]
     assert received == len(payload)
@@ -576,12 +576,12 @@ def test_download_sha_mismatch_discards_file(http_server, checker, qtbot, tmp_pa
 
     failed, downloaded = [], []
     checker.download_failed.connect(lambda reason: failed.append(reason))
-    checker.installer_downloaded.connect(lambda path: downloaded.append(path))
+    checker.update_downloaded.connect(lambda path, ver: downloaded.append(path))
 
-    checker.download_installer(f"{base}/installer.exe", destination, "00" * 32)
+    checker.download_update(f"{base}/installer.exe", destination, "00" * 32)
     qtbot.waitUntil(lambda: bool(failed), timeout=15000)
 
-    assert failed == ["Downloaded installer failed the sha256 check; it was not saved."]
+    assert failed == ["Downloaded update failed the sha256 check; it was not saved."]
     assert downloaded == []
     assert not destination.exists()                     # never saved
     assert not destination.with_name(destination.name + ".part").exists()
@@ -596,7 +596,7 @@ def test_download_truncated_body_fails_and_cleans_part(http_server, checker, qtb
 
     failed = []
     checker.download_failed.connect(lambda reason: failed.append(reason))
-    checker.download_installer(f"{base}/installer.exe", destination,
+    checker.download_update(f"{base}/installer.exe", destination,
                                hashlib.sha256(payload).hexdigest())
     qtbot.waitUntil(lambda: bool(failed), timeout=15000)
 
@@ -637,7 +637,7 @@ def test_cancel_download_aborts_and_cleans_up(http_server, checker, qtbot, tmp_p
         failed = []
         checker.download_failed.connect(lambda reason: failed.append(reason))
 
-        checker.download_installer(f"http://127.0.0.1:{server2.server_address[1]}/exe",
+        checker.download_update(f"http://127.0.0.1:{server2.server_address[1]}/exe",
                                    destination, "")
         assert gate.wait(timeout=5), "server never saw the request"
         checker.cancel_download()
@@ -652,7 +652,7 @@ def test_cancel_download_aborts_and_cleans_up(http_server, checker, qtbot, tmp_p
 
 
 def test_download_ignored_while_another_is_in_progress(checker, tmp_path):
-    """UPD-7: a second download_installer call must fail fast (False, and NO
+    """UPD-7: a second download_update call must fail fast (False, and NO
     signal) instead of overwriting the shared reply/hasher state of the
     running one. Emitting download_failed here used to close the live
     download dialog and show "download failed" while the first transfer was
@@ -660,7 +660,7 @@ def test_download_ignored_while_another_is_in_progress(checker, tmp_path):
     failed = []
     checker.download_failed.connect(lambda reason: failed.append(reason))
     checker._download_reply = object()  # simulate an in-flight download
-    started = checker.download_installer("http://127.0.0.1:9/x.exe", tmp_path / "out.exe", "")
+    started = checker.download_update("http://127.0.0.1:9/x.exe", tmp_path / "out.exe", "")
     assert started is False
     assert failed == []  # the running download's dialog must stay untouched
     assert not (tmp_path / "out.exe").exists()
@@ -677,7 +677,7 @@ def test_unwritable_destination_fails_fast(checker, tmp_path):
     destination = blocked / "sub" / "installer.exe"  # parent is a file
     failed = []
     checker.download_failed.connect(lambda reason: failed.append(reason))
-    checker.download_installer("http://127.0.0.1:9/installer.exe", destination, "")
+    checker.download_update("http://127.0.0.1:9/installer.exe", destination, "")
     assert failed  # emitted synchronously, no network attempt
 
 

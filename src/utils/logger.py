@@ -30,18 +30,21 @@ def _get_shared_handlers(formatter: logging.Formatter) -> list:
     global _shared_handlers
     if not _shared_handlers:
         # Rotating file handler: keeps the log size bounded (1 MB x 3 backups).
-        try:
-            if APP_CONFIG.ensure_user_data_dirs():
-                file_handler = RotatingFileHandler(
-                    APP_CONFIG.LOG_FILE_PATH,
-                    maxBytes=1_000_000,
-                    backupCount=3,
-                    encoding='utf-8')
-                file_handler.setFormatter(formatter)
-                _shared_handlers.append(file_handler)
-        except OSError:
-            # No writable user-data dir: degrade to console-only logging.
-            pass
+        # Built with delay=True and WITHOUT ensuring the user-data dirs here:
+        # the boot self-heal of an interrupted portable update runs BEFORE any
+        # store pre-creation, and an eager dir creation at import time would
+        # leave the interrupted state unrepairable (the store-restore rename
+        # only observes Data MISSING). The dirs exist before the first record
+        # on every real surface: main() ensures them right after the heal, and
+        # the test suite's redirect fixture makes its own per test.
+        file_handler = RotatingFileHandler(
+            APP_CONFIG.LOG_FILE_PATH,
+            maxBytes=1_000_000,
+            backupCount=3,
+            encoding='utf-8',
+            delay=True)
+        file_handler.setFormatter(formatter)
+        _shared_handlers.append(file_handler)
         if sys.stderr is not None:
             console_handler = logging.StreamHandler()
             console_handler.setFormatter(formatter)

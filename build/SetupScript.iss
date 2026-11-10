@@ -3,6 +3,15 @@
 #define MyAppPublisher "ShamsiTray"
 #define MyAppExeName   "ShamsiTray.exe"
 
+; Compile-time purity check: the source folder packages into {app} as-is, so a
+; portable.flag inside it would make an installed copy resolve as the portable
+; flavor (config.py IS_PORTABLE_BUILD). The packager (build/package_portable.py)
+; creates its marker in a staging copy precisely so this folder stays clean.
+#if FileExists(AddBackslash(SourcePath) + "..\output\ShamsiTray\portable.flag")
+#error portable.flag sits in output\ShamsiTray - the installer must not package it. Repackage the app tree via build/package_portable.py, which writes the marker into a staging copy instead.
+#endif
+
+
 [Setup]
 ; • basic metadata
 AppId={{0A346829-B64E-488A-84B0-9D4D97BDBE84}

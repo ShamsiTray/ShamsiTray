@@ -15,6 +15,7 @@ import sys
 import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, Optional
+from urllib.parse import urlparse
 
 import jdatetime
 from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer, QUrl, Qt
@@ -23,6 +24,7 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 from config import APP_CONFIG
 from core.event_service import EventService
+from core import portable_update
 from ui.windows.calendar_window import PersianCalendarWidget
 from ui.windows.converter_window import DateConverterWindow
 from ui.windows.date_distance_window import DateDistanceWindow
@@ -450,7 +452,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         self.update_checker.round_finished.connect(self._on_round_finished)
         self.update_checker.check_concluded.connect(self._on_check_concluded)
         self.update_checker.download_progress.connect(self._on_download_progress)
-        self.update_checker.installer_downloaded.connect(self._on_installer_downloaded)
+        self.update_checker.update_downloaded.connect(self._on_update_downloaded)
         self.update_checker.download_failed.connect(self._on_download_failed)
         QTimer.singleShot(30000, self._auto_check_updates)
         # Re-arm the auto check hourly. The method still enforces the enabled
@@ -517,7 +519,7 @@ class SystemTrayIcon(QSystemTrayIcon):
                 f"{self._auto_check_retries}/{AUTO_CHECK_MAX_RETRIES} in {AUTO_CHECK_RETRY_DELAY_MS // 60000} minutes.")
             QTimer.singleShot(AUTO_CHECK_RETRY_DELAY_MS, self._auto_check_updates)
 
-    def _on_app_update_available(self, version: str, installer_url: str, sha256: str):
+    def _on_app_update_available(self, version: str, asset_url: str, sha256: str):
         if not self._manual_update_check:
             ignored = self.settings.value(APP_CONFIG.IGNORED_UPDATE_VERSION_SETTING_KEY, None)
             if not should_notify(version, ignored):
@@ -546,7 +548,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         # The payload rides the controller and the slot is its own bound
         # method - the receiver-aware deferral shape
         # (CalendarDayCell._emit_after_menu_close documents the rule).
-        self._popup_payload = (version, installer_url, sha256)
+        self._popup_payload = (version, asset_url, sha256)
         self._popup_timer = QTimer(self)
         self._popup_timer.setSingleShot(True)
         self._popup_timer.timeout.connect(self._show_deferred_update_popup)
@@ -564,11 +566,11 @@ class SystemTrayIcon(QSystemTrayIcon):
         return QApplication.screenAt(geometry.center())
 
     def _show_deferred_update_popup(self):
-        version, installer_url, sha256 = self._popup_payload
+        version, asset_url, sha256 = self._popup_payload
         self._popup_payload = None
-        self._show_update_popup(version, installer_url, sha256)
+        self._show_update_popup(version, asset_url, sha256)
 
-    def _show_update_popup(self, version: str, installer_url: str, sha256: str):
+    def _show_update_popup(self, version: str, asset_url: str, sha256: str):
         """Present the release as a tray-owned three-way ask (download /
         ignore / remind later), built by hand so a manual round landing
         mid-popup can raise it instead of stacking a second window.
@@ -576,7 +578,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         The popup outranks the round notices: an open update-check notice is
         dismissed before the ask appears, and the re-entrancy guard answers
         any second arrival while one is up. The chosen download begins the
-        verified installer download; the chose-ignore persists the version so
+        verified asset download; the chose-ignore persists the version so
         automatic checks stop announcing it; remind-later only closes.
         """
         self._update_popup_pending = False
@@ -620,18 +622,18 @@ class SystemTrayIcon(QSystemTrayIcon):
             self._update_dialog_open = False
             self._active_update_popup = None
         if choice == "دانلود":
-            self._download_update(version, installer_url, sha256)
+            self._download_update(version, asset_url, sha256)
         elif choice == "نادیده گرفتن":
             self.settings.setValue(APP_CONFIG.IGNORED_UPDATE_VERSION_SETTING_KEY, version)
             logger.info(f"Update to {version} will no longer be announced automatically.")
 
-    def _download_update(self, version: str, installer_url: str, sha256: str):
-        """Start the verified installer download for a release, or land on an
+    def _download_update(self, version: str, asset_url: str, sha256: str):
+        """Start the verified update download for a release, or land on an
         existing copy of it.
 
         A request arriving while another download runs is refused before any
         dialog is built: the live card owns the real progress and a second
-        one would sit frozen. A previous installer in Downloads whose digest
+        one would sit frozen. A previous asset in Downloads whose digest
         still matches the release is reused as-is; otherwise the progress
         card (narrowed and centered from one screen decision on the tray's
         screen) opens and the download streams to Downloads - falling back to
@@ -644,16 +646,21 @@ class SystemTrayIcon(QSystemTrayIcon):
         if self.update_checker.is_downloading():
             logger.warning("Download request ignored: a download is already in progress.")
             return
+        # The download lands under the asset's own release name (the shape the
+        # offer URL already carries), so a reused copy is the file GitHub
+        # shipped - same name, verified digest - never a renamed stand-in.
         downloads_dir = Path.home() / 'Downloads'
-        destination = (downloads_dir if downloads_dir.exists() else APP_CONFIG.USER_DATA_DIR) / f"ShamsiTraySetup-{version}.exe"
-        # Reuse an already-downloaded installer when its digest matches the
+        destination = (downloads_dir if downloads_dir.exists()
+                       else APP_CONFIG.USER_DATA_DIR) / Path(
+                       urlparse(asset_url).path).name
+        # Reuse an already-downloaded asset when its digest matches the
         # release. Without a digest there is nothing to verify against, so the
         # safe path is a fresh download.
         if sha256 and destination.exists():
             existing_digest = file_sha256(destination)
             if existing_digest is not None and existing_digest.lower() == sha256.lower():
-                logger.info(f"Installer for {version} already downloaded and verified: {destination}")
-                self._on_installer_downloaded(str(destination))
+                logger.info(f"Update for {version} already downloaded and verified: {destination}")
+                self._on_update_downloaded(str(destination), version)
                 return
         # Same ruler as the popup above: no owner window, so the progress card
         # decides its own geometry - centered on the tray's screen, never
@@ -674,11 +681,11 @@ class SystemTrayIcon(QSystemTrayIcon):
         self._download_dialog = dialog
         dialog.show()
         logger.info(f"Downloading update {version} to {destination}")
-        if not self.update_checker.download_installer(installer_url, destination, sha256):
+        if not self.update_checker.download_update(asset_url, destination, sha256, version):
             # Defense in depth: the dialog opened here has no download behind it
             # and would freeze on screen if the guard ever races, so it is never
             # left orphaned.
-            logger.warning("Installer download request rejected; a download is already in progress.")
+            logger.warning("Update download request rejected; a download is already in progress.")
             self._close_download_dialog()
 
     def _on_download_progress(self, received: int, total: int):
@@ -699,14 +706,20 @@ class SystemTrayIcon(QSystemTrayIcon):
             # pin_dialog_wrappers keeps for the teardown sweep.
             dialog.deleteLater()
 
-    def _on_installer_downloaded(self, path: str):
-        """Close the progress card and ask whether to run the installer now.
+    def _on_update_downloaded(self, path: str, version: str):
+        """Close the progress card and hand the verified file to its flavor.
 
-        The downloaded file is never executed without the user's consent;
-        declining leaves the verified installer where it stands (logged), so
-        a later run is still possible.
+        An installed copy asks before running the installer, and the
+        installer is never executed without the user's consent; declining
+        leaves the verified file where it stands (logged), so a later run is
+        still possible. A portable copy never takes the installer path at
+        all - the zip opened as an "installer" is just a viewer over an
+        archive - and offers the updater staging instead.
         """
         self._close_download_dialog()
+        if APP_CONFIG.IS_PORTABLE_BUILD:
+            self._offer_portable_apply(path, version)
+            return
         # The installer is never run unless the user asks for it here.
         run_requested = ConfirmDialog.ask(
             None, "دانلود کامل شد", "نصب‌کننده اجرا شود؟",
@@ -718,6 +731,39 @@ class SystemTrayIcon(QSystemTrayIcon):
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
         else:
             logger.info(f"Installer saved to {path}")
+
+    def _offer_portable_apply(self, zip_path: str, version: str):
+        """The portable half of a verified download: user ask, stage, launch,
+        quit - in that order, and only that far.
+
+        The ask names the version so a declined apply is an informed no; the
+        zip stays where the download left it and a later offer re-verifies it
+        by digest. Staging failures (missing updater exe, locked temp copy,
+        record write, launch refusal) surface here and the app STAYS
+        running: quitting is step four, after the OS accepted the launch -
+        from then on the updater owns the swap and this process only dies.
+        """
+        apply_requested = ConfirmDialog.ask(
+            None, "دانلود کامل شد", f"بروزرسانی به نسخه {version} اعمال شود؟",
+            glyph=APP_CONFIG.FAS.FA_ARROWS_ROTATE, danger=False,
+            confirm_text="اعمال", cancel_text="بعداً",
+            screen=self._tray_screen())
+        if not apply_requested:
+            logger.info(f"Update zip kept at {zip_path} for a later apply.")
+            return
+        try:
+            portable_update.stage_and_launch(
+                Path(APP_CONFIG.APP_DIR), Path(zip_path), version)
+        except portable_update.PortableApplyError as e:
+            logger.error(f"Portable update apply refused: {e}")
+            ConfirmDialog.notify(
+                None, "بروزرسانی", "بروزرسانی اعمال نشد.",
+                detail=str(e), danger=True,
+                glyph=APP_CONFIG.FAS.FA_CIRCLE_EXCLAMATION,
+                screen=self._tray_screen())
+            return
+        logger.info("Update staged and updater launched; quitting this copy.")
+        QApplication.quit()
 
     def _on_download_failed(self, reason: str):
         """Close the progress card and report a failed download - silently
@@ -737,7 +783,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         ConfirmDialog.notify(
             None, "دانلود بروزرسانی",
             "دانلود بروزرسانی ناموفق بود.",
-            detail="می‌توانید نصب‌کننده را به‌صورت دستی از صفحه Releases دریافت کنید.",
+            detail="می‌توانید فایل بروزرسانی را به‌صورت دستی از صفحه Releases دریافت کنید.",
             danger=True, glyph=APP_CONFIG.FAS.FA_CIRCLE_EXCLAMATION,
             screen=self._tray_screen())
 

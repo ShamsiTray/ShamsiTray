@@ -73,11 +73,39 @@ def no_stray_network_checks(monkeypatch):
     monkeypatch.setattr(controller.QTimer, "singleShot", guarded_single_shot)
 
 
+@pytest.fixture(autouse=True)
+def redirect_shared_log_handlers(tmp_path, monkeypatch):
+    """The suite's own log writes land in a per-test file, never the real one.
+
+    The shared log handlers are process-wide and built once at the first
+    record; without this redirect every test echoed its boot noise into the
+    developer's real rotating log. The redirect sits on the handler CLASS, not
+    on APP_CONFIG: config's import-resolved path family stays pristine for the
+    invariants that read it, and the one handler that opens a file opens it
+    under this test's tmp sink instead. user_data tests share the same sink
+    layout as their family's logs dir, so content assertions keep reading
+    APP_CONFIG.LOG_FILE_PATH as they always did.
+    """
+    import utils.logger as logger_module
+
+    logs_dir = tmp_path / "appdata" / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    sink = str(logs_dir / "shamsitray.log")
+    real_handler_cls = logger_module.RotatingFileHandler
+
+    def redirected_handler(path, *args, **kwargs):
+        return real_handler_cls(sink, *args, **kwargs)
+
+    monkeypatch.setattr(logger_module, "RotatingFileHandler", redirected_handler)
+    monkeypatch.setattr(logger_module, "_shared_handlers", [])
+
+
 @pytest.fixture
 def user_data(tmp_path, monkeypatch):
     """Redirect every per-user data path to a fresh temp directory."""
     data_dir = tmp_path / "appdata"
     logs_dir = data_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(APP_CONFIG, "USER_DATA_DIR", data_dir)
     monkeypatch.setattr(APP_CONFIG, "USER_LOG_DIR", logs_dir)
     monkeypatch.setattr(APP_CONFIG, "LOG_FILE_PATH", logs_dir / "shamsitray.log")

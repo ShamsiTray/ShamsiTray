@@ -15,6 +15,7 @@ from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 from config import APP_CONFIG
+from portable_common import ALREADY_RUNNING_EXIT, heal_interrupted_update
 from utils.asset_loader import verify_assets, load_fonts
 from utils.json_settings import JsonSettings
 from utils.logger import install_qt_message_handler, setup_logging
@@ -27,6 +28,21 @@ logger = setup_logging(__name__)
 
 def main():
     """Initialize and run the ShamsiTray application."""
+
+    # The portable boot self-heal runs BEFORE anything else: the
+    # interrupted-update repair only observes the user's store ABSENT, so no
+    # data-dir pre-creation may happen ahead of it - the logger's file handler
+    # is delayed (delay=True) precisely so neither its import-time build nor
+    # a first record can create the dirs first. The ensure right behind it is
+    # safe again: the store is repaired (or stayed lost), so pre-creating the
+    # dirs is just what every boot already did.
+    heal = None
+    if APP_CONFIG.IS_PORTABLE_BUILD and APP_CONFIG.APP_DIR:
+        heal = heal_interrupted_update(APP_CONFIG.APP_DIR)
+    APP_CONFIG.ensure_user_data_dirs()
+    if heal is not None and (heal.record_consumed or heal.data_restored
+                             or heal.data_error):
+        logger.info("portable boot heal: %s", heal)
 
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
 
@@ -87,7 +103,6 @@ def main():
     # the machine's temp dir for a portable one (see Config.instance_lock_path),
     # and auto-heals when a crashed process leaves it behind (QLockFile tests
     # staleness itself).
-    APP_CONFIG.ensure_user_data_dirs()
     lock = QLockFile(str(APP_CONFIG.instance_lock_path()))
     # The lock guards the app for its whole runtime, so it must never expire by
     # age: Qt documents that a resource protected indefinitely should always
@@ -112,7 +127,11 @@ def main():
         ConfirmDialog.notify(None, "اجرای برنامه",
                              "یک نسخه دیگر از برنامه در حال اجرا است.",
                              glyph=APP_CONFIG.FAS.FA_CIRCLE_INFO)
-        sys.exit(0)
+        # A distinct code, not 0: the portable updater's launch-confirm
+        # window reads ANY exit as a crashed boot and would roll back a
+        # good update - this one means "another instance already runs the
+        # updated tree" there.
+        sys.exit(ALREADY_RUNNING_EXIT)
 
     settings = JsonSettings()
     migrate_from_registry(settings)
@@ -141,6 +160,26 @@ def main():
                 detail=f"فایل قبلی با نام «{settings.recovery_backup}» در پوشه داده‌های برنامه نگه داشته شد.",
                 glyph=APP_CONFIG.FAS.FA_CIRCLE_INFO)
             logger.warning(f"Settings were reset; the unreadable store is at {settings.recovery_backup!r}.")
+
+    # User-facing half of the portable boot self-heal (the repair itself ran
+    # before ensure_user_data_dirs, above). The .old backup is never deleted
+    # and never renamed by the app - its fate stays with the user.
+    if heal is not None and (heal.data_restored or heal.data_error):
+        if heal.data_restored:
+            ConfirmDialog.notify(
+                None, "بروزرسانی", "داده های شما بازیابی شد.",
+                detail="پوشه ShamsiTray.old نسخه قبلی برنامه را نگه می دارد؛ "
+                       "بعد از بررسی می توانید حذفش کنید.",
+                glyph=APP_CONFIG.FAS.FA_CIRCLE_INFO)
+            logger.info("portable boot heal: Data restored from the backup sibling.")
+        else:
+            logger.warning("portable boot heal: Data restore failed (%s).", heal.data_error)
+            ConfirmDialog.notify(
+                None, "بروزرسانی", "داده های شما در پوشه ShamsiTray.old است.",
+                detail="بروزرسانی وسط جابجایی پوشه داده ها نیمه کاره قطع شده است. "
+                       "برای بازیابی دستی، پوشه Data را از داخل ShamsiTray.old "
+                       "کنار فایل های برنامه منتقل کنید.",
+                danger=True, glyph=APP_CONFIG.FAS.FA_CIRCLE_EXCLAMATION)
 
     tray_icon = SystemTrayIcon(settings=settings)
     tray_icon.show()

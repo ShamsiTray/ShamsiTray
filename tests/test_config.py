@@ -1,5 +1,6 @@
 """Tests for config: paths, settings keys, digit maps, themes and helpers."""
 import logging
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -52,6 +53,10 @@ def test_settings_keys_are_unique():
 
 
 def test_ensure_user_data_dirs_creates_tree(user_data):
+    # The redirect hands user_data tests a pre-made logs dir so the delayed
+    # log file can open; this pin wants the pre-ensure state, so it starts
+    # from exactly that cold tree.
+    shutil.rmtree(APP_CONFIG.USER_LOG_DIR)
     assert not APP_CONFIG.USER_LOG_DIR.exists()
     assert APP_CONFIG.ensure_user_data_dirs() is True
     assert APP_CONFIG.USER_LOG_DIR.is_dir()

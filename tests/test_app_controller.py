@@ -479,7 +479,9 @@ def test_auto_popup_without_holiday_refresh_has_no_extra_line(tray, monkeypatch)
 
 def test_download_update_wires_dialog_and_installer(tray, monkeypatch):
     """The dialog cancel signal must be wired to cancel_download and the
-    installer download must target ShamsiTraySetup-<version>.exe."""
+    download must target the asset's own release name (the offer URL's
+    basename) - a reused copy is the file the release shipped, never a
+    renamed stand-in."""
     canceled_slots = []
 
     class FakeDialog:
@@ -530,13 +532,15 @@ def test_download_update_wires_dialog_and_installer(tray, monkeypatch):
 
     monkeypatch.setattr(tray, "_tray_screen", _counted_screen)
     download_calls = []
-    monkeypatch.setattr(tray.update_checker, "download_installer",
-                        lambda url, dest, sha: download_calls.append((url, dest, sha)) or True)
+    monkeypatch.setattr(tray.update_checker, "download_update",
+                        lambda url, dest, sha, ver:
+                        download_calls.append((url, dest, sha, ver)) or True)
 
-    tray._download_update("1.4.1", "http://x/installer.exe", "sha")
+    tray._download_update("1.4.1", "http://x/ShamsiTraySetup-1.4.1.exe", "sha")
 
     assert len(download_calls) == 1
-    url, dest, sha = download_calls[0]
+    url, dest, sha, ver = download_calls[0]
+    assert ver == "1.4.1"
     assert dest.name == "ShamsiTraySetup-1.4.1.exe"
     # The Downloads dir is missing in this container; the app falls back to
     # the (temp) user-data dir rather than failing.
@@ -574,27 +578,109 @@ def test_download_progress_forwards_to_dialog(tray):
     assert tray._download_dialog.updates == [(25, 100)]
 
 
-def test_installer_downloaded_runs_installer_on_confirm(tray, monkeypatch):
+def test_update_downloaded_runs_installer_on_confirm(tray, monkeypatch):
     monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
                         staticmethod(lambda *a, **k: True))
     opened = []
     monkeypatch.setattr(controller_module.QDesktopServices, "openUrl",
                         staticmethod(lambda url: opened.append(url)))
     tray._download_dialog = None
-    tray._on_installer_downloaded("/tmp/ShamsiTraySetup-9.9.9.exe")
+    tray._on_update_downloaded("/tmp/ShamsiTraySetup-9.9.9.exe", "9.9.9")
     assert len(opened) == 1
     assert opened[0].toString().endswith("ShamsiTraySetup-9.9.9.exe")
     assert tray._download_dialog is None
 
 
-def test_installer_downloaded_deferred_on_decline(tray, monkeypatch):
+def test_update_downloaded_deferred_on_decline(tray, monkeypatch):
     monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
                         staticmethod(lambda *a, **k: False))
     opened = []
     monkeypatch.setattr(controller_module.QDesktopServices, "openUrl",
                         staticmethod(lambda url: opened.append(url)))
-    tray._on_installer_downloaded("/tmp/installer.exe")
+    tray._on_update_downloaded("/tmp/installer.exe", "9.9.9")
     assert opened == []  # installer NOT launched without consent
+
+
+# --- portable flavor: the downloaded zip stages through the updater --------------
+
+
+def test_update_downloaded_portable_stages_and_quits_after_launch(
+        tray, monkeypatch):
+    """The portable fork renames the file to its identity: quit is the LAST
+    step, after stage_and_launch returned - i.e. only once the OS accepted
+    the updater launch. The order here is the whole safety property."""
+    order = []
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", r"D:\ShamsiTrayPortable")
+    monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
+                        staticmethod(lambda *a, **k: True))
+    monkeypatch.setattr(controller_module.portable_update,
+                        "stage_and_launch",
+                        lambda app_dir, zip_path, version: order.append(
+                            ("stage", str(app_dir), str(zip_path), version)))
+    monkeypatch.setattr(controller_module.QApplication, "quit",
+                        staticmethod(lambda: order.append("quit")))
+    tray._on_update_downloaded(
+        r"C:\Downloads\ShamsiTrayPortable-9.9.9.zip", "9.9.9")
+
+    assert order == [("stage", r"D:\ShamsiTrayPortable",
+                      r"C:\Downloads\ShamsiTrayPortable-9.9.9.zip", "9.9.9"),
+                     "quit"]
+
+
+def test_update_downloaded_portable_decline_never_stages(tray, monkeypatch):
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", r"D:\ShamsiTrayPortable")
+    monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
+                        staticmethod(lambda *a, **k: False))
+
+    def must_not_stage(*a, **k):
+        raise AssertionError("a declined apply must never stage anything")
+
+    monkeypatch.setattr(controller_module.portable_update, "stage_and_launch",
+                        must_not_stage)
+    quits = []
+    monkeypatch.setattr(controller_module.QApplication, "quit",
+                        staticmethod(lambda: quits.append(True)))
+    tray._on_update_downloaded(
+        r"C:\Downloads\ShamsiTrayPortable-9.9.9.zip", "9.9.9")
+
+    assert quits == []
+
+
+def test_update_downloaded_portable_failure_notifies_and_stays(
+        tray, monkeypatch):
+    """A refused staging never kills the app: the themed notice carries the
+    reason and quit is never reached."""
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", r"D:\ShamsiTrayPortable")
+    monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
+                        staticmethod(lambda *a, **k: True))
+    monkeypatch.setattr(
+        controller_module.portable_update, "stage_and_launch",
+        lambda *a, **k: (_ for _ in ()).throw(
+            controller_module.portable_update.PortableApplyError(
+                "temp updater copy could not be staged (locked file)")))
+
+    notices = []
+    monkeypatch.setattr(
+        controller_module.ConfirmDialog, "notify",
+        staticmethod(
+            lambda parent, title, msg, detail='', **k:
+            notices.append((title, msg, detail, k))))
+
+    quits = []
+    monkeypatch.setattr(controller_module.QApplication, "quit",
+                        staticmethod(lambda: quits.append(True)))
+    tray._on_update_downloaded(
+        r"C:\Downloads\ShamsiTrayPortable-9.9.9.zip", "9.9.9")
+
+    assert len(notices) == 1
+    title, msg, detail, kwargs = notices[0]
+    assert msg == "بروزرسانی اعمال نشد."
+    assert "locked file" in detail
+    assert kwargs.get("danger") is True
+    assert quits == []
 
 
 def test_download_failed_canceled_is_quiet(tray, monkeypatch):
@@ -2219,13 +2305,14 @@ def test_download_update_reuses_verified_existing_installer(tray, monkeypatch, t
     digest = hashlib.sha256(payload).hexdigest()
 
     download_calls = []
-    monkeypatch.setattr(tray.update_checker, "download_installer",
-                        lambda url, dest, sha: download_calls.append((url, dest, sha)))
+    monkeypatch.setattr(tray.update_checker, "download_update",
+                        lambda url, dest, sha, ver:
+                        download_calls.append((url, dest, sha, ver)))
     reuse_offers = []
-    monkeypatch.setattr(tray, "_on_installer_downloaded",
-                        lambda path: reuse_offers.append(path))
+    monkeypatch.setattr(tray, "_on_update_downloaded",
+                        lambda path, ver: reuse_offers.append(path))
 
-    tray._download_update("1.4.1", "http://x/installer.exe", digest)
+    tray._download_update("1.4.1", "http://x/ShamsiTraySetup-1.4.1.exe", digest)
 
     assert download_calls == []            # no re-download
     assert reuse_offers == [str(destination)]
@@ -2240,10 +2327,10 @@ def test_download_update_redownloads_on_digest_mismatch(tray, monkeypatch, tmp_p
     destination.write_bytes(b"stale bytes")
 
     download_calls = []
-    monkeypatch.setattr(tray.update_checker, "download_installer",
-                        lambda url, dest, sha: download_calls.append((url, dest, sha)))
+    monkeypatch.setattr(tray.update_checker, "download_update",
+                        lambda *a, **k: download_calls.append(a))
 
-    tray._download_update("1.4.1", "http://x/installer.exe",
+    tray._download_update("1.4.1", "http://x/ShamsiTraySetup-1.4.1.exe",
                           hashlib.sha256(b"fresh").hexdigest())
 
     assert len(download_calls) == 1        # stale file: re-download
@@ -2427,10 +2514,10 @@ def test_download_update_ignored_while_download_in_progress(tray, monkeypatch):
 
     monkeypatch.setattr(controller_module, "DownloadUpdateDialog", MustNotBuild)
     calls = []
-    monkeypatch.setattr(tray.update_checker, "download_installer",
+    monkeypatch.setattr(tray.update_checker, "download_update",
                         lambda *a, **k: calls.append(a))
 
-    tray._download_update("1.4.1", "http://x/installer.exe", "a" * 64)
+    tray._download_update("1.4.1", "http://x/ShamsiTraySetup-1.4.1.exe", "a" * 64)
 
     assert calls == []
 
@@ -2484,9 +2571,9 @@ def test_download_update_rejected_request_closes_dialog(tray, monkeypatch):
     monkeypatch.setattr(controller_module, "DownloadUpdateDialog", _build_dialog)
     monkeypatch.setattr(tray, "_tray_screen", lambda: fake_screen)
     monkeypatch.setattr(tray.update_checker, "is_downloading", lambda: False)
-    monkeypatch.setattr(tray.update_checker, "download_installer", lambda *a, **k: False)
+    monkeypatch.setattr(tray.update_checker, "download_update", lambda *a, **k: False)
 
-    tray._download_update("1.4.1", "http://x/installer.exe", "a" * 64)
+    tray._download_update("1.4.1", "http://x/ShamsiTraySetup-1.4.1.exe", "a" * 64)
 
     # The recorded move is the real centering: on the work area of the screen
     # the tray hands over.
