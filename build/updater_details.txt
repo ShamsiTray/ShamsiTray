@@ -1,0 +1,34 @@
+# Updater Details - the version resource PyInstaller stamps onto the
+# self-contained portable updater exe (build/PyinstallerUpdaterConfig.json),
+# so Task Manager, antivirus scans and the file Properties dialog identify it
+# as ShamsiTray's updater, not a random interpreter binary. Its two version
+# strings are checked against src/config.py's APP_VERSION by build/check_versions.py.
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(1, 4, 0, 0),
+    prodvers=(1, 4, 0, 0),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x4,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo([
+      StringTable(
+        '040904B0',
+        [
+          StringStruct('CompanyName', 'ShamsiTray'),
+          StringStruct('FileDescription', 'ShamsiTray Updater'),
+          StringStruct('FileVersion', '1.4.0.0'),
+          StringStruct('LegalCopyright', 'Copyright © 2025 - ShamsiTray'),
+          StringStruct('OriginalFilename', 'ShamsiTrayUpdater.exe'),
+          StringStruct('ProductName', 'ShamsiTray'),
+          StringStruct('ProductVersion', '1.4.0.0'),
+        ]
+      )
+    ]),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
+  ]
+)

@@ -5,7 +5,7 @@ Update Checker
 Non-blocking application and holiday-data update checks over QtNetwork.
 
 The app check asks the GitHub releases API for the latest release and reports
-the setup installer's download URL together with its sha256 digest (GitHub
+the release asset's download URL together with its sha256 digest (GitHub
 provides it, so downloads can be verified without a separate checksum file).
 The holiday check downloads the raw holidays file, validates it, and swaps the
 AppData store atomically. Network failures are logged, never raised.
@@ -15,7 +15,7 @@ disconnects itself), is never read after the transport was aborted, and is
 released with deleteLater() right after handling. Reading an aborted TLS
 transport is what makes Qt print "QIODevice::read (QSslSocket): device not
 open" - the warning accompanies the failure, it is not a failure itself.
-The installer download additionally streams to disk in readyRead chunks:
+The asset download additionally streams to disk in readyRead chunks:
 nothing is buffered whole in RAM and the reply is never read after finished
 beyond whatever bytes are still demonstrably available.
 """
@@ -181,7 +181,7 @@ def is_valid_sha256(value: Optional[str]) -> bool:
 def file_sha256(path) -> Optional[str]:
     """sha256 hex digest of a local file, or None when it cannot be read.
 
-    Lets the controller reuse an already-downloaded installer when its digest
+    Lets the controller reuse an already-downloaded asset when its digest
     matches the release's, instead of re-downloading the same file.
     """
     hasher = hashlib.sha256()
@@ -227,7 +227,7 @@ def _find_update_asset(payload: dict, prefix: str, suffix: str) -> Optional[dict
 
 
 class UpdateChecker(QObject):
-    app_update_available = Signal(str, str, str)  # version, installer_url, sha256_hex
+    app_update_available = Signal(str, str, str)  # version, asset_url, sha256_hex
     holidays_updated = Signal()
     no_updates = Signal()  # app current AND holidays current: nothing changed, nothing failed
     check_failed = Signal(str)
@@ -238,7 +238,7 @@ class UpdateChecker(QObject):
     # reported separately or falsely.
     round_finished = Signal(str, str)
     download_progress = Signal(int, int)  # received bytes, total bytes (-1 if unknown)
-    installer_downloaded = Signal(str)  # local file path
+    update_downloaded = Signal(str, str)  # verified local file path, version
     download_failed = Signal(str)
 
     def __init__(self, current_data_version: int = 0, parent=None):
@@ -326,7 +326,7 @@ class UpdateChecker(QObject):
             self._download_reply = None
 
     def is_downloading(self) -> bool:
-        """True while an installer download is in flight.
+        """True while an update download is in flight.
 
         Lets the controller refuse a second download request BEFORE building its
         progress dialog, so a repeated «دانلود» can never spawn an orphaned,
@@ -506,17 +506,23 @@ class UpdateChecker(QObject):
         finally:
             self._finish_request()
 
-    # --- installer download ---
+    # --- update asset download ---
 
-    def download_installer(self, url: str, destination, expected_sha256: str = '') -> bool:
-        """Stream the installer to `destination` chunk by chunk; emits
-        download_progress, then installer_downloaded(path) after sha256
+    def download_update(self, url: str, destination, expected_sha256: str = '',
+                        version: str = '') -> bool:
+        """Stream the update asset to `destination` chunk by chunk; emits
+        download_progress, then update_downloaded(path, version) after sha256
         verification, or download_failed. Returns True when a download was
         started, False when it was rejected (another one already running).
 
+        The asset is the flavor's own release file (the Inno installer for an
+        installed copy, the portable zip for a portable one - see
+        _asset_flavor_shape); neither goes anywhere it does not belong until
+        the controller offers it to the user.
+
         Data is consumed in readyRead as it arrives and written straight to a
         `<name>.part` file, which is renamed over `destination` only after the
-        digest verifies. Streaming keeps RAM flat regardless of installer size,
+        digest verifies. Streaming keeps RAM flat regardless of file size,
         and it never reads the reply after finished - a finished-time readAll()
         can land after the transport has already closed, the exact "read a
         closed device" pattern behind Qt's "QIODevice::read (QSslSocket):
@@ -537,7 +543,7 @@ class UpdateChecker(QObject):
         fine in the background.
         """
         if self._download_reply is not None:
-            logger.warning("Installer download ignored: another download is already in progress.")
+            logger.warning("Update download ignored: another download is already in progress.")
             return False
 
         request = QNetworkRequest(QUrl(url))
@@ -551,7 +557,7 @@ class UpdateChecker(QObject):
         try:
             file_handle = open(part_path, "wb")
         except OSError as e:
-            logger.error(f"Installer download failed: cannot write {part_path}: {e}")
+            logger.error(f"Update download failed: cannot write {part_path}: {e}")
             self.download_failed.emit(str(e))
             return False
 
@@ -584,7 +590,7 @@ class UpdateChecker(QObject):
 
         def _fail(message: str):
             _discard_part()
-            logger.error(f"Installer download failed: {message}")
+            logger.error(f"Update download failed: {message}")
             self.download_failed.emit(message)
 
         def on_ready_read():
@@ -610,7 +616,7 @@ class UpdateChecker(QObject):
             except Exception:
                 # Same qFatal rule as the finished handler: whatever a connected
                 # slot raised, it must not escape back into Qt's dispatch.
-                logger.exception("Installer download read handler raised; containing the error.")
+                logger.exception("Update download read handler raised; containing the error.")
 
         def release_reply():
             if self._download_reply is reply:
@@ -635,7 +641,7 @@ class UpdateChecker(QObject):
                 _fail(f"no data for {DOWNLOAD_INACTIVITY_TIMEOUT_MS // 1000}s; connection stalled")
             except Exception:
                 # _fail emits a Qt signal: a raising slot must not escape into Qt.
-                logger.exception("Installer download watchdog handler raised; containing the error.")
+                logger.exception("Update download watchdog handler raised; containing the error.")
 
         def on_finished():
             # One-shot by construction: disconnect both handlers, then decide.
@@ -664,18 +670,18 @@ class UpdateChecker(QObject):
                     file_handle.close()
                     file_handle = None
                     if expected_sha256 and hasher.hexdigest() != expected_sha256.lower():
-                        raise RuntimeError("Downloaded installer failed the sha256 check; it was not saved.")
+                        raise RuntimeError("Downloaded update failed the sha256 check; it was not saved.")
                     os.replace(part_path, destination_path)
-                    logger.info(f"Installer saved to {destination_path} (sha256 verified).")
-                    self.installer_downloaded.emit(destination_path)
+                    logger.info(f"Update file saved to {destination_path} (sha256 verified).")
+                    self.update_downloaded.emit(destination_path, version)
                 except Exception as e:
                     _discard_part()
-                    logger.error(f"Installer download failed: {e}")
+                    logger.error(f"Update download failed: {e}")
                     self.download_failed.emit(str(e))
             except Exception:
-                # installer_downloaded/download_failed land in application slots;
+                # update_downloaded/download_failed land in application slots;
                 # an exception raised there must never escape into Qt (qFatal).
-                logger.exception("Installer download completion handler raised; containing the error.")
+                logger.exception("Update download completion handler raised; containing the error.")
 
         watchdog.timeout.connect(on_watchdog_timeout)
         watchdog.start()

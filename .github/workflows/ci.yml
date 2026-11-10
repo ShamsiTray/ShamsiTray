@@ -38,13 +38,13 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt -r requirements-dev.txt
 
-      # The release gate: exits non-zero until config.py, SetupScript.iss and
-      # details.txt name the same version.
+      # The release gate: exits non-zero until config.py, SetupScript.iss,
+      # details.txt and updater_details.txt name the same version.
       - name: Version strings agree
         run: python build/check_versions.py
 
       - name: Lint
-        run: python -m ruff check src/ tests/ run.py
+        run: python -m ruff check src/ tests/ run.py build/
 
       # pytest.ini deselects the windows_integration marker, so the real
       # HKCU Run key is never touched here.

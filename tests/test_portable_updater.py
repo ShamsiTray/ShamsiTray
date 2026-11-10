@@ -1,0 +1,509 @@
+"""
+Tests for the standalone portable self-updater (src/updater_main.py).
+
+Every run executes against a crafted fake app folder in tmp_path, with the
+staged zip, manifest and pending-update record all real files - the swap,
+staging checks, rollback and record writes run for real. Injected failure
+lives at the seams the file system cannot force: a monkeypatched ``_rename``
+(which still PERFORMS the rename until its failing call number), ``_popen``,
+the version reader and the process-wait seam.
+"""
+import json
+import os
+import tempfile
+import zipfile
+from pathlib import Path
+
+import pytest
+
+import portable_common as pc
+import updater_main as um
+
+TARGET = "2.0.0.1"
+NEW_EXE = b"new-exe-bytes"
+OLD_EXE = b"old-exe-bytes"
+
+
+def _manifest_text(names):
+    # The shipped manifest self-lists: the staged-vs-manifest check compares
+    # against every file the bundle carries, the manifest included.
+    return "\n".join(sorted(names)) + "\n"
+
+
+def _bundle_contents():
+    return {
+        pc.APP_EXE_NAME: NEW_EXE,
+        "PySide6/QtCore.pyd": b"qt-new",
+        pc.PORTABLE_MARKER_FILE: b"",
+    }
+
+
+class FakeProc:
+    """subprocess.Popen stand-in whose poll() answers instantly.
+
+    ``rc=None`` keeps the process "running" for the confirm window; a set
+    rc is returned at the first poll, so no time is burned.
+    """
+
+    def __init__(self, rc=None):
+        self.rc = rc
+
+    def poll(self):
+        return self.rc
+
+
+class Harness:
+    """The fake staged situation and the patch surface of one updater run."""
+
+    def __init__(self, tmp_path, monkeypatch):
+        self.tmp = tmp_path
+        self.app_dir = tmp_path / "ShamsiTray"
+        (self.app_dir / pc.PORTABLE_DATA_DIR_NAME).mkdir(parents=True)
+        (self.app_dir / pc.PORTABLE_DATA_DIR_NAME / "settings.json").write_text(
+            '{"theme": "dark"}', encoding="utf-8")
+        (self.app_dir / pc.PORTABLE_MARKER_FILE).write_bytes(b"")
+        (self.app_dir / pc.APP_EXE_NAME).write_bytes(OLD_EXE)
+        (self.app_dir / "PySide6" / "QtCore.pyd").parent.mkdir()
+        self.record = {
+            "protocol": pc.UPDATER_PROTOCOL_VERSION,
+            "state": "staged",
+            "target_version": TARGET,
+            "zip_sha256": "",
+            "zip_path": "",
+            "updater_temp_path": str(tmp_path / "updater-copy.exe"),
+            "attempts": 0,
+            "pid": 999_999_999,
+        }
+        self.zip_path = tmp_path / "ShamsiTrayPortable-2.0.0.1.zip"
+        self.replace_zip(_bundle_contents())
+
+        self.boxes = []
+        self.launches = []
+        self._patch(monkeypatch)
+
+    # --- crafting ---------------------------------------------------------------
+
+    def write_zip(self, contents, with_manifest=True):
+        payloads = dict(contents)
+        if with_manifest and pc.MANIFEST_NAME not in payloads:
+            names = [*payloads, pc.MANIFEST_NAME]
+            payloads[pc.MANIFEST_NAME] = _manifest_text(names).encode("utf-8")
+        with zipfile.ZipFile(self.zip_path, "w") as zf:
+            for name, payload in payloads.items():
+                zf.writestr(name, payload)
+
+    def replace_zip(self, contents, with_manifest=True):
+        """Re-pack the zip and re-stamp the record's digest to match."""
+        self.write_zip(contents, with_manifest=with_manifest)
+        self.record["zip_path"] = str(self.zip_path)
+        self.record["zip_sha256"] = pc.sha256_file(self.zip_path)
+        self.write_record()
+
+    @property
+    def record_path(self):
+        return (self.app_dir / pc.PORTABLE_DATA_DIR_NAME
+                / pc.PENDING_UPDATE_FILE)
+
+    def write_record(self):
+        self.record_path.write_text(
+            json.dumps({key: self.record.get(key) for key in
+                        ("protocol", "state", "target_version", "zip_sha256",
+                         "zip_path", "updater_temp_path", "attempts", "pid")},
+                       ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8")
+
+    def read_back_record(self):
+        return json.loads(self.record_path.read_text(encoding="utf-8"))
+
+    # --- reading the result -----------------------------------------------------
+
+    def snapshot(self):
+        """Every file of the app folder byte-for-byte, minus the record."""
+        out = {}
+        for path in sorted(self.app_dir.rglob("*")):
+            rel = path.relative_to(self.app_dir).as_posix()
+            if rel == f"{pc.PORTABLE_DATA_DIR_NAME}/{pc.PENDING_UPDATE_FILE}":
+                out[rel] = b""
+                continue
+            out[rel] = path.read_bytes() if path.is_file() else None
+        return out
+
+    def stage_path(self):
+        return self.app_dir.with_name(self.app_dir.name + ".new")
+
+    def backup_path(self):
+        return self.app_dir.with_name(self.app_dir.name + ".old")
+
+    def box_text(self):
+        return "\n".join(text for text, _icon in self.boxes)
+
+    # --- patch surface -----------------------------------------------------------
+
+    def _patch(self, monkeypatch):
+        self._monkey = monkeypatch
+        # The pytest process has imported the whole app (config, PySide6...);
+        # the banned-module check is a FRESH-process verdict, so the harness
+        # zeroes it (the dedicated test below re-injects a leak).
+        monkeypatch.setattr(pc, "banned_runtime_modules", lambda m: [])
+        monkeypatch.setattr(um, "_message_box", self._box)
+        monkeypatch.setattr(um, "_wait_pid_exit", lambda pid, ms: None)
+        monkeypatch.setattr(um, "_file_version", lambda path: TARGET)
+        monkeypatch.setattr(um, "LAUNCH_CONFIRM_MS", 10)
+        monkeypatch.setattr(um, "_LAUNCH_POLL_INTERVAL_S", 0.001)
+        monkeypatch.setattr(um, "_popen", self._popen)
+        self._proc = FakeProc(rc=None)
+        self._popen_error = None
+        self._rename_calls = None
+
+    def _box(self, text, icon):
+        self.boxes.append((text, icon))
+
+    def _popen(self, argv, **kwargs):
+        self.launches.append((argv, kwargs))
+        if self._popen_error is not None:
+            raise self._popen_error
+        return self._proc
+
+    def patch_rename_to_fail_on(self, failing_calls):
+        """Real os.rename, injecting OSError at the given call numbers."""
+        real = os.rename
+        calls = []
+
+        def fake(src, dst):
+            calls.append((src, dst))
+            if len(calls) in failing_calls:
+                raise OSError(f"injected rename failure #{len(calls)}")
+            real(src, dst)
+
+        self._rename_calls = calls
+        self._monkey.setattr(um, "_rename", fake)
+
+    def run(self):
+        return um.run(["ShamsiTrayUpdater.exe", str(self.app_dir)])
+
+
+@pytest.fixture
+def staged(tmp_path, monkeypatch):
+    return Harness(tmp_path, monkeypatch)
+
+
+def assert_refused(staged, token, before):
+    """The shared refusal verdict: exit 1, a named reason, nothing moved."""
+    rc = staged.run()
+    assert rc == um.REFUSED_EXIT
+    assert staged.boxes, "the user must be told why, not just refused"
+    assert token.lower() in staged.box_text().lower()
+    assert staged.snapshot() == before
+
+
+# --- the happy swap ------------------------------------------------------------
+
+def test_update_swaps_verifies_and_relaunches(staged):
+    """The full round: extract, staged checks, swap, postconditions, launch -
+    and the retention line: the record is consumed and .old stays."""
+    rc = staged.run()
+
+    assert not staged.boxes, staged.box_text()
+    assert rc == um.UPDATED_EXIT
+    # The new tree is live and complete.
+    assert (staged.app_dir / pc.APP_EXE_NAME).read_bytes() == NEW_EXE
+    assert (staged.app_dir / "PySide6" / "QtCore.pyd").read_bytes() == b"qt-new"
+    assert (staged.app_dir / pc.PORTABLE_MARKER_FILE).is_file()
+    # The user's store rode through untouched.
+    assert (staged.app_dir / "Data" / "settings.json").read_text() == \
+        '{"theme": "dark"}'
+    # The record is consumed; the previous tree stays for manual rollback.
+    assert not staged.record_path.exists()
+    backup = staged.backup_path()
+    assert (backup / pc.APP_EXE_NAME).read_bytes() == OLD_EXE
+    assert not (backup / pc.PORTABLE_DATA_DIR_NAME).exists()
+    assert not staged.stage_path().exists()
+    # The new app launched from its own folder.
+    (argv, kwargs) = staged.launches[0]
+    assert argv == [str(staged.app_dir / pc.APP_EXE_NAME)]
+    assert kwargs["cwd"] == str(staged.app_dir)
+
+
+def test_update_clears_leftover_staging_first(staged):
+    junk = staged.stage_path()
+    junk.mkdir()
+    (junk / "stale.dll").write_bytes(b"x")
+    assert staged.run() == um.UPDATED_EXIT
+    assert not staged.stage_path().exists()
+
+
+def test_update_continues_an_applying_record(staged):
+    """state=applying entry (a crashed previous attempt) runs the same round."""
+    staged.record["state"] = "applying"
+    staged.write_record()
+    assert staged.run() == um.UPDATED_EXIT
+
+
+def test_update_consumes_the_own_temp_copy(staged):
+    copy = Path(staged.record["updater_temp_path"])
+    copy.write_bytes(b"MZ")
+    assert staged.run() == um.UPDATED_EXIT
+    assert not copy.exists()
+
+
+def test_failure_outcome_writes_the_record_failed(staged):
+    staged._popen_error = OSError("no process could be created")
+    assert staged.run() == um.FAILED_RESTORED_EXIT
+    record = staged.read_back_record()
+    assert record["state"] == "failed"
+    assert record["attempts"] == 0
+    assert record["zip_path"] == staged.record["zip_path"]
+
+
+def test_launch_environment_is_sanitized(staged, monkeypatch):
+    monkeypatch.setenv("_PYI_ARCHIVE_FILE", "stale")
+    monkeypatch.setenv("_MEIPASS2", "legacy")
+    monkeypatch.setenv("PATH", "kept")
+    assert staged.run() == um.UPDATED_EXIT
+    (_argv, kwargs) = staged.launches[0]
+    env = kwargs["env"]
+    assert not [key for key in env if key.startswith(("_PYI_", "_MEI"))]
+    assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+    assert env["PATH"] == "kept"
+
+
+def test_the_run_is_logged(staged, monkeypatch):
+    log_name = f"shamsitray-updater-test-{os.getpid()}.log"
+    monkeypatch.setattr(um, "_UPDATER_LOG_NAME", log_name)
+    assert staged.run() == um.UPDATED_EXIT
+    text = (Path(tempfile.gettempdir()) / log_name).read_text(encoding="utf-8")
+    assert "update run:" in text
+    assert "outcome: updated" in text
+
+
+# --- pre-flight refusals --------------------------------------------------------
+
+def _refusal_cases(staged):
+    """case id -> (mutator, the token the notice must name)."""
+    return {
+        "marker_missing": (
+            lambda: (staged.app_dir / pc.PORTABLE_MARKER_FILE).unlink(),
+            "portable.flag"),
+        "no_record": (lambda: staged.record_path.unlink(), "no update is staged"),
+        "old_leftover": (lambda: staged.backup_path().mkdir(), "previous update"),
+        "protocol_mismatch": (
+            lambda: (staged.record.__setitem__("protocol", 99),
+                     staged.write_record()),
+            "protocol"),
+        "failed_state": (
+            lambda: (staged.record.__setitem__("state", "failed"),
+                     staged.write_record()),
+            "failed"),
+        "bad_target_version": (
+            lambda: (staged.record.__setitem__("target_version", "1.4.0-beta"),
+                     staged.write_record()),
+            "target version"),
+        "bad_checksum_field": (
+            lambda: (staged.record.__setitem__("zip_sha256", "zz"),
+                     staged.write_record()),
+            "sha256"),
+        "zip_missing": (lambda: staged.zip_path.unlink(), "zip is missing"),
+    }
+
+
+@pytest.mark.parametrize("case", [
+    "marker_missing", "no_record", "old_leftover",
+    "protocol_mismatch", "failed_state",
+    "bad_target_version", "bad_checksum_field", "zip_missing"])
+def test_preflight_refusals_name_the_reason_in_the_notice(staged, case):
+    mutator, token = _refusal_cases(staged)[case]
+    mutator()
+    before = staged.snapshot()
+    assert_refused(staged, token, before)
+
+
+def test_a_refusal_leaves_the_staged_record_untouched(staged):
+    before = staged.record_path.read_text(encoding="utf-8")
+    (staged.app_dir / pc.PORTABLE_MARKER_FILE).unlink()
+    assert staged.run() == um.REFUSED_EXIT
+    assert staged.record_path.read_text(encoding="utf-8") == before
+
+
+def test_refusal_of_a_tampered_zip(staged):
+    """The record's digest is the trust boundary: a flipped byte refuses."""
+    before = staged.snapshot()
+    payload = bytearray(staged.zip_path.read_bytes())
+    payload[-3] ^= 0xFF
+    staged.zip_path.write_bytes(bytes(payload))
+    assert_refused(staged, "sha256 verification", before)
+
+
+def test_refusal_of_conflicting_zip_paths(staged):
+    before = staged.snapshot()
+    staged.replace_zip({**_bundle_contents(),
+                        "a/b.pyd": b"x", "a/b.pyd/c.txt": b"y"})
+    assert_refused(staged, "conflicting path", before)
+
+
+def test_refusal_of_unsafe_zip_entry_names(staged, tmp_path):
+    before = staged.snapshot()
+    zip_path = tmp_path / "bad-names.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("../evil.pyd", b"out")
+    staged.record.update(zip_path=str(zip_path),
+                         zip_sha256=pc.sha256_file(zip_path))
+    staged.write_record()
+    assert_refused(staged, "unsafe entry name", before)
+
+
+def test_refusal_of_too_many_entries(staged, monkeypatch):
+    monkeypatch.setattr(pc, "MAX_ZIP_ENTRIES", 3)
+    before = staged.snapshot()
+    staged.replace_zip({**_bundle_contents(),
+                        "one.dll": b"1", "two.dll": b"2"})
+    assert_refused(staged, "too many entries", before)
+
+
+def test_refusal_of_a_missing_manifest(staged):
+    before = staged.snapshot()
+    staged.replace_zip(_bundle_contents(), with_manifest=False)
+    assert_refused(staged, "manifest", before)
+
+
+def test_refusal_of_a_manifest_mismatch(staged):
+    before = staged.snapshot()
+    contents = _bundle_contents()
+    contents[pc.MANIFEST_NAME] = _manifest_text(
+        [*contents, "ghost.dll"]).encode("utf-8")
+    staged.replace_zip(contents)
+    assert_refused(staged, "do not match the bundle manifest", before)
+
+
+def test_refusal_of_a_staged_version_mismatch(staged, monkeypatch):
+    monkeypatch.setattr(um, "_file_version", lambda path: "9.9.9.9")
+    before = staged.snapshot()
+    assert_refused(staged, "not the target", before)
+
+
+def test_refusal_when_free_space_is_short(staged, monkeypatch):
+    monkeypatch.setattr(um, "_disk_free", lambda path: 0)
+    before = staged.snapshot()
+    assert_refused(staged, "free space", before)
+
+
+def test_parent_wait_deadline_resets_the_record_and_refuses(staged):
+    """A wedged app exits this updater at the deadline: nothing moved, and
+    the staged record goes back to `staged` so a later boot re-offers."""
+    before = staged.snapshot()
+
+    def wedged(pid, timeout_ms):
+        raise TimeoutError(f"process {pid}")
+
+    staged._monkey.setattr(um, "_wait_pid_exit", wedged)
+    assert_refused(staged, "did not exit", before)
+    assert staged.read_back_record()["state"] == "staged"
+
+
+# --- swap failures: every forward step reverses --------------------------------
+
+@pytest.mark.parametrize("failing_call", [1, 2, 3],
+                         ids=["retire", "lift", "data"])
+def test_a_failure_in_any_rename_step_restores_the_previous_version(
+        staged, failing_call):
+    before = staged.snapshot()
+    staged.patch_rename_to_fail_on({failing_call})
+
+    rc = staged.run()
+
+    assert rc == um.FAILED_RESTORED_EXIT
+    assert staged.snapshot() == before, "the original tree must be intact"
+    assert staged.read_back_record()["state"] == "failed"
+    assert "back in place" in staged.box_text()
+
+
+def test_rollback_failure_names_the_manual_recovery(staged):
+    """The restore being blocked too leaves .old in place, and the error
+    message names the recovery: rename {app}.old back to {app}."""
+    staged.patch_rename_to_fail_on({2, 3})
+
+    rc = staged.run()
+
+    assert rc == um.FAILED_UNRESTORED_EXIT
+    text = staged.box_text()
+    assert "manual recovery" in text
+    assert "rename" in text
+    assert str(staged.backup_path()) in text
+    assert staged.backup_path().exists()
+
+
+def test_postcondition_failure_swaps_back(staged):
+    """The live tree must prove its version AFTER the swap; a mismatch rolls
+    the whole walk back before anything is launched."""
+    calls = []
+
+    def fake_version(path):
+        calls.append(str(path))
+        return TARGET if len(calls) == 1 else None
+
+    before = staged.snapshot()
+    staged._monkey.setattr(um, "_file_version", fake_version)
+    assert staged.run() == um.FAILED_RESTORED_EXIT
+    assert staged.snapshot() == before
+    assert staged.launches == [], "nothing may launch behind failed checks"
+    assert "back in place" in staged.box_text()
+
+
+def test_an_instant_boot_exit_is_a_failed_enablement(staged):
+    """rc 0 included: a tray app does not quit seconds after boot, so ANY
+    exit inside the confirm window is a failed boot and rolls back."""
+    for bad_rc in (0, 1):
+        before = staged.snapshot()
+        # A failed attempt rewrites the on-disk record to state=failed, which
+        # the next run refuses; re-stage it per rc.
+        staged.record["state"] = "staged"
+        staged.write_record()
+        staged._proc = FakeProc(rc=bad_rc)
+        assert staged.run() == um.FAILED_RESTORED_EXIT
+        assert staged.snapshot() == before
+        assert staged.read_back_record()["state"] == "failed"
+
+
+def test_the_contention_exit_is_a_live_update_not_a_rollback(staged):
+    """The one sanctioned instant exit inside the confirm window: the freshly
+    launched copy reporting pc.ALREADY_RUNNING_EXIT means another instance
+    already runs the updated tree - no rollback, the new tree stays, the
+    record is consumed, nothing is boxed."""
+    staged._proc = FakeProc(rc=pc.ALREADY_RUNNING_EXIT)
+    assert staged.run() == um.UPDATED_EXIT
+    assert staged.boxes == []
+    assert (staged.app_dir / pc.APP_EXE_NAME).read_bytes() == NEW_EXE
+    assert not staged.record_path.exists()
+
+
+# --- process entry ----------------------------------------------------------------
+
+def test_usage_without_the_app_folder(staged):
+    assert um.run(["ShamsiTrayUpdater.exe"]) == um.REFUSED_EXIT
+    assert "app folder" in staged.box_text()
+
+
+# --- the self-check the packager runs ----------------------------------------------
+
+def test_self_check_is_green_and_dialogless(staged, capsys):
+    """The packaging step's smoke test: exit 0, a stdout verdict, and never a
+    dialog a build step cannot click."""
+    assert um.run(["ShamsiTrayUpdater.exe", "--self-check"]) == 0
+    assert staged.boxes == []
+    assert staged.launches == []
+    assert "self-check OK" in capsys.readouterr().out
+
+
+def test_self_check_still_reports_banned_modules(staged, monkeypatch, capsys):
+    monkeypatch.setattr(pc, "banned_runtime_modules", lambda m: ["PySide6"])
+    assert um.run(["ShamsiTrayUpdater.exe", "--self-check"]) == \
+        um.BANNED_MODULES_EXIT
+    assert "PySide6" in capsys.readouterr().err
+    assert staged.boxes == []
+
+
+def test_banned_modules_fail_loud_and_dialogless(staged, monkeypatch, capsys):
+    monkeypatch.setattr(pc, "banned_runtime_modules", lambda m: ["PySide6"])
+    assert um.run(["ShamsiTrayUpdater.exe", str(staged.app_dir)]) == \
+        um.BANNED_MODULES_EXIT
+    assert "PySide6" in capsys.readouterr().err
+    assert staged.boxes == [], "a build accident is not a user dialog"

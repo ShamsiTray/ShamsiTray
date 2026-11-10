@@ -2,12 +2,14 @@
 tutorial flow — with every external surface stubbed so main() can run to
 completion inside pytest (it normally ends with app.exec()).
 """
+import json
 from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import QPoint
 
 import main as main_module
+import portable_common
 from config import APP_CONFIG
 
 # The tests below replace main_module.QLockFile wholesale; capturing the real
@@ -212,7 +214,9 @@ def test_main_without_tray_exits(stubbed):
 
 def test_main_single_instance_shows_themed_notice(stubbed, monkeypatch):
     """WIN-1 revisited: the 'another instance is running' popup is a themed
-    ConfirmDialog (the last native QMessageBox in the app), then exit 0."""
+    ConfirmDialog (the last native QMessageBox in the app), then the
+    contention exit code - not rc 0, which the portable updater's launch
+    confirm would read as a crashed boot and roll a good update back."""
 
     class LockedLock:
         stale_ms = None
@@ -233,7 +237,7 @@ def test_main_single_instance_shows_themed_notice(stubbed, monkeypatch):
     monkeypatch.setattr(main_module, "QLockFile", LockedLock)
     with pytest.raises(SystemExit) as exit_info:
         main_module.main()
-    assert exit_info.value.code == 0
+    assert exit_info.value.code == portable_common.ALREADY_RUNNING_EXIT
     # The lock guards the app for its whole runtime, so its age must never
     # expire it; 0 is Qt's "no timestamp expiry" (the pid check still heals a
     # lock left by a crashed process).
@@ -356,3 +360,101 @@ def test_main_appusermodelid_is_stable_across_releases(stubbed, monkeypatch):
         main_module.main()
     assert calls == [f"{APP_CONFIG.COMPANY_NAME}.{APP_CONFIG.APP_NAME}"]
     assert APP_CONFIG.APP_VERSION not in calls[0]  # stable, version-free
+
+
+# --- portable boot self-heal wired into main() -----------------------------------
+
+def _portable_app_dir(tmp_path):
+    app_dir = tmp_path / "tree" / "ShamsiTray"
+    app_dir.mkdir(parents=True)
+    (app_dir / portable_common.PORTABLE_MARKER_FILE).write_bytes(b"")
+    return app_dir
+
+
+def _stub_portable_flavor(monkeypatch, app_dir):
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", app_dir)
+
+
+def test_main_heals_a_lost_data_dir_before_the_data_dir_is_ensured(
+        stubbed, monkeypatch, tmp_path):
+    """The heal must run BEFORE ensure_user_data_dirs pre-creates an empty
+    Data dir: the restore's rename only observes Data MISSING. The pin is
+    what the real ensure sees - a restored store with its settings.json,
+    not the empty dir pre-creation would have made."""
+    app_dir = _portable_app_dir(tmp_path)
+    _stub_portable_flavor(monkeypatch, app_dir)
+    backup_data = app_dir.parent / "ShamsiTray.old" \
+        / portable_common.PORTABLE_DATA_DIR_NAME
+    backup_data.mkdir(parents=True)
+    (backup_data / "settings.json").write_text('{"k":1}', encoding="utf-8")
+    (backup_data / portable_common.PENDING_UPDATE_FILE).write_text(
+        json.dumps({"state": "staged", "updater_temp_path": ""}),
+        encoding="utf-8")
+
+    seen_at_ensure = []
+    real_ensure = APP_CONFIG.ensure_user_data_dirs
+
+    def recording_ensure():
+        seen_at_ensure.append((app_dir / portable_common.PORTABLE_DATA_DIR_NAME
+                               / "settings.json").is_file())
+        return real_ensure()
+
+    monkeypatch.setattr(APP_CONFIG, "ensure_user_data_dirs", recording_ensure)
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    # The restore happened before EVERY ensure call (main pre-creates the
+    # Data dir at least once during a boot).
+    assert seen_at_ensure and all(seen_at_ensure)
+    # The restore says itself, and points at the surviving backup.
+    restored = [(args, kwargs) for args, kwargs in stubbed.notifies
+                if len(args) > 2 and "بازیابی" in args[2]]
+    assert len(restored) == 1
+    _args, kwargs = restored[0]
+    assert kwargs.get("danger") is None    # informational, not a failure
+    assert "ShamsiTray.old" in kwargs["detail"]
+
+
+def test_main_reports_a_failed_data_restore(stubbed, monkeypatch, tmp_path):
+    """When the restore rename loses (a file standing at Data), the notice
+    is danger-toned and names the user's own next step - where the Data is
+    and how it comes back. The literal OSError text stays in the log."""
+    app_dir = _portable_app_dir(tmp_path)
+    _stub_portable_flavor(monkeypatch, app_dir)
+    (app_dir / portable_common.PORTABLE_DATA_DIR_NAME).write_text(
+        "not a dir", encoding="utf-8")
+    (app_dir.parent / "ShamsiTray.old"
+     / portable_common.PORTABLE_DATA_DIR_NAME).mkdir(parents=True)
+    (app_dir.parent / "ShamsiTray.old" / portable_common.PORTABLE_DATA_DIR_NAME
+     / "settings.json").write_text('{"k":2}', encoding="utf-8")
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    failures = [(args, kwargs) for args, kwargs in stubbed.notifies
+                if len(args) > 2 and "ShamsiTray.old" in args[2]]
+    assert len(failures) == 1
+    _args, kwargs = failures[0]
+    assert kwargs.get("danger") is True
+    assert "منتقل" in kwargs["detail"]      # the manual move is named
+    assert (app_dir / portable_common.PORTABLE_DATA_DIR_NAME).is_file()
+    assert (app_dir.parent / "ShamsiTray.old" / portable_common.PORTABLE_DATA_DIR_NAME
+            / "settings.json").is_file()    # the backup kept everything
+
+
+def test_main_stays_quiet_when_there_is_nothing_to_heal(
+        stubbed, monkeypatch, tmp_path):
+    """A healthy portable boot (Data is right there) heals nothing and says
+    nothing about .old at all."""
+    app_dir = _portable_app_dir(tmp_path)
+    _stub_portable_flavor(monkeypatch, app_dir)
+    (app_dir / portable_common.PORTABLE_DATA_DIR_NAME).mkdir()
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    assert stubbed.trays                    # booted normally
+    assert not any("ShamsiTray.old" in sw for _args, kwargs in stubbed.notifies
+                   for sw in [kwargs.get("detail") or ""])

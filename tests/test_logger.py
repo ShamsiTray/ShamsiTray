@@ -1,6 +1,7 @@
 """Tests for utils.logger: shared rotating handlers, dedup setup, the
 benign-Qt-warning filter and the Qt message-handler routing."""
 import logging
+from logging.handlers import RotatingFileHandler
 from types import SimpleNamespace
 
 import pytest
@@ -57,6 +58,39 @@ def test_setup_logging_writes_to_rotating_file(user_data, fresh_shared_handlers)
     content = APP_CONFIG.LOG_FILE_PATH.read_text(encoding="utf-8")
     assert "rotating-file-probe" in content
     assert "[INFO]" in content
+
+
+def test_handler_bootstrap_pre_creates_nothing(fresh_shared_handlers,
+                                               monkeypatch, tmp_path):
+    """Building the shared handlers must not ensure the user-data dirs (and
+    the delayed file handler must not be opened yet): the boot self-heal of
+    an interrupted portable update only observes the store ABSENT, and an
+    import-time ensure once pre-created the dir ahead of it and made the
+    state unrepairable."""
+    # Suite-wide redirect sits on the handler class; this pin judges the
+    # builder against its own redirected paths, so it needs the real class.
+    monkeypatch.setattr(logger_module, "RotatingFileHandler",
+                        RotatingFileHandler)
+    ensured = []
+    real_ensure = APP_CONFIG.ensure_user_data_dirs
+    monkeypatch.setattr(APP_CONFIG, "ensure_user_data_dirs",
+                        lambda: ensured.append(True) or real_ensure())
+    logs_dir = tmp_path / "healed-later" / "logs"
+    monkeypatch.setattr(APP_CONFIG, "USER_LOG_DIR", logs_dir)
+    monkeypatch.setattr(APP_CONFIG, "LOG_FILE_PATH", logs_dir / "shamsitray.log")
+
+    logger = logger_module.setup_logging("logger-test-lazy-build")
+
+    assert any(isinstance(h, RotatingFileHandler) for h in logger.handlers)
+    assert ensured == []
+    assert not logs_dir.exists()                    # no import-time strays
+
+    # Production ordering: main() ensures right after the heal, so the first
+    # record opens the delayed handler against an existing dir.
+    APP_CONFIG.ensure_user_data_dirs()
+    assert ensured == [True]
+    logger.info("probe")
+    assert "probe" in APP_CONFIG.LOG_FILE_PATH.read_text(encoding="utf-8")
 
 
 def test_setup_logging_is_idempotent(fresh_shared_handlers):
