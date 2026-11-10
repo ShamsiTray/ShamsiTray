@@ -37,8 +37,12 @@ class StartupRegistry:
 
     key_path = RUN_KEY_PATH
 
-    def __init__(self, value_name: str = APP_CONFIG.APP_NAME):
-        self.value_name = value_name
+    def __init__(self, value_name: Optional[str] = None):
+        # The flavor owns the Run value name (config's AUTOSTART_RUN_VALUE_NAME).
+        # The default resolves HERE, at construction, rather than as a signature
+        # default: a signature default captures the import-time verdict, and a
+        # flavor verdict driven after import (tests) would never reach it.
+        self.value_name = value_name if value_name is not None else APP_CONFIG.AUTOSTART_RUN_VALUE_NAME
 
     def read(self) -> Optional[str]:
         """The current Run value, or None when it is absent or unreadable."""

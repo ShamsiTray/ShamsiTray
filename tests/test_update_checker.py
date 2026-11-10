@@ -150,10 +150,12 @@ def http_server():
     server.server_close()
 
 
-def _release_payload(tag="v99.0.0", asset=True, prerelease=None):
+def _release_payload(tag="v99.0.0", asset=True, prerelease=None, zip_asset=False):
     payload = {"tag_name": tag}
+    if asset or zip_asset:
+        payload["assets"] = []
     if asset:
-        payload["assets"] = [{
+        payload["assets"].append({
             "name": f"ShamsiTraySetup-{tag.lstrip('v')}.exe",
             # Offers from other hosts/schemes are refused at the offer boundary,
             # so the stub payload has to carry a pinned-safe URL.
@@ -161,7 +163,15 @@ def _release_payload(tag="v99.0.0", asset=True, prerelease=None):
                 "https://github.com/ShamsiTray/ShamsiTray/releases/download/"
                 f"{tag}/ShamsiTraySetup-{tag.lstrip('v')}.exe"),
             "digest": "sha256:" + "ab" * 32,
-        }]
+        })
+    if zip_asset:
+        payload["assets"].append({
+            "name": f"ShamsiTrayPortable-{tag.lstrip('v')}.zip",
+            "browser_download_url": (
+                "https://github.com/ShamsiTray/ShamsiTray/releases/download/"
+                f"{tag}/ShamsiTrayPortable-{tag.lstrip('v')}.zip"),
+            "digest": "sha256:" + "cd" * 32,
+        })
     if prerelease is not None:
         payload["prerelease"] = prerelease
     return json.dumps(payload).encode()
@@ -340,10 +350,10 @@ def test_check_bad_json_counts_as_failed(http_server, checker, qtbot, monkeypatc
     assert got["concluded"] == [True]
 
 
-def test_check_release_without_installer_asset_is_unavailable(http_server, checker, qtbot, monkeypatch, user_data):
-    """A newer release with no installer asset is UNAVAILABLE, not "current": a
-    manual check must not say «بروز است» while a newer release sits on the
-    server, and no clean "last checked" is stamped."""
+def test_check_release_without_a_flavor_asset_is_unavailable(http_server, checker, qtbot, monkeypatch, user_data):
+    """A newer release with no update asset for the running flavor is
+    UNAVAILABLE, not "current": a manual check must not say «بروز است» while a
+    newer release sits on the server, and no clean "last checked" is stamped."""
     handler, base = http_server
     handler.routes["/api"] = (200, {}, _release_payload("99.0.0", asset=False))
     handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
@@ -357,6 +367,47 @@ def test_check_release_without_installer_asset_is_unavailable(http_server, check
     assert got["app"] == []            # no installer -> no offer
     assert got["none"] == 0            # and NOT a clean "no updates" answer
     assert got["concluded"] == [True]  # no clean stamp: re-checked later
+    assert got["rounds"] == [(APP_STATE_UNAVAILABLE, HOLIDAYS_STATE_CURRENT)]
+
+
+def test_portable_check_offers_the_zip_not_the_installer(http_server, checker, qtbot, monkeypatch, user_data):
+    """A portable copy's round picks the portable zip: a release carrying both
+    assets offers the zip (whose payload the updater stages), never the exe -
+    an update offer of an installer it cannot apply would read as an
+    installer-shaped dead end."""
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    handler, base = http_server
+    handler.routes["/api"] = (200, {}, _release_payload("99.0.0", zip_asset=True))
+    handler.routes["/holidays.json"] = (200, {}, _holidays_payload())
+    monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
+
+    got = _collect(checker)
+    checker.check()
+    qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
+
+    assert len(got["app"]) == 1
+    version, url, sha = got["app"][0]
+    assert version == "99.0.0"
+    assert url.endswith("ShamsiTrayPortable-99.0.0.zip")
+    assert sha == "cd" * 32
+
+
+def test_portable_check_reports_unavailable_on_installer_only_release(http_server, checker, qtbot, monkeypatch, user_data):
+    """A portable copy is never offered the installer: an exe-only release is
+    UNAVAILABLE for it (a portable zip has not been published), and a manual
+    check does not answer «بروز است» for lack of the right asset."""
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    handler, base = http_server
+    handler.routes["/api"] = (200, {}, _release_payload("99.0.0"))
+    handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
+    monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
+    stale_checker = UpdateChecker(current_data_version=990002)
+
+    got = _collect(stale_checker)
+    stale_checker.check()
+    qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
     assert got["rounds"] == [(APP_STATE_UNAVAILABLE, HOLIDAYS_STATE_CURRENT)]
 
 
@@ -402,29 +453,49 @@ def test_is_valid_sha256_rules():
     assert not is_valid_sha256("sha256:" + "ab" * 32)  # raw field, not the digest
 
 
-def test_find_installer_asset_matching_rules():
+def test_find_update_asset_matching_rules():
     payload = {"assets": [
         {"name": "ShamsiTray-1.4.0.zip"},
         {"name": "ShamsiTraySetup-1.4.0.exe", "browser_download_url": "u"},
         {"name": "OtherSetup-1.4.0.exe"},
     ]}
-    assert UpdateChecker._find_installer_asset(payload)["name"] == "ShamsiTraySetup-1.4.0.exe"
-    assert UpdateChecker._find_installer_asset({"assets": []}) is None
-    assert UpdateChecker._find_installer_asset({}) is None
+    assert UpdateChecker._find_update_asset(payload)["name"] == "ShamsiTraySetup-1.4.0.exe"
+    assert UpdateChecker._find_update_asset({"assets": []}) is None
+    assert UpdateChecker._find_update_asset({}) is None
 
 
-def test_find_installer_asset_prefers_tag_version():
+def test_find_update_asset_prefers_tag_version():
     """UPD-2: with duplicate installer assets, the release's own version wins."""
     payload = {"tag_name": "v99.0.0", "assets": [
         {"name": "ShamsiTraySetup-98.0.0.exe", "browser_download_url": "stale"},
         {"name": "ShamsiTraySetup-99.0.0.exe", "browser_download_url": "fresh"},
     ]}
-    assert UpdateChecker._find_installer_asset(payload)["name"] == "ShamsiTraySetup-99.0.0.exe"
+    assert UpdateChecker._find_update_asset(payload)["name"] == "ShamsiTraySetup-99.0.0.exe"
     # No tag match (or no tag at all) falls back to the first candidate.
     no_tag = {"assets": payload["assets"]}
-    assert UpdateChecker._find_installer_asset(no_tag)["name"] == "ShamsiTraySetup-98.0.0.exe"
+    assert UpdateChecker._find_update_asset(no_tag)["name"] == "ShamsiTraySetup-98.0.0.exe"
     other = {"tag_name": "v100.0.0", "assets": payload["assets"]}
-    assert UpdateChecker._find_installer_asset(other)["name"] == "ShamsiTraySetup-98.0.0.exe"
+    assert UpdateChecker._find_update_asset(other)["name"] == "ShamsiTraySetup-98.0.0.exe"
+
+
+def test_find_update_asset_shape_is_flavor_scoped(monkeypatch):
+    """A release carries the installer AND the portable zip; each flavor must
+    land on its own asset - a portable copy must never be offered the exe it
+    cannot apply, an installed copy never the zip it does not stage."""
+    payload = {"tag_name": "v1.4.0", "assets": [
+        {"name": "ShamsiTraySetup-1.4.0.exe"},
+        {"name": "ShamsiTrayPortable-1.4.0.zip"},
+    ]}
+    # The dev/CI run is the installed flavor.
+    assert UpdateChecker._find_update_asset(payload)["name"] == "ShamsiTraySetup-1.4.0.exe"
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    assert UpdateChecker._find_update_asset(payload)["name"] == "ShamsiTrayPortable-1.4.0.zip"
+    # A stale zip re-uploaded under both flavors' names matches only its own.
+    twin = {"tag_name": "v1.4.0", "assets": [
+        {"name": "ShamsiTrayPortable-1.3.9.zip"},
+        {"name": "ShamsiTrayPortable-1.4.0.zip"},
+    ]}
+    assert UpdateChecker._find_update_asset(twin)["name"] == "ShamsiTrayPortable-1.4.0.zip"
 
 
 def test_check_returns_true_only_when_a_round_starts(checker, monkeypatch):

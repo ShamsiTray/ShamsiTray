@@ -105,12 +105,11 @@ WINDOWS_TOOLTIP_MAX_CHARS = 127
 NOMINAL_TASKBAR_LIGHT_GROUND = "#f3f3f3"
 NOMINAL_TASKBAR_DARK_GROUND = "#202020"
 
-# Autostart is OPT-OUT: a brand-new installation has no saved preference yet and
-# defaults to ENABLED. An existing explicit False must never be read as "missing"
-# and re-enabled, which is why the missing-vs-False distinction is made with
-# JsonSettings.contains() instead of a value() default.
-AUTOSTART_FIRST_RUN_DEFAULT = True
-
+# Autostart is OPT-OUT for the installed flavor and OFF for the portable one:
+# a flavor-scoped verdict that lives in config (AUTOSTART_FIRST_RUN_DEFAULT)
+# next to the Run value name the flavor selects. An existing explicit False
+# must never be read as "missing" and re-enabled - the missing-vs-False
+# distinction is made with JsonSettings.contains() in _load_settings.
 
 def _startup_executable_value() -> str:
     """The quoted executable path the autostart Run entry should hold.
@@ -273,7 +272,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         if self._autostart_pref_exists:
             self.is_open_at_login = self.settings.value(APP_CONFIG.AUTO_START_SETTING_KEY, False, type=bool)
         else:
-            self.is_open_at_login = AUTOSTART_FIRST_RUN_DEFAULT
+            self.is_open_at_login = APP_CONFIG.AUTOSTART_FIRST_RUN_DEFAULT
 
         self.always_on_top = self.settings.value(APP_CONFIG.ALWAYS_ON_TOP_SETTING_KEY, True, type=bool)
         self.calendar_widget.set_always_on_top(self.always_on_top)
@@ -1280,16 +1279,24 @@ class SystemTrayIcon(QSystemTrayIcon):
         if not sys.platform.startswith('win'):
             return
         if not self._autostart_pref_exists:
-            logger.info("No autostart preference saved yet; applying the first-run default (enabled).")
-            if self._set_startup_registry(True):
-                self.is_open_at_login = True
-                self.settings.setValue(APP_CONFIG.AUTO_START_SETTING_KEY, True)
+            # The first-run default is flavor-scoped: an installed copy opens
+            # the Run entry ON, a portable copy stays OFF (see config). The
+            # preference is persisted only after the registry op behind the
+            # default is known to have succeeded - a failed write leaves the
+            # preference unset (next launch retries the default) and the
+            # in-memory state honest for the checkbox.
+            default = APP_CONFIG.AUTOSTART_FIRST_RUN_DEFAULT
+            logger.info(f"No autostart preference saved yet; applying the "
+                        f"first-run default ({'enabled' if default else 'disabled'}).")
+            if self._set_startup_registry(default):
+                self.is_open_at_login = default
+                self.settings.setValue(APP_CONFIG.AUTO_START_SETTING_KEY, default)
             else:
                 # Do not pretend the preference was applied: keep the app state
                 # consistent with the registry result and leave the setting unset
                 # so the next launch retries the default.
                 self.is_open_at_login = False
-                logger.error("Autostart registry write failed; preference left unset and shown as disabled.")
+                logger.error("Autostart registry update failed; preference left unset and shown as disabled.")
             return
         if not self.is_open_at_login:
             # Existing explicit OFF: remain OFF. Only heal a stale Run entry.

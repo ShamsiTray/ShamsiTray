@@ -8,8 +8,11 @@ including application info, paths, settings keys, theme registry, and UI constan
 It's designed to be imported by any module that needs access to these settings.
 """
 from pathlib import Path
+import hashlib
+import logging
 import os
 import sys
+import tempfile
 
 from themes import THEME_NAMES, THEMES
 
@@ -29,6 +32,55 @@ def _theme_display_name(slug: str) -> str:
     words = [_THEME_NAME_OVERRIDES.get(w, w.capitalize())
              for w in slug.split("_")]
     return " ".join(words)
+
+
+# --- Portable flavor -------------------------------------------------------
+# The flavor (a portable zip vs an installed copy) is read ONCE at import -
+# by the class body below - and decides where this copy's data lives plus
+# every per-copy behavior scoped to it: the update asset the updater looks
+# for, the autostart Run value's name and whether the single-instance lock
+# lives beside the data or in the machine's temp dir. The marker file binds
+# the decision to what actually shipped, not to a build flag.
+PORTABLE_MARKER_FILE = "portable.flag"
+PORTABLE_DATA_DIR_NAME = "Data"
+
+
+def _installed_data_home(app_name: str) -> Path:
+    """The per-user data root of an installed copy."""
+    return Path(os.environ.get('LOCALAPPDATA',
+                               str(Path.home() / 'AppData' / 'Local'))) / app_name
+
+
+def _frozen_app_dir() -> Path:
+    """The directory the running exe lives in, frozen builds only."""
+    return Path(sys.executable).resolve().parent
+
+
+def _resolve_flavor_and_data_home(app_name: str) -> tuple[bool, Path]:
+    """(is_portable, data home) for the running copy.
+
+    Frozen + marker beside the exe is the honest portable shape. A frozen
+    copy whose marker is missing still reads portable while a settings.json
+    sits in its Data folder: the silent alternative is a data home that
+    comes up empty and reads as vanished preferences, so the fallback is
+    taken with a warning naming what was seen (main() also echoes the
+    resolved flavor into the file log at startup). Anything else - a
+    source-tree dev run above all - is the installed flavor: a checkout
+    never reads its data beside the source folder, however conveniently
+    a marker file might sit there.
+    """
+    if not getattr(sys, 'frozen', False):
+        return False, _installed_data_home(app_name)
+    app_dir = _frozen_app_dir()
+    if (app_dir / PORTABLE_MARKER_FILE).is_file():
+        return True, app_dir / PORTABLE_DATA_DIR_NAME
+    data_dir = app_dir / PORTABLE_DATA_DIR_NAME
+    if (data_dir / 'settings.json').is_file():
+        logging.getLogger(__name__).warning(
+            "No %s marker beside %s, but its %s folder exists; treating the copy as portable.",
+            PORTABLE_MARKER_FILE, app_dir, PORTABLE_DATA_DIR_NAME)
+        return True, data_dir
+    return False, _installed_data_home(app_name)
 
 
 class Config:
@@ -52,8 +104,10 @@ class Config:
     TUTORIAL_GIF_PATH = ASSETS_DIR / 'images' / 'welcome.gif'
     HOLIDAYS_FILE_PATH = ASSETS_DIR / 'data' / 'holidays.json'
 
-    # --- User Data Paths (%LOCALAPPDATA%\ShamsiTray) ---
-    USER_DATA_DIR = Path(os.environ.get('LOCALAPPDATA', str(Path.home() / 'AppData' / 'Local'))) / APP_NAME
+    # --- User Data Paths (%LOCALAPPDATA%/'APP_NAME' installed; beside the exe
+    # in a Data folder when resolved portable) ---
+    IS_PORTABLE_BUILD, USER_DATA_DIR = _resolve_flavor_and_data_home(APP_NAME)
+    APP_DIR = _frozen_app_dir() if getattr(sys, 'frozen', False) else None
     USER_LOG_DIR = USER_DATA_DIR / 'logs'
     LOG_FILE_PATH = USER_LOG_DIR / 'shamsitray.log'
     SETTINGS_FILE_PATH = USER_DATA_DIR / 'settings.json'
@@ -68,8 +122,38 @@ class Config:
         except OSError:
             return False
 
+    def instance_lock_path(self) -> Path:
+        """The single-instance lock file for this copy.
+
+        An installed copy locks inside the user-data dir, as it always has.
+        A portable copy locks per-app-folder in the machine's temp dir
+        instead: QLockFile proves a dead owner by pid only on the same
+        host, and the lock is held with stale-expiry disabled - a stick
+        carried between machines would otherwise find every later host
+        reading its leftover lock as "already running". Hashing the
+        machine-local name keeps one folder to one lock; the identity is
+        realpath-then-normcase normalized first, so 8.3-spelled and
+        case-different spellings of one folder hash the same.
+        """
+        if not self.IS_PORTABLE_BUILD:
+            return self.USER_DATA_DIR / "app.lock"
+        identity = os.path.normcase(os.path.realpath(str(self.APP_DIR)))
+        digest = hashlib.sha1(identity.encode('utf-8', 'surrogatepass')).hexdigest()[:16]
+        return Path(tempfile.gettempdir()) / f"{self.APP_NAME}-{digest}.lock"
+
     # --- Settings Keys (for QSettings / JsonSettings) ---
     AUTO_START_SETTING_KEY = "General/OpenAtLogin"
+    # Flavor-scoped autostart policy, read per-call by every consumer (the
+    # controller, the settings migration) so an injected flavor verdict drives
+    # them in tests. A portable copy registers under its own Run value name -
+    # an installed copy on the same machine owns plain APP_NAME, and neither
+    # flavor may heal the other's entry - and a portable copy's first run does
+    # NOT turn autostart on: silently writing a Run key on every machine a
+    # stick is plugged into is exactly what a portable distribution must not
+    # do. The contains()-over-value() missing-vs-False distinction the
+    # controller applies to the preference keeps its home in app_controller.
+    AUTOSTART_RUN_VALUE_NAME = "ShamsiTray Portable" if IS_PORTABLE_BUILD else APP_NAME
+    AUTOSTART_FIRST_RUN_DEFAULT = not IS_PORTABLE_BUILD
     CURRENT_THEME_CHOICE_SETTING_KEY = "Appearance/ThemeChoice"
     # The gallery's favorite themes: a JSON list of theme keys, written the
     # moment a star is toggled (a favorite is a bookmark, not part of the
