@@ -1,7 +1,13 @@
 """Tests for config: paths, settings keys, digit maps, themes and helpers."""
+import logging
+import sys
+import tempfile
+from pathlib import Path
+
 import pytest
 
-from config import APP_CONFIG, Config
+from config import (APP_CONFIG, Config,
+                    _installed_data_home, _resolve_flavor_and_data_home)
 
 
 def test_app_identity():
@@ -131,6 +137,105 @@ def test_new_instance_is_independent():
     assert fresh.APP_NAME == APP_CONFIG.APP_NAME
     # Class-level paths resolve the same for every instance.
     assert fresh.PROJECT_ROOT == APP_CONFIG.PROJECT_ROOT
+
+
+# --- portable flavor --------------------------------------------------------------
+
+def _freeze_as(monkeypatch, exe_dir):
+    """Pretend the interpreter is a frozen exe inside `exe_dir`."""
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(exe_dir / "ShamsiTray.exe"))
+    return exe_dir / "ShamsiTray.exe"
+
+
+def test_dev_run_is_never_portable_even_with_a_marker(monkeypatch, tmp_path):
+    """A source checkout never reads its data beside the source folder, however
+    conveniently a marker might sit there - the resolver answers the frozen
+    check before anything else."""
+    exe = _freeze_as(monkeypatch, tmp_path)
+    exe.parent.joinpath("portable.flag").write_text("")
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    assert _resolve_flavor_and_data_home(APP_CONFIG.APP_NAME) == (
+        False, _installed_data_home(APP_CONFIG.APP_NAME))
+
+
+def test_marker_beside_the_frozen_exe_resolves_portable(monkeypatch, tmp_path):
+    exe = _freeze_as(monkeypatch, tmp_path)
+    exe.parent.joinpath("portable.flag").write_text("")
+    assert _resolve_flavor_and_data_home(APP_CONFIG.APP_NAME) == (
+        True, tmp_path / "Data")
+
+
+def test_missing_marker_with_live_data_falls_back_to_portable(monkeypatch, tmp_path):
+    """A deleted marker must not silently move the data home to LocalAppData -
+    that reads as vanished preferences. A Data folder holding a settings.json
+    is unambiguous portable evidence, and the fallback logs why."""
+    _freeze_as(monkeypatch, tmp_path)
+    (tmp_path / "Data").mkdir()
+    (tmp_path / "Data" / "settings.json").write_text("{}", encoding="utf-8")
+    # capture config's own logger: utils.logger sets propagate False, so
+    # messages must be observed on the named logger directly (suite convention).
+    records = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    capture = _Capture()
+    logger = logging.getLogger("config")
+    logger.addHandler(capture)
+    try:
+        verdict = _resolve_flavor_and_data_home(APP_CONFIG.APP_NAME)
+    finally:
+        logger.removeHandler(capture)
+    assert verdict == (True, tmp_path / "Data")
+    assert records and "portable.flag" in records[0]
+
+
+def test_frozen_without_marker_or_data_is_the_installed_flavor(monkeypatch, tmp_path):
+    _freeze_as(monkeypatch, tmp_path)
+    assert _resolve_flavor_and_data_home(APP_CONFIG.APP_NAME) == (
+        False, _installed_data_home(APP_CONFIG.APP_NAME))
+
+
+def test_this_non_portable_run_wires_the_installed_data_home():
+    """The class body resolves once at import; on every dev/CI run (not frozen)
+    that verdict is the installed flavor, and the real attributes follow it."""
+    assert APP_CONFIG.IS_PORTABLE_BUILD is False
+    assert APP_CONFIG.USER_DATA_DIR == _installed_data_home(APP_CONFIG.APP_NAME)
+    assert APP_CONFIG.instance_lock_path() == APP_CONFIG.USER_DATA_DIR / "app.lock"
+
+def test_portable_lock_hashes_the_app_dir_into_temp(tmp_path, monkeypatch):
+    monkeypatch.setattr(Config, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(Config, "APP_DIR", tmp_path)
+    lock = APP_CONFIG.instance_lock_path()
+    assert lock.parent == Path(tempfile.gettempdir())
+    assert lock.name.startswith("ShamsiTray-")
+    assert lock != APP_CONFIG.USER_DATA_DIR / "app.lock"
+    # Spelling variants of the same folder must reach the same lock: normcase
+    # folds case, so an upper-cased spelling hashes identically (realpath runs
+    # first because 8.3 spellings of the same dir do not share the long form).
+    upper = Path(str(tmp_path).upper())
+    monkeypatch.setattr(Config, "APP_DIR", upper)
+    assert APP_CONFIG.instance_lock_path() == lock
+    monkeypatch.setattr(Config, "APP_DIR", tmp_path / "elsewhere")
+    assert APP_CONFIG.instance_lock_path().name != lock.name
+
+
+def test_portable_lock_treats_the_8_3_spelling_as_the_same_folder(tmp_path, monkeypatch):
+    import ctypes
+
+    short = ctypes.create_unicode_buffer(260)
+    long_form = str(tmp_path)
+    if ctypes.windll.kernel32.GetShortPathNameW(long_form, short, 260) == 0:
+        pytest.skip("volume does not produce 8.3 names")
+    if short.value == long_form:
+        pytest.skip("8.3 name equals the long form")
+    monkeypatch.setattr(Config, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(Config, "APP_DIR", tmp_path)
+    long_lock = APP_CONFIG.instance_lock_path().name
+    monkeypatch.setattr(Config, "APP_DIR", Path(short.value))
+    assert APP_CONFIG.instance_lock_path().name == long_lock
 
 
 def test_theme_map_covers_the_gallery_catalogue():

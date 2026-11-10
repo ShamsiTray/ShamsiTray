@@ -60,6 +60,29 @@ def test_second_run_is_a_noop(events_path, tmp_path):
     assert s.value(APP_CONFIG.CURRENT_THEME_CHOICE_SETTING_KEY) == "light"
 
 
+def test_portable_migration_skips_the_autostart_preference(events_path, tmp_path, monkeypatch):
+    """A portable copy must not inherit the installed copy's autostart opt-in:
+    the Run key of this machine's hive belongs to the flavor that registered
+    it, so that one key stays out of the portable store while everything
+    else migrates as usual and the flag still sets (this is not a retry)."""
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    legacy = FakeLegacy({
+        APP_CONFIG.AUTO_START_SETTING_KEY: "true",
+        APP_CONFIG.CURRENT_THEME_CHOICE_SETTING_KEY: "dark",
+        LEGACY_USER_EVENTS_SETTING_KEY: {"1403-07-07": {"text": "x"}},
+    })
+    s = JsonSettings(tmp_path / "settings.json")
+
+    migrate_from_registry(s, legacy=legacy)
+
+    assert not s.contains(APP_CONFIG.AUTO_START_SETTING_KEY)
+    assert s.value(APP_CONFIG.CURRENT_THEME_CHOICE_SETTING_KEY) == "dark"
+    assert event_io.load_user_events() == {
+        "1403-07-07": {"text": "x", "recurrence": "none", "remove_after_finish": False},
+    }
+    assert s.value(_MIGRATION_FLAG_KEY, False, type=bool) is True
+
+
 def test_migrates_serialized_string_event_blob(events_path, tmp_path):
     legacy = FakeLegacy({
         LEGACY_USER_EVENTS_SETTING_KEY: json.dumps({"1403/07/07": {"text": "from string"}}),

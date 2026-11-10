@@ -38,8 +38,15 @@ logger = logging.getLogger(__name__)
 
 NETWORK_TIMEOUT_MS = 20000  # slow GitHub routes timed out at 15s too often
 DOWNLOAD_INACTIVITY_TIMEOUT_MS = 30000  # stalled-transfer watchdog
+# The release asset each flavor consumes: an installed copy updates by running
+# the Inno installer; a portable copy replaces itself from the self-contained
+# zip (staged and swapped by the updater). A release carries both, so each
+# shape must land the flavor on its OWN asset, never on the other's; the
+# mirror-spelled prefixes keep old-asset re-uploads from matching twice.
 INSTALLER_ASSET_PREFIX = "ShamsiTraySetup"
 INSTALLER_ASSET_SUFFIX = ".exe"
+PORTABLE_ZIP_ASSET_PREFIX = "ShamsiTrayPortable"
+PORTABLE_ZIP_ASSET_SUFFIX = ".zip"
 DAY_MS = 24 * 60 * 60 * 1000
 
 # Test hook: point the holiday check at a local server (e.g.
@@ -52,9 +59,9 @@ HOLIDAYS_URL_ENV = "SHAMSITRAY_HOLIDAYS_URL"
 # Round-state vocabulary for the round_finished(app, holidays) signal.
 # App: "update_found" / "current" / "unavailable" / "failed" / "skipped"
 # (holidays-only round). "unavailable" = a newer release EXISTS but cannot be
-# offered safely (no installer asset, no valid sha256 digest, untrusted URL) -
-# reporting that as "current" would tell a manual check «بروز است» while a
-# newer release sits on the server.
+# offered safely (no update asset for this flavor, no valid sha256 digest,
+# untrusted URL) - reporting that as "current" would tell a manual check
+# «بروز است» while a newer release sits on the server.
 # Holidays: "updated" / "current" / "failed".
 APP_STATE_UPDATE_FOUND = "update_found"
 APP_STATE_CURRENT = "current"
@@ -190,6 +197,33 @@ def file_sha256(path) -> Optional[str]:
 def should_notify(latest_version: str, ignored_version: Optional[str]) -> bool:
     """Auto checks stay quiet about versions the user chose to ignore."""
     return latest_version != ignored_version
+
+
+def _asset_flavor_shape() -> Tuple[str, str]:
+    """(asset name prefix, suffix) the running flavor consumes."""
+    if APP_CONFIG.IS_PORTABLE_BUILD:
+        return PORTABLE_ZIP_ASSET_PREFIX, PORTABLE_ZIP_ASSET_SUFFIX
+    return INSTALLER_ASSET_PREFIX, INSTALLER_ASSET_SUFFIX
+
+
+def _find_update_asset(payload: dict, prefix: str, suffix: str) -> Optional[dict]:
+    """The release asset named by the given shape, or None."""
+    candidates = []
+    for asset in payload.get('assets', []):
+        name = str(asset.get('name', ''))
+        if name.startswith(prefix) and name.endswith(suffix):
+            candidates.append(asset)
+    if len(candidates) <= 1:
+        return candidates[0] if candidates else None
+    # A release can carry more than one matching asset (re-upload, legacy
+    # naming). Prefer the one carrying the release's own version tag so a
+    # stale sibling asset is never offered by accident.
+    tag = str(payload.get('tag_name', '')).lstrip('vV ')
+    if tag:
+        for asset in candidates:
+            if tag in str(asset.get('name', '')):
+                return asset
+    return candidates[0]
 
 
 class UpdateChecker(QObject):
@@ -406,20 +440,20 @@ class UpdateChecker(QObject):
             if not is_newer_version(tag, APP_CONFIG.APP_VERSION):
                 logger.info(f"App is up to date (latest release: {tag or 'unknown'}).")
                 return
-            asset = self._find_installer_asset(payload)
+            asset = self._find_update_asset(payload)
             if asset is None:
                 # A newer release exists but cannot be offered: the round must
                 # report "unavailable", not "current".
                 self._app_unavailable = True
-                logger.warning(f"Release {tag} has no setup installer asset; the app update offer is unavailable.")
+                logger.warning(f"Release {tag} has no update asset for this copy's flavor; the app update offer is unavailable.")
                 return
             sha256 = digest_hex(str(asset.get('digest', '')))
             if not is_valid_sha256(sha256):
                 # A release without a verifiable digest is never offered: an
                 # empty digest would compare equal and skip the download's final
-                # sha256 check, accepting the installer unverified.
+                # sha256 check, accepting the update asset unverified.
                 self._app_unavailable = True
-                logger.warning(f"Release {tag} installer has no valid sha256 digest; the app update offer is unavailable.")
+                logger.warning(f"Release {tag} update asset has no valid sha256 digest; the app update offer is unavailable.")
                 return
             download_url = str(asset['browser_download_url'])
             if not is_safe_download_url(download_url):
@@ -427,7 +461,7 @@ class UpdateChecker(QObject):
                 # against corruption, not a tampered response - an unexpected
                 # host/scheme is refused outright.
                 self._app_unavailable = True
-                logger.warning(f"Release {tag} installer URL is not a trusted GitHub https URL; the app update offer is unavailable.")
+                logger.warning(f"Release {tag} update asset URL is not a trusted GitHub https URL; the app update offer is unavailable.")
                 return
             version = tag.lstrip('vV ')
             self._app_found = (version, download_url, sha256)
@@ -439,23 +473,9 @@ class UpdateChecker(QObject):
             self._finish_request()
 
     @staticmethod
-    def _find_installer_asset(payload: dict) -> Optional[dict]:
-        candidates = []
-        for asset in payload.get('assets', []):
-            name = str(asset.get('name', ''))
-            if name.startswith(INSTALLER_ASSET_PREFIX) and name.endswith(INSTALLER_ASSET_SUFFIX):
-                candidates.append(asset)
-        if len(candidates) <= 1:
-            return candidates[0] if candidates else None
-        # A release can carry more than one matching asset (re-upload, legacy
-        # naming). Prefer the one carrying the release's own version tag so a
-        # stale sibling asset is never offered by accident.
-        tag = str(payload.get('tag_name', '')).lstrip('vV ')
-        if tag:
-            for asset in candidates:
-                if tag in str(asset.get('name', '')):
-                    return asset
-        return candidates[0]
+    def _find_update_asset(payload: dict) -> Optional[dict]:
+        """The release asset the running flavor consumes (config's verdict)."""
+        return _find_update_asset(payload, *_asset_flavor_shape())
 
     def _on_holidays_reply(self, reply: QNetworkReply):
         try:

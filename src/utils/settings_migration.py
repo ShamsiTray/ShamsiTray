@@ -51,6 +51,13 @@ def migrate_from_registry(settings: JsonSettings, legacy=None) -> None:
     migrated: list = []
     try:
         for key in _SETTING_KEYS:
+            # The autostart preference belongs to the flavor that registered
+            # the Run entry: a portable copy starting on this machine must not
+            # inherit the installed copy's opt-in (config's flavor-scoped
+            # autostart policy) - the copied Run value would silently point a
+            # second copy into a path that may not even exist here.
+            if key == APP_CONFIG.AUTO_START_SETTING_KEY and APP_CONFIG.IS_PORTABLE_BUILD:
+                continue
             value = legacy.value(key)
             # JSON wins: a key already living in the JSON store (the app ran
             # on the new store before, or a partial migration retried) must

@@ -37,7 +37,8 @@ def main():
     # that kept popping up as stderr noise after normal operations.
     install_qt_message_handler()
 
-    logger.info(f"Starting {APP_CONFIG.APP_NAME} v{APP_CONFIG.APP_VERSION}")
+    logger.info(f"Starting {APP_CONFIG.APP_NAME} v{APP_CONFIG.APP_VERSION} "
+                f"({'portable' if APP_CONFIG.IS_PORTABLE_BUILD else 'installed'} flavor)")
 
     try:
         verify_assets()
@@ -82,10 +83,12 @@ def main():
     # the same settings and events files. The lock must also cover the one-time
     # registry->JSON migration, which is exactly the kind of stateful step two
     # near-simultaneous launches could both run before either acquired a later
-    # lock. The lock lives in the user-data dir and auto-heals when a crashed
-    # process leaves it behind (QLockFile tests staleness itself).
+    # lock. The lock lives in the user-data dir for an installed copy and in
+    # the machine's temp dir for a portable one (see Config.instance_lock_path),
+    # and auto-heals when a crashed process leaves it behind (QLockFile tests
+    # staleness itself).
     APP_CONFIG.ensure_user_data_dirs()
-    lock = QLockFile(str(APP_CONFIG.USER_DATA_DIR / "app.lock"))
+    lock = QLockFile(str(APP_CONFIG.instance_lock_path()))
     # The lock guards the app for its whole runtime, so it must never expire by
     # age: Qt documents that a resource protected indefinitely should always
     # call setStaleLockTime(0). Zero only turns the timestamp expiry off - a

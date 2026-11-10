@@ -1438,6 +1438,19 @@ def _patch_windows(monkeypatch):
     monkeypatch.setattr(controller_module.sys, "platform", "win32")
 
 
+def _patch_portable_flavor(monkeypatch, on=True):
+    """Drive the flavor verdicts the autostart policy reads at call time.
+
+    The policy asks config for the Run value name and the first-run default
+    (and the migration keys off IS_PORTABLE_BUILD), so the portable shape
+    needs no module reload - flipping the attrs before the boot is enough.
+    """
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", on)
+    monkeypatch.setattr(APP_CONFIG, "AUTOSTART_RUN_VALUE_NAME",
+                        "ShamsiTray Portable" if on else APP_CONFIG.APP_NAME)
+    monkeypatch.setattr(APP_CONFIG, "AUTOSTART_FIRST_RUN_DEFAULT", not on)
+
+
 def _executable_value():
     return controller_module._startup_executable_value()
 
@@ -1468,6 +1481,51 @@ def test_fresh_install_registry_failure_leaves_preference_unset(user_data, qtbot
     assert tray.is_open_at_login is False
     assert not tray.settings.contains(APP_CONFIG.AUTO_START_SETTING_KEY)
     assert fake_startup_registry.entry_exists is False
+
+
+def test_portable_first_run_defaults_autostart_off(user_data, qtbot, monkeypatch, fake_startup_registry):
+    """Portable flavor, fresh data: the first-run default is OFF - nothing is
+    ever written to the Run key (a stick must not silently turn itself on on
+    every machine it meets) and the OFF verdict is persisted so later boots
+    take the explicit-OFF path instead of re-deriving the default."""
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+
+    tray = _boot_tray(user_data, registry=fake_startup_registry)
+
+    assert tray.is_open_at_login is False
+    assert fake_startup_registry.writes == []
+    assert tray.settings.value(APP_CONFIG.AUTO_START_SETTING_KEY, True, type=bool) is False
+
+
+def test_portable_default_off_failed_delete_leaves_preference_unset(user_data, qtbot, monkeypatch, fake_startup_registry):
+    """The failing-op symmetry of the portable default: a delete that cannot
+    complete keeps the preference unset (next launch retries the default)
+    instead of persisting an OP whose outcome the registry disowns."""
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    fake_startup_registry.fail_deletes = True
+
+    tray = _boot_tray(user_data, registry=fake_startup_registry)
+
+    assert tray.is_open_at_login is False
+    assert not tray.settings.contains(APP_CONFIG.AUTO_START_SETTING_KEY)
+
+
+def test_portable_preference_off_heals_only_its_own_stale_entry(user_data, qtbot, monkeypatch, fake_startup_registry):
+    """An explicit OFF on a portable copy heals a stale Run entry under the
+    portable value name and never re-enables - the portable copy's whole
+    relationship with the hive goes through its own name."""
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    fake_startup_registry.value = r'"C:\portable\ShamsiTray.exe"'  # stale entry
+
+    tray = _boot_tray(user_data, {APP_CONFIG.AUTO_START_SETTING_KEY: False},
+                      registry=fake_startup_registry)
+
+    assert tray.is_open_at_login is False
+    assert fake_startup_registry.deletes == 1
+    assert fake_startup_registry.writes == []
 
 
 def test_existing_disabled_preference_stays_off(user_data, qtbot, monkeypatch, fake_startup_registry):
