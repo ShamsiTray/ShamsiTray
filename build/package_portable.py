@@ -4,11 +4,15 @@ One release step:
 
     python build/package_portable.py
 
-Steps: the 4-way version gate, PyInstaller builds the Qt-free updater
-(onefile, its own version resource from build/updater_details.txt), the built
-exe must read back the configured file version, then it must pass its own
-``--self-check`` (no leaked Qt module may ever reach a bundle), and finally
-the app tree is packaged into ShamsiTrayPortable-<version>.zip.
+Steps: the 4-way version gate, the packaging folder is refreshed from the
+freeze (dist/ShamsiTray - the by-hand copy whose omission once shipped
+yesterday's exe under today's bundle name), PyInstaller builds the Qt-free
+updater (onefile, its own version resource from build/updater_details.txt),
+the built exe must read back the configured file version, then it must pass
+its own ``--self-check`` (no leaked Qt module may ever reach a bundle), the
+staged app tree itself is judged (binding dirs, the tray exe's version
+stamp, its mtime against the newest freeze input), and finally the tree is
+packaged into ShamsiTrayPortable-<version>.zip.
 
 Zip layout - pinned to what the updater's extractor joins onto its staging
 folder (src/updater_main.py::_stage_new_tree):
@@ -54,6 +58,35 @@ ZIP_ASSET_NAME_PREFIX = "ShamsiTrayPortable"
 
 UPDATER_EXE_NAME = pc.UPDATER_EXE_NAME
 
+# The freeze's landing zone and the folder BOTH release flavors package
+# (the installer script and this packager): PyInstaller writes the freeze
+# under dist/<exe-stem>, and the packager replaces the packaging folder
+# with it - one name per role, spelled once.
+DEFAULT_PACKAGING_DIR = ROOT / "output" / "ShamsiTray"
+FROZEN_APP_TREE = ROOT / "dist" / Path(pc.APP_EXE_NAME).stem
+
+# The freeze's data inputs, exactly as PyinstallerConfig.json bundles them
+# (never the git-ignored PSD/screenshot/badge siblings): a change to any of
+# them is a change the frozen exe cannot carry. A new bundled asset must
+# join both this list and that config.
+BUNDLED_ASSET_INPUTS = (
+    "assets/fonts",
+    "assets/data/holidays.json",
+    "assets/images/icons/icon.ico",
+    "assets/images/welcome.gif",
+)
+
+# Not freeze inputs: the test suite's bytecode lands here fresh on every
+# run and must never read as a source change.
+_IGNORED_INPUT_DIRS = {"__pycache__"}
+_IGNORED_INPUT_SUFFIXES = (".pyc", ".pyo")
+
+# The app tree is a PySide6 freeze; these top-level directories are its
+# shape. A mixed-venv freeze (a second Qt binding beside PySide6) boots
+# fine, so the tree's own shape is the only place the drift can be refused.
+REQUIRED_BINDING_DIRS = ("PySide6", "shiboken6")
+REFUSED_BINDING_DIRS = ("PyQt6", "greenlet")
+
 
 class PackagingError(Exception):
     """A release-blocking packaging verdict; main() prints it and exits."""
@@ -71,6 +104,139 @@ def _check_dist_purity(dist: Path) -> None:
             f"{dist / pc.PORTABLE_DATA_DIR_NAME} exists inside the app tree "
             "- a user store never rides a release bundle; repackage from a "
             "clean tree (the update swap moves the user's Data by rename).")
+
+
+def _check_app_bindings(dist: Path) -> None:
+    """The tree must be the PySide6 freeze the release claims to package."""
+    for name in REQUIRED_BINDING_DIRS:
+        if not (dist / name).is_dir():
+            raise PackagingError(
+                f"the app tree misses the {name}/ binding directory ({dist}) "
+                "- it is not the PySide6 freeze the release packages; "
+                "re-freeze the app")
+    for name in REFUSED_BINDING_DIRS:
+        if (dist / name).is_dir():
+            raise PackagingError(
+                f"{name}/ sits in the app tree ({dist}) - a mixed-venv "
+                "freeze must never be packaged; re-freeze in the PySide6 "
+                "venv")
+
+
+def _check_app_exe_version(dist: Path, version: str) -> None:
+    """The staged tray exe must carry the release's own file version.
+
+    The packaging folder (output/ShamsiTray) is refreshed by hand between
+    freezes, so a stale copy is a real hazard: the version stamp is the one
+    check that can fail loudly against yesterday's freeze. It rides the same
+    read-back the updater gate runs (verify_updater).
+    """
+    exe = dist / pc.APP_EXE_NAME
+    if not exe.is_file():
+        raise PackagingError(
+            f"the app tree carries no {pc.APP_EXE_NAME} ({dist})")
+    expected = f"{version}.0"
+    stamp = _read_back_version(exe)
+    if stamp != expected:
+        raise PackagingError(
+            f"{pc.APP_EXE_NAME} carries file version {stamp or 'unknown'}, "
+            f"expected {expected} - the app tree is stale; re-freeze the "
+            "app and refresh the packaging folder")
+
+
+def gate_app_tree(dist: Path, version: str) -> None:
+    """Every judgment the staged tree must pass before any packaging.
+
+    The installer flow runs it too (build_installer): both release flavors
+    package the same refreshed folder, so one gate guards them both.
+    """
+    _check_dist_purity(dist)
+    _check_app_bindings(dist)
+    _check_app_exe_version(dist, version)
+    _check_tree_freshness(dist)
+
+
+def refresh_packaging_tree(source: Path, target: Path) -> None:
+    """Replace the packaging folder with the current freeze.
+
+    The copy from dist/<exe-stem> to the packaging folder used to be a
+    by-hand step - the one manual act whose omission shipped yesterday's
+    exe under today's bundle name (a frozen E2E packaged a stale exe
+    exactly this way). The packager owns it now: the freeze must exist and
+    be pure BEFORE the old packaging folder is deleted, so a bad freeze
+    never clobbers a good tree, and a folder a running copy holds refuses
+    the refresh instead of half-updating it.
+    """
+    if not source.is_dir():
+        raise PackagingError(
+            f"the freeze to refresh from was not found: {source} - freeze "
+            "the app first (build/PyinstallerConfig.json)")
+    _check_dist_purity(source)
+    if target.exists():
+        try:
+            shutil.rmtree(target)
+        except OSError as e:
+            raise PackagingError(
+                f"the packaging folder could not be cleared ({e}) - a "
+                "running copy of the app may hold it; exit that copy and "
+                "re-run")
+    shutil.copytree(source, target)
+
+
+def _newest_freeze_input(root: Path) -> Optional[Tuple[float, str]]:
+    """The newest mtime among the freeze's inputs, with its owning file.
+
+    The whole pathex (src/) plus the entry script plus exactly the bundled
+    data. `root` is a parameter so tests can drive a fake repository.
+    """
+    newest: Optional[Tuple[float, str]] = None
+
+    def consider(path: Path) -> None:
+        nonlocal newest
+        mtime = path.stat().st_mtime
+        if newest is None or mtime > newest[0]:
+            newest = (mtime, path.relative_to(root).as_posix())
+
+    def walk_dir(base: Path) -> None:
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = [d for d in dirnames
+                           if d not in _IGNORED_INPUT_DIRS]
+            for name in filenames:
+                if name.endswith(_IGNORED_INPUT_SUFFIXES):
+                    continue
+                consider(Path(dirpath) / name)
+
+    for relative in ("run.py", "src", *BUNDLED_ASSET_INPUTS):
+        path = root / relative
+        if path.is_file():
+            consider(path)
+        elif path.is_dir():
+            walk_dir(path)
+    return newest
+
+
+def _check_tree_freshness(dist: Path, root: Optional[Path] = None) -> None:
+    """The staged exe must be newer than the newest freeze input.
+
+    The version stamp cannot see same-version staleness: a source change
+    AFTER the freeze leaves the staged exe right-versioned, older code -
+    exactly how a frozen E2E shipped a stale exe. The walk is the catch.
+    Runs after _check_app_exe_version, which already refuses a missing exe.
+    """
+    root = root if root is not None else ROOT
+    newest = _newest_freeze_input(root)
+    if newest is None:
+        return
+    exe = dist / pc.APP_EXE_NAME
+    if not exe.is_file():
+        raise PackagingError(
+            f"the app tree carries no {pc.APP_EXE_NAME} ({dist})")
+    if exe.stat().st_mtime < newest[0]:
+        raise PackagingError(
+            f"{pc.APP_EXE_NAME} predates a source change ({newest[1]} is "
+            "newer than the staged exe) - the app tree is stale; re-freeze "
+            "the app and re-run packaging (a branch switch or a fresh "
+            "checkout also refreshes the sources' stamps - a re-freeze "
+            "resolves that too)")
 
 
 def _write_manifest(staging: Path) -> None:
@@ -174,7 +340,7 @@ def package_portable(dist: Path, updater_exe: Path, out_dir: Path,
         raise PackagingError(
             f"the built updater exe is missing: {updater_exe} - build it "
             "with this script or pass --updater-exe")
-    _check_dist_purity(dist)
+    gate_app_tree(dist, version)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     zip_path = out_dir / f"{ZIP_ASSET_NAME_PREFIX}-{version}.zip"
@@ -265,9 +431,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         description="Package the portable release bundle "
                     "(ShamsiTrayPortable-<version>.zip).")
     parser.add_argument(
-        "--dist", type=Path, default=ROOT / "output" / "ShamsiTray",
+        "--dist", type=Path, default=DEFAULT_PACKAGING_DIR,
         help="the clean PyInstaller app tree the installer also packages "
-             "(default: output/ShamsiTray)")
+             "(default: output/ShamsiTray; an explicit --dist skips the "
+             "refresh)")
+    parser.add_argument(
+        "--refresh", action=argparse.BooleanOptionalAction, default=True,
+        help="replace the packaging folder with the current freeze "
+             "(dist/ShamsiTray) before packaging - the by-hand copy whose "
+             "omission shipped yesterday's exe once (default: on, and only "
+             "for the default packaging folder)")
     parser.add_argument(
         "--out", type=Path, default=ROOT / "output",
         help="where the bundle zip is written (default: output)")
@@ -286,6 +459,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not version:
         print("build/check_versions.py: APP_VERSION unreadable", file=sys.stderr)
         return 2
+
+    if args.refresh and args.dist == DEFAULT_PACKAGING_DIR:
+        try:
+            refresh_packaging_tree(FROZEN_APP_TREE, args.dist)
+        except PackagingError as e:
+            print(f"PORTABLE PACKAGING FAILED: {e}", file=sys.stderr)
+            return 1
 
     try:
         updater_exe = (Path(args.updater_exe) if args.updater_exe

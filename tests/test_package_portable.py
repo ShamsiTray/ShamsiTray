@@ -9,21 +9,36 @@ updater's sha256 record check, its manifest-set equivalence, and its full
 swap. The version gate (build/check_versions.py, now 4-way) is second here:
 fake repositories drive its mismatch logic without touching the real ones.
 """
+import os
+import re
+import shutil
 import sys
 import unicodedata
 import zipfile
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 
 import pytest
 
 import portable_common as pc
 import updater_main as um
+from core.update_checker import (INSTALLER_ASSET_PREFIX, INSTALLER_ASSET_SUFFIX,
+                                 _find_update_asset)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "build"))
 import package_portable as pkg  # noqa: E402
+import build_installer as bi  # noqa: E402
 import check_versions  # noqa: E402
 
 ZIP_VERSION = "2.0.0"
+
+
+@pytest.fixture(autouse=True)
+def stamp_tray_exe_version(monkeypatch):
+    """The fake trees' tray exe is not a real PE file, so the version gate
+    reads a stamp of its own here; the dedicated tests below patch again."""
+    monkeypatch.setattr(pkg, "_read_back_version",
+                        lambda exe: f"{ZIP_VERSION}.0")
 
 
 def make_dist(tmp_path):
@@ -31,6 +46,7 @@ def make_dist(tmp_path):
     NFC pin only bites when the walk carries more than ASCII."""
     dist = tmp_path / "dist" / "ShamsiTray"
     (dist / "PySide6" / "plugins").mkdir(parents=True)
+    (dist / "shiboken6").mkdir()
     (dist / pc.APP_EXE_NAME).write_bytes(b"app-exe")
     (dist / "PySide6" / "QtCore.pyd").write_bytes(b"qt")
     (dist / "PySide6" / "plugins" / "qwindows.dll").write_bytes(b"plat")
@@ -146,6 +162,301 @@ def test_a_lived_in_app_tree_is_never_packaged(tmp_path):
 def test_a_missing_app_tree_is_refused(tmp_path):
     with pytest.raises(pkg.PackagingError, match="not found"):
         package(tmp_path, dist=tmp_path / "gone")
+
+
+# --- what the staged tree itself must be -----------------------------------------
+
+def test_an_app_tree_missing_a_binding_dir_is_refused(tmp_path):
+    """The tree's shape is the release's claim: a freeze without the
+    PySide6/shiboken6 binding dirs is not the app the installer packages."""
+    dist = make_dist(tmp_path)
+    shutil.rmtree(dist / "shiboken6")
+    with pytest.raises(pkg.PackagingError, match="shiboken6"):
+        package(tmp_path, dist=dist)
+
+
+def test_a_mixed_binding_tree_is_refused(tmp_path):
+    """The drift the gate exists for: a mixed-venv freeze froze a second Qt
+    binding beside PySide6 - the app boots from such a tree, so only the
+    packager can refuse it."""
+    dist = make_dist(tmp_path)
+    (dist / "PyQt6").mkdir()
+    (dist / "greenlet" / "extra").mkdir(parents=True)
+    with pytest.raises(pkg.PackagingError, match="PyQt6"):
+        package(tmp_path, dist=dist)
+
+
+def test_an_app_tree_without_the_tray_exe_is_refused(tmp_path):
+    dist = make_dist(tmp_path)
+    (dist / pc.APP_EXE_NAME).unlink()
+    with pytest.raises(pkg.PackagingError, match="ShamsiTray.exe"):
+        package(tmp_path, dist=dist)
+
+
+def test_a_stale_tray_exe_version_refuses_packaging(tmp_path, monkeypatch):
+    """The packaging folder is refreshed by hand between freezes - a copy
+    from yesterday's freeze must stop the packaging instead of shipping its
+    exe under today's bundle name."""
+    monkeypatch.setattr(pkg, "_read_back_version", lambda exe: "1.3.9.0")
+    dist = make_dist(tmp_path)
+    with pytest.raises(pkg.PackagingError, match="1.3.9.0"):
+        package(tmp_path, dist=dist)
+
+
+def test_an_unreadable_tray_exe_version_refuses_packaging(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(pkg, "_read_back_version", lambda exe: None)
+    dist = make_dist(tmp_path)
+    with pytest.raises(pkg.PackagingError, match="unknown"):
+        package(tmp_path, dist=dist)
+
+
+def _fresh_source_tree(tmp_path):
+    """A fake repository: the freeze's inputs (src/, run.py, one bundled
+    asset) beside the fake dist the gates judge."""
+    root = tmp_path
+    (root / "src").mkdir()
+    (root / "src" / "main.py").write_text("APP = 1\n", encoding="utf-8")
+    (root / "run.py").write_text("main()\n", encoding="utf-8")
+    (root / "assets" / "data").mkdir(parents=True)
+    (root / "assets" / "data" / "holidays.json").write_text("[]",
+                                                            encoding="utf-8")
+    return root, make_dist(root)
+
+
+_FROZEN_LAST_WEEK = 1_000_000.0
+
+
+def test_a_tree_older_than_a_source_change_is_refused(tmp_path):
+    """Same-version staleness is invisible to the version stamp: a source
+    change after the freeze leaves the staged exe right-versioned, older
+    code - the mtime walk is the refusal that catches it."""
+    root, dist = _fresh_source_tree(tmp_path)
+    os.utime(dist / pc.APP_EXE_NAME,
+             (_FROZEN_LAST_WEEK, _FROZEN_LAST_WEEK))
+
+    with pytest.raises(pkg.PackagingError, match="re-freeze"):
+        pkg._check_tree_freshness(dist, root=root)
+
+
+def test_a_fresh_tree_passes_the_freshness_gate(tmp_path):
+    root, dist = _fresh_source_tree(tmp_path)
+    pkg._check_tree_freshness(dist, root=root)
+
+
+def test_bytecode_never_counts_as_a_source_change(tmp_path):
+    """The suite's __pycache__ lands fresh on every run - it is not a change
+    the frozen exe could carry, so it must never read as one."""
+    root, dist = _fresh_source_tree(tmp_path)
+    pycache = root / "src" / "__pycache__"
+    pycache.mkdir()
+    (pycache / "main.cpython-312.pyc").write_bytes(b"junk")
+
+    pkg._check_tree_freshness(dist, root=root)
+
+
+def test_a_stale_bundled_asset_is_refused(tmp_path):
+    """The bundled data is a freeze input exactly like src/: yesterday's
+    holidays.json under today's bundle name is the same staleness."""
+    root, dist = _fresh_source_tree(tmp_path)
+    os.utime(dist / pc.APP_EXE_NAME,
+             (_FROZEN_LAST_WEEK, _FROZEN_LAST_WEEK))
+    os.utime(root / "src" / "main.py", (_FROZEN_LAST_WEEK, _FROZEN_LAST_WEEK))
+    os.utime(root / "run.py", (_FROZEN_LAST_WEEK, _FROZEN_LAST_WEEK))
+    # holidays.json stays fresh - the one newest input, naming itself.
+
+    with pytest.raises(pkg.PackagingError, match="holidays.json"):
+        pkg._check_tree_freshness(dist, root=root)
+
+
+# --- the packaging folder the packager owns ---------------------------------------
+
+def test_the_refresh_replaces_the_packaging_tree_from_the_freeze(tmp_path):
+    source = make_dist(tmp_path)
+    target = tmp_path / "output" / "ShamsiTray"
+    target.mkdir(parents=True)
+    (target / pc.PORTABLE_MARKER_FILE).touch()
+    (target / pc.PORTABLE_DATA_DIR_NAME).mkdir()
+    (target / "stale.dll").write_bytes(b"old")
+
+    pkg.refresh_packaging_tree(source, target)
+
+    assert (target / pc.APP_EXE_NAME).is_file()
+    assert (target / "PySide6" / "QtCore.pyd").is_file()
+    assert not (target / pc.PORTABLE_MARKER_FILE).exists()
+    assert not (target / pc.PORTABLE_DATA_DIR_NAME).exists()
+    assert not (target / "stale.dll").exists()
+    # The freeze is the source, never the victim.
+    assert (source / pc.APP_EXE_NAME).is_file()
+
+
+def test_the_refresh_refuses_a_missing_freeze(tmp_path):
+    with pytest.raises(pkg.PackagingError, match="freeze the app first"):
+        pkg.refresh_packaging_tree(tmp_path / "dist" / "ShamsiTray",
+                                   tmp_path / "out")
+
+
+def test_an_impure_freeze_never_clobbers_the_packaging_tree(tmp_path):
+    """The freeze is judged pure BEFORE the old packaging folder is deleted:
+    a bad freeze must refuse, not destroy the good tree that was there."""
+    source = make_dist(tmp_path)
+    (source / pc.PORTABLE_MARKER_FILE).touch()
+    target = tmp_path / "output" / "ShamsiTray"
+    target.mkdir(parents=True)
+    (target / "stale.dll").write_bytes(b"old")
+
+    with pytest.raises(pkg.PackagingError, match="portable.flag"):
+        pkg.refresh_packaging_tree(source, target)
+
+    assert (target / "stale.dll").is_file()
+
+
+def test_a_locked_packaging_tree_refuses_the_refresh(tmp_path, monkeypatch):
+    source = make_dist(tmp_path)
+    target = tmp_path / "output" / "ShamsiTray"
+    target.mkdir(parents=True)
+
+    def locked(path, *args, **kwargs):
+        raise PermissionError(5, "locked by a running copy")
+
+    monkeypatch.setattr(pkg.shutil, "rmtree", locked)
+
+    with pytest.raises(pkg.PackagingError, match="running"):
+        pkg.refresh_packaging_tree(source, target)
+
+
+# --- the one gate, both flows -------------------------------------------------------
+
+def test_the_gate_runs_purity_before_the_shape_gates(tmp_path):
+    """One gate, fixed order: the purity verdict wins over the tree-shape
+    verdicts so the message never buries which rule fired."""
+    dist = make_dist(tmp_path)
+    (dist / pc.PORTABLE_MARKER_FILE).touch()
+    shutil.rmtree(dist / "shiboken6")
+
+    with pytest.raises(pkg.PackagingError, match="portable.flag"):
+        pkg.gate_app_tree(dist, ZIP_VERSION)
+
+
+def test_the_installer_wrapper_refreshes_and_gates(tmp_path, monkeypatch,
+                                                   capsys):
+    """The installer flow runs the SAME refresh + gates as the portable one:
+    a hotfix that skips the portable step still cannot build from whatever
+    the packaging folder happens to hold."""
+    source = make_dist(tmp_path)
+    target = tmp_path / "output" / "ShamsiTray"
+    target.mkdir(parents=True)
+    (target / "stale.dll").write_bytes(b"old")
+    monkeypatch.setattr(pkg, "FROZEN_APP_TREE", source)
+    monkeypatch.setattr(pkg, "DEFAULT_PACKAGING_DIR", target)
+    monkeypatch.setattr(bi.check_versions, "check_versions", lambda: 0)
+    monkeypatch.setattr(bi.check_versions, "app_version", lambda: ZIP_VERSION)
+
+    assert bi.main(["--check-only"]) == 0
+
+    assert (target / pc.APP_EXE_NAME).is_file()
+    assert not (target / "stale.dll").exists()
+    assert "passed every gate" in capsys.readouterr().out
+
+
+def test_the_installer_wrapper_refuses_a_missing_freeze(
+        tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(pkg, "FROZEN_APP_TREE", tmp_path / "dist" / "gone")
+    monkeypatch.setattr(pkg, "DEFAULT_PACKAGING_DIR", tmp_path / "out")
+    monkeypatch.setattr(bi.check_versions, "check_versions", lambda: 0)
+    monkeypatch.setattr(bi.check_versions, "app_version", lambda: ZIP_VERSION)
+
+    assert bi.main(["--check-only"]) == 1
+    assert "freeze the app first" in capsys.readouterr().err
+
+
+def test_find_iscc_returns_none_without_an_install(tmp_path, monkeypatch):
+    monkeypatch.delenv("ProgramFiles(x86)", raising=False)
+    monkeypatch.delenv("ProgramFiles", raising=False)
+    monkeypatch.setattr(bi.shutil, "which", lambda name: None)
+
+    assert bi.find_iscc() is None
+
+
+def test_find_iscc_searches_the_inno_setup_6_and_7_dirs(tmp_path, monkeypatch):
+    """The bare search covers both compiler generations: an Inno Setup
+    7-only machine finds its ISCC without --iscc, and a machine with both
+    keeps finding 6 first (its pre-7 choice)."""
+    monkeypatch.setenv("ProgramFiles(x86)", str(tmp_path / "x86"))
+    monkeypatch.setenv("ProgramFiles", str(tmp_path / "pf"))
+    monkeypatch.setattr(bi.shutil, "which", lambda name: None)
+
+    seven_dir = tmp_path / "pf" / "Inno Setup 7"
+    seven_dir.mkdir(parents=True)
+    seven = seven_dir / "ISCC.exe"
+    seven.write_bytes(b"stub")
+    assert bi.find_iscc() == seven
+
+    six_dir = tmp_path / "x86" / "Inno Setup 6"
+    six_dir.mkdir(parents=True)
+    six = six_dir / "ISCC.exe"
+    six.write_bytes(b"stub")
+    assert bi.find_iscc() == six
+
+
+def test_the_installer_wrapper_accepts_an_explicit_iscc_path(
+        tmp_path, monkeypatch, capsys):
+    """An ISCC outside the standard locations is reachable by path: the
+    explicit --iscc wins over the search, and a bogus path refuses instead
+    of silently searching."""
+    fake_iscc = tmp_path / "custom" / "ISCC.exe"
+    fake_iscc.parent.mkdir()
+    fake_iscc.write_bytes(b"stub")
+    source = make_dist(tmp_path)
+    target = tmp_path / "output" / "ShamsiTray"
+    monkeypatch.setattr(pkg, "FROZEN_APP_TREE", source)
+    monkeypatch.setattr(pkg, "DEFAULT_PACKAGING_DIR", target)
+    monkeypatch.setattr(bi.check_versions, "check_versions", lambda: 0)
+    monkeypatch.setattr(bi.check_versions, "app_version", lambda: ZIP_VERSION)
+    monkeypatch.setattr(bi, "find_iscc",
+                        lambda: None)     # the search finds nothing
+    invoked = {}
+
+    def fake_run(cmd, **kwargs):
+        invoked["cmd"] = cmd
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(bi.subprocess, "run", fake_run)
+
+    assert bi.main(["--iscc", str(fake_iscc)]) == 0
+    assert invoked["cmd"][0] == str(fake_iscc)
+
+    assert bi.main(["--iscc", str(tmp_path / "missing.exe")]) == 1
+    assert "does not name a file" in capsys.readouterr().err
+
+
+def test_the_installer_asset_name_is_what_the_update_checker_matches():
+    """The installer's output file is the release asset an installed copy
+    updates through: the .iss OutputBaseFilename must be macro-driven off
+    the version define and compose to the update checker's own asset
+    shape - and the checker's matcher must resolve that name in a release
+    payload."""
+    iss_text = (Path(__file__).resolve().parent.parent / "build"
+                / "SetupScript.iss").read_text(encoding="utf-8")
+    version = re.search(r'#define MyAppVersion\s+"([^"]+)"', iss_text)
+    output_base = re.search(r"^OutputBaseFilename=(.+)$", iss_text,
+                            re.MULTILINE)
+    assert version and output_base
+    version = version.group(1)
+    raw_name = output_base.group(1).strip()
+    # Macro-driven, so the base name can never drift from the version define
+    # (check_versions ties that define to config.py); Inno's OutputBaseFilename
+    # is the base WITHOUT extension - Inno appends .exe itself.
+    assert raw_name == f"{INSTALLER_ASSET_PREFIX}-{{#MyAppVersion}}"
+    asset_name = (raw_name.replace("{#MyAppVersion}", version)
+                  + INSTALLER_ASSET_SUFFIX)
+    assert asset_name == (f"{INSTALLER_ASSET_PREFIX}-{version}"
+                          f"{INSTALLER_ASSET_SUFFIX}")
+
+    found = _find_update_asset(
+        {"tag_name": f"v{version}", "assets": [{"name": asset_name}]},
+        INSTALLER_ASSET_PREFIX, INSTALLER_ASSET_SUFFIX)
+    assert found is not None and found["name"] == asset_name
 
 
 # --- the zip through the updater's machinery --------------------------------------
