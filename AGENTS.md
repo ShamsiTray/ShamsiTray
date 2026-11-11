@@ -89,6 +89,7 @@ pytest
 | `src/core/portable_update.py` | The app-side half of the portable update: `stage_and_launch()` copies the bundled updater to one deterministic %TEMP% name (chmod'd writable right after `copy2` - the copy inherits a read-only source attribute, and a read-only staged copy would read as a RUNNING image to the heal's write-open probe for the whole cap), writes `Data/pending_update.json` through `portable_common.write_pending_record`, and launches the copy detached; every refusal raises `PortableApplyError` and leaves the app running with no temp copy and no record left behind |
 | `build/check_versions.py` | Release gate: asserts config.py / SetupScript.iss / details.txt / updater_details.txt versions agree (4-way) |
 | `build/package_portable.py` | One release step for the portable flavor: builds the Qt-free updater exe (version stamp + `--self-check` verified), stages the app tree copy, writes the self-listing bundle manifest only into the staging folder, packages `ShamsiTrayPortable-<version>.zip` and prints its sha256 digest |
+| `build/build_installer.py` | One release step for the installed flavor: the same packaging-tree refresh + `gate_app_tree` gates, then ISCC (`--check-only` gates without building, `--iscc` overrides the ISCC search) |
 | `README.md` / `README.fa.md` | User-facing docs (English / Farsi) |
 | `pytest.ini` | Test config: `testpaths = tests`, `pythonpath = src` |
 | `requirements.txt` | Pinned runtime deps (PySide6, jdatetime, pywin32) |
@@ -110,13 +111,17 @@ pytest
 1. Bump `APP_VERSION` in `src/config.py`
 2. Update `MyAppVersion` in `build/SetupScript.iss` (must match)
 3. Update version resource in `build/details.txt` (and `build/updater_details.txt`)
-4. Commit, then build exe via PyInstaller (using `build/PyinstallerConfig.json`)
-5. Build installer via Inno Setup (using `build/SetupScript.iss`)
-6. Output: `output/ShamsiTraySetup-X.Y.Z.exe`
-7. Package the portable flavor: `python build/package_portable.py` (builds the updater exe, verifies its version stamp and `--self-check`, writes `output/ShamsiTrayPortable-X.Y.Z.zip`)
+4. Commit, then build exe via PyInstaller (using `build/PyinstallerConfig.json`) - the one-folder tree lands in `dist\ShamsiTray`
+5. Package the portable flavor: `python build/package_portable.py` - it replaces `output\ShamsiTray` with the fresh freeze ITSELF (the by-hand copy whose omission shipped yesterday's exe once; an impure or missing freeze is refused BEFORE anything is deleted), gates the tree (binding dirs, tray-exe version stamp, freeze-input freshness), builds the updater exe, verifies BOTH exes' version stamps and the updater's `--self-check`, and writes `output/ShamsiTrayPortable-X.Y.Z.zip`
+6. Build installer via Inno Setup through the wrapper: `python build/build_installer.py` - the SAME refresh + gates as the portable step (a hotfix that skips step 5 still gates the tree), then ISCC over the freshly refreshed `output\ShamsiTray`; `--check-only` gates without building, `--iscc <path>\ISCC.exe` overrides the standard-location search, and a raw ISCC run skips every gate (never a release step)
+7. Outputs: `output/ShamsiTraySetup-X.Y.Z.exe` and `output/ShamsiTrayPortable-X.Y.Z.zip`
 8. Create annotated tag: `git tag -a vX.Y.Z -m "Release X.Y.Z"`
 9. Push: `git push && git push --tags`
 10. Attach BOTH release assets plus their sha256 digests to the GitHub release: the installer (an installed copy updates by running it) and the portable bundle (a portable copy stages and swaps it). The digest should ride the asset's GitHub `digest` field - the portable updater reads it through releases API
+
+**Inno first-run verification** (once per machine with Inno Setup 6/7, BEFORE release day, never on it):
+- The `#error` backstop against a marked packaging folder: drop a dummy `portable.flag` into `output\ShamsiTray`, run `ISCC build\SetupScript.iss` RAW (the wrapper's Python purity gate would otherwise refuse first and ISCC never runs), expect a compile FAILURE quoting the `#error` message, then delete the flag. Fired against a real compiler on 2026-11-11 (Inno Setup 7.1.0, dev machine): compile aborted at line 11 quoting the message, exit code 2
+- The wrapper's own ISCC invocation: `python build/build_installer.py` must find ISCC in the standard install locations (the 6 then 7 dirs under ProgramFiles(x86)/ProgramFiles, or via `--iscc`), pass every gate, and produce `output\ShamsiTraySetup-<version>.exe` - the file name the update checker's asset shape expects (pinned by test against the checker's prefix/suffix). Ran against a real compiler on 2026-11-11 (Inno Setup 7.1.0): 4-way version gate + refresh + all tree gates passed and `output/ShamsiTraySetup-1.4.0.exe` was produced
 
 **Installer notes**:
 - **Autostart is NOT written by the installer** — the installer deliberately does NOT touch the `HKCU\...\CurrentVersion\Run` key; the app manages autostart itself.
@@ -290,7 +295,10 @@ pytest
 
 **Portable bundle** (`build/package_portable.py`, one release step):
 - Pipeline: the 4-way version gate FIRST, then PyInstaller builds `ShamsiTrayUpdater.exe` onefile under `output/UpdaterBuild/` (windowed, repo icon, `--version-file build/updater_details.txt`, `--paths src`), then the built exe's file version is READ BACK and must equal `<app version>.0` (PyInstaller silently DROPS an unreachable version-file, so the stamp itself is the assertion), then the exe must pass its own `--self-check` (the frozen banned-module verdict, no dialogs - a leaked Qt module is a build accident that must stop packaging, never ship)
-- The app tree copy is staged in a scratch folder; the marker and the updater exe are written into the stage, and `dist` stays byte-clean because it is also the installer source folder (double-guarded: `_check_dist_purity` refuses marker/Data before packaging, and the Inno compile-time check above refuses a marked folder)
+- The packaging folder is the packager's to refresh: `main()` replaces `output/ShamsiTray` with the freeze (`refresh_packaging_tree`, fed from the `dist\ShamsiTray` landing zone) - the by-hand copy whose omission shipped yesterday's exe once. The freeze is judged (existence + purity) BEFORE the old folder is deleted, so a bad freeze never clobbers a good tree, and a locked folder refuses with an exit-and-re-run. An explicit `--dist` (or `--no-refresh`) skips the refresh - the gates below still judge whatever tree is handed over
+- The staged app tree is judged BEFORE anything is copied: `_check_app_bindings` requires the `PySide6` + `shiboken6` binding directories and refuses a tree carrying `PyQt6`/`greenlet` (a mixed-venv freeze boots fine, so the tree's shape is the only place that drift can be refused), the tray exe's file version is read back through the same `_read_back_version` the updater gate runs and must equal `<app version>.0`, and `_check_tree_freshness` refuses an exe OLDER than the newest freeze input (`src/` skipping `__pycache__` bytecode, `run.py`, the four bundled assets - the same list `PyinstallerConfig.json` bundles) - the one refusal the version stamp cannot make, because same-version staleness is invisible to it (a frozen E2E shipped a stale exe exactly this way); it errs safe, so a branch switch or fresh checkout bumps the sources' stamps too and may refuse a perfectly good tree - the message names the re-freeze as the resolution, not a bug
+- The installer flow runs the SAME gates through `build/build_installer.py`: `gate_app_tree` (the one gate both flows call - purity, bindings, tray-exe version, freshness) after the same refresh, then ISCC on `build/SetupScript.iss`; `--check-only` gates without building, `--iscc <path>\ISCC.exe` overrides the standard-location search (a nonexistent explicit path refuses instead of silently searching), and its output file name is pinned by test to the update checker's asset shape (`ShamsiTraySetup-<version>.exe`, macro-driven off the version define). Both release flavors package the same refreshed folder, so one gate and one wrapper guard them - the release-order fix alone would still leave an installer-only hotfix building from whatever `output\ShamsiTray` holds
+- The app tree copy is staged in a scratch folder; the marker and the updater exe are written into the stage, and the freeze's landing zone `dist\ShamsiTray` stays byte-clean because the packager packages the refreshed COPY at `output/ShamsiTray` - the folder the installer packages too (double-guarded: `_check_dist_purity` refuses marker/Data on the freeze before the refresh and on the tree before packaging, and the Inno compile-time check above refuses a marked folder)
 - Zip layout = the updater extractor's expectations: entries are tree-root-relative paths (no wrapper folder), forward slashes, NFC-normalized names, every name re-validated through the same `validate_zip_entry_name` rules, `Data/**` never packaged (the user's store is the old tree's; `portable.flag` MAY ride - extraction is swap-owned and skips it, so the zip copy serves the manual install)
 - Manifest: `bundle_manifest.txt` is touched EMPTY first, written once (the walk lists it - self-listing), then made read-only (`S_IREAD`; the updater's rmtree forces read-only files for exactly this)
 - The finished zip is re-opened and judged EXACTLY as the updater will judge it (manifest-set equality vs the entry list, marker present, no Data) before the `.partial` temp is renamed to the final `ShamsiTrayPortable-<version>.zip` - a half-built zip can never pass for a finished release artifact
@@ -389,8 +397,14 @@ refusal — missing/unreadable zip, missing bundled updater, locked temp copy,
 record-write failure, refused launch — leaving nothing half-written),
 `package_portable` (the packager/updater round trip: a fake dist in, the
 packaged zip out, fed straight through the updater's manifest-set equality
-and full swap; the zip layout pins; the purity refusals; the 4-way version
-gate driven by fake repositories); UI: `config`,
+and full swap; the zip layout pins; the purity, binding-dir and
+tray-exe-version refusals - an autouse fixture stamps the fake trees'
+read-back; the freeze-input freshness gate, bytecode excluded, and the
+packaging-tree refresh whose impure or missing freeze never clobbers the
+good tree; the one gate both flows call, the installer wrapper's
+`--check-only` and `--iscc` round trips over fake trees, and the
+installer-file-name pin against the update checker's asset shape; the 4-way version gate driven by
+fake repositories); UI: `config`,
 `ui_helpers` (drag mixin, rounded card, pixmaps, stylesheet builders),
 `logger`, `asset_loader`, `native_events`, `windows_theme`, `tooltip`, `window_chrome`,
 `checkbox`, `download_dialog`, `go_to_date`, `calendar_day_cell`,
