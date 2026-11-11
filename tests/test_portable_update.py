@@ -10,6 +10,7 @@ nothing half-written - no temp copy, no record.
 """
 import json
 import os
+import stat
 import zipfile
 
 import pytest
@@ -88,6 +89,22 @@ def test_happy_path_stages_record_copies_updater_and_launches(tree, monkeypatch)
         "attempts": 0,
         "pid": os.getpid(),
     }
+
+
+def test_a_read_only_updater_source_stages_a_writable_copy(tree, monkeypatch):
+    """copy2 preserves the read-only attribute, and the boot heal probes
+    liveness by write-opening the staged copy: a read-only staged copy
+    would read as a RUNNING image for the whole cap. The stager clears the
+    attribute, so a dead copy probes dead (the real probe drives this)."""
+    app_dir, zip_path, temp_copy = tree
+    source = app_dir / pc.UPDATER_EXE_NAME
+    os.chmod(source, stat.S_IREAD)
+    monkeypatch.setattr(portable_update, "_launch", lambda argv: None)
+    try:
+        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1")
+        assert pc._updater_process_alive(temp_copy) is False
+    finally:
+        os.chmod(source, stat.S_IWRITE)
 
 
 def test_app_written_record_passes_the_updater_reader(tree, monkeypatch):

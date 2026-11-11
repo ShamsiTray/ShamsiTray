@@ -78,14 +78,6 @@ _RENAME_RETRY_DELAY_S = 0.2
 LAUNCH_CONFIRM_MS = 2_000
 _LAUNCH_POLL_INTERVAL_S = 0.05
 
-# The PyInstaller 6.x bootloader reads PYINSTALLER_RESET_ENVIRONMENT (=1, then
-# unsets it) and passes its state on via _PYI_* inheritance vars - confirmed
-# against the v6.22.3 bootloader source. A stale _MEIPASS2 (v3-era) is kept on
-# the strip list defensively. Without this, the relaunched app would read the
-# UPDATER's extract directory as its _MEIPASS and resolve assets from temp.
-_STRIP_ENV_PREFIXES = ("_PYI_", "_MEI")
-_RESET_ENVIRONMENT_VAR = "PYINSTALLER_RESET_ENVIRONMENT"
-
 # Test seam: the one Popen the updater makes (relaunching the app).
 _popen = subprocess.Popen
 
@@ -595,19 +587,12 @@ def _postconditions(app_dir: Path, record: dict, had_data: bool,
     return None
 
 
-def _sanitized_launch_env() -> dict:
-    env = {key: value for key, value in os.environ.items()
-           if not any(key.startswith(prefix) for prefix in _STRIP_ENV_PREFIXES)}
-    env[_RESET_ENVIRONMENT_VAR] = "1"
-    return env
-
-
 def _launch(app_dir: Path) -> Tuple[Optional[subprocess.Popen], Optional[str]]:
     """Start the new tree's exe; return (process, None) or (None, reason)."""
     exe = app_dir / pc.APP_EXE_NAME
     try:
         proc = _popen([str(exe)], cwd=str(app_dir),
-                      env=_sanitized_launch_env(), close_fds=True)
+                      env=pc.sanitized_launch_env(), close_fds=True)
     except OSError as e:
         return None, f"the updated app could not be started ({e})"
     return proc, None
