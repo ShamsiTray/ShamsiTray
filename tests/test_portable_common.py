@@ -1,13 +1,17 @@
 """Tests for portable_common: the Qt-free shared module of the portable story."""
 import hashlib
 import json
+import os
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
 import portable_common as pc
+import updater_main as um
 from portable_common import (ManifestError, ZipEntryError, banned_runtime_modules,
                              bundle_manifest_text, find_path_conflicts,
                              normalize_version, parse_manifest,
@@ -244,6 +248,20 @@ def test_update_scratch_dirs_names_the_siblings(tmp_path):
 
 # --- boot self-heal -------------------------------------------------------------
 
+@pytest.fixture(autouse=True)
+def fast_settle(monkeypatch):
+    """The boot heal's settle wait runs on real time; every test here gets a
+    near-instant cap so a live record cannot slow the suite down. The
+    dedicated timing tests below set the constants themselves. The liveness
+    probe reads "alive" by default: a fake temp copy is never a running
+    image, so the probe's own tests capture the real function before any
+    stubbing and the liveness-specific tests fake their verdicts."""
+    monkeypatch.setattr(pc, "APPLY_LIVENESS_CAP_S", 0.05)
+    monkeypatch.setattr(pc, "APPLY_SETTLE_POLL_S", 0.01)
+    monkeypatch.setattr(pc, "APPLY_SETTLE_HOLD_S", 0.01)
+    monkeypatch.setattr(pc, "_updater_process_alive", lambda path: True)
+
+
 def _portable_tree(tmp_path, name="ShamsiTray"):
     app = tmp_path / name
     app.mkdir()
@@ -443,3 +461,601 @@ def test_heal_temp_seatbelt_deletes_across_temp_spellings(
     assert result.record_consumed is True
     assert result.temp_cleared is True
     assert not temp_copy.exists()
+
+
+# --- yielding to a live updater -------------------------------------------------
+
+def _live_record_tree(tmp_path, monkeypatch, state="applying", target=None):
+    """A portable tree whose live Data holds a LIVE record naming a temp
+    updater copy that really exists."""
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(temp_dir))
+    app = _portable_tree(tmp_path)
+    live_data = app / pc.PORTABLE_DATA_DIR_NAME
+    live_data.mkdir()
+    (live_data / "settings.json").write_text('{"k":1}', encoding="utf-8")
+    temp_copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    temp_copy.write_bytes(b"MZ-copy")
+    record = {"state": state, "updater_temp_path": str(temp_copy)}
+    if target is not None:
+        record["target_version"] = target
+    (live_data / pc.PENDING_UPDATE_FILE).write_text(json.dumps(record),
+                                                    encoding="utf-8")
+    return app, live_data / pc.PENDING_UPDATE_FILE, temp_copy
+
+
+def test_the_heal_yields_to_a_live_applying_record_until_it_settles(
+        tmp_path, monkeypatch):
+    """A boot racing the updater's swap window (state=applying, the updater
+    alive at its temp copy) waits for the apply to settle instead of moving
+    Data out from under the swap: when the updater rewrites the record to
+    its failed-rollback state, the wait ends and the ordinary repairs run."""
+    app, record_path, temp_copy = _live_record_tree(tmp_path, monkeypatch)
+    monkeypatch.setattr(pc, "APPLY_LIVENESS_CAP_S", 5.0)
+    monkeypatch.setattr(pc, "APPLY_SETTLE_POLL_S", 0.02)
+    monkeypatch.setattr(pc, "APPLY_SETTLE_HOLD_S", 0.05)
+
+    def settle_like_a_failed_rollback():
+        time.sleep(0.2)
+        record_path.write_text(json.dumps(
+            {"state": "failed", "updater_temp_path": str(temp_copy)}),
+            encoding="utf-8")
+
+    thread = threading.Thread(target=settle_like_a_failed_rollback,
+                              daemon=True)
+    thread.start()
+    result = pc.heal_interrupted_update(app)
+    thread.join()
+
+    assert result.apply_wait_s > 0.1
+    assert result.apply_settle_reason == "settled"
+    assert result.record_consumed is True      # the settled record is consumed
+    assert result.temp_cleared is True
+    assert not record_path.exists()
+    assert (app / pc.PORTABLE_DATA_DIR_NAME / "settings.json").is_file()
+
+
+def test_an_unsettled_live_record_times_out_and_the_heal_repairs_anyway(
+        tmp_path, monkeypatch):
+    """A live-but-stuck updater keeps its copy locked past the whole cap:
+    the wait is cap-bounded, and once it expires the boot repairs as the
+    ordinary interrupted-update case - record consumed, temp copy cleared."""
+    app, record_path, temp_copy = _live_record_tree(tmp_path, monkeypatch)
+    monkeypatch.setattr(pc, "APPLY_LIVENESS_CAP_S", 0.15)
+    monkeypatch.setattr(pc, "APPLY_SETTLE_POLL_S", 0.02)
+    monkeypatch.setattr(pc, "APPLY_SETTLE_HOLD_S", 0.05)
+
+    result = pc.heal_interrupted_update(app)
+
+    assert result.apply_wait_s >= 0.1
+    assert result.apply_settle_reason == "deadline"
+    assert result.record_consumed is True
+    assert result.temp_cleared is True
+    assert not record_path.exists()
+    assert not temp_copy.exists()
+
+
+def test_a_mid_swap_record_vanish_does_not_settle_the_wait(
+        tmp_path, monkeypatch):
+    """Mid-swap the record's own path rides the tree renames: app -> .old
+    carries it away and .old/Data -> app brings it back. A brief absence
+    must not read as settled - the hold keeps the boot waiting through it,
+    and the wait ends only on the real settle (the record gone for good)."""
+    app, record_path, _temp_copy = _live_record_tree(tmp_path, monkeypatch)
+    monkeypatch.setattr(pc, "APPLY_LIVENESS_CAP_S", 5.0)
+    monkeypatch.setattr(pc, "APPLY_SETTLE_POLL_S", 0.02)
+    monkeypatch.setattr(pc, "APPLY_SETTLE_HOLD_S", 0.3)
+
+    vanish = record_path.with_name("pending_update.json.away")
+
+    def ride_the_renames():
+        time.sleep(0.1)
+        record_path.rename(vanish)          # app -> .old carried it away
+        time.sleep(0.1)
+        vanish.rename(record_path)          # .old/Data -> app brought it back
+        time.sleep(0.3)
+        record_path.unlink()                # _finish_success consumed it
+
+    thread = threading.Thread(target=ride_the_renames, daemon=True)
+    thread.start()
+    result = pc.heal_interrupted_update(app)
+    thread.join()
+
+    # The vanish lasted ~0.1s against a 0.3s hold: the wait survived it and
+    # ended on the real settle, not on the transient.
+    assert result.apply_wait_s > 0.5
+    assert result.apply_settle_reason == "settled"
+    assert not record_path.exists()
+    assert not vanish.exists()
+
+
+def test_a_dead_state_never_makes_the_boot_wait(tmp_path, monkeypatch):
+    """A record the updater has already settled (state=failed, its rollback
+    wording) is the ordinary interrupted-update case: consumed instantly,
+    with no wait spent."""
+    app, _record_path, _temp_copy = _live_record_tree(tmp_path, monkeypatch,
+                                                      state="failed")
+
+    result = pc.heal_interrupted_update(app)
+
+    assert result.apply_wait_s == 0.0
+    assert result.record_consumed is True
+
+
+def test_a_live_state_without_a_temp_copy_never_waits(tmp_path, monkeypatch):
+    """The temp copy is the updater's liveness signal: a live-state record
+    naming a copy that no longer exists cannot have an updater acting on
+    it, so the boot consumes the stale offer immediately."""
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(temp_dir))
+    app = _portable_tree(tmp_path)
+    live_data = app / pc.PORTABLE_DATA_DIR_NAME
+    live_data.mkdir()
+    record = {"state": "applying",
+              "updater_temp_path": str(temp_dir / "gone.exe")}
+    (live_data / pc.PENDING_UPDATE_FILE).write_text(json.dumps(record),
+                                                    encoding="utf-8")
+
+    result = pc.heal_interrupted_update(app)
+
+    assert result.apply_wait_s == 0.0
+    assert result.record_consumed is True
+
+
+def test_a_record_pointing_outside_the_tempdir_is_never_live(
+        tmp_path, monkeypatch):
+    """Both writers put the temp copy in the machine's temp dir, so a live
+    state naming a path outside it is a corrupt record no updater could be
+    running from: not live, no wait, and the seatbelt still refuses to
+    delete the outside file while consuming the record."""
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(temp_dir))
+    app = _portable_tree(tmp_path)
+    live_data = app / pc.PORTABLE_DATA_DIR_NAME
+    live_data.mkdir()
+    outside = tmp_path / "elsewhere" / "stray.exe"
+    outside.parent.mkdir()
+    outside.write_bytes(b"MZ")
+    record = {"state": "applying", "updater_temp_path": str(outside)}
+    (live_data / pc.PENDING_UPDATE_FILE).write_text(json.dumps(record),
+                                                    encoding="utf-8")
+
+    result = pc.heal_interrupted_update(app)
+
+    assert result.apply_wait_s == 0.0
+    assert result.apply_settle_reason == ""
+    assert result.record_consumed is True
+    assert result.temp_cleared is False
+    assert outside.is_file()
+
+
+# Captured before any stubbing: the autouse fixture fakes the probe for the
+# wait tests, and the probe's own tests below need the real ctypes verdicts.
+_REAL_PROBE = pc._updater_process_alive
+
+
+@pytest.mark.skipif(not sys.platform.startswith("win"),
+                    reason="the sharing violation is a Windows image fact")
+def test_the_liveness_probe_reads_a_running_image_as_locked(tmp_path):
+    """The OS fact the whole wait leans on: the running interpreter's own
+    image refuses write access - os.open reports it as PermissionError with
+    errno 13 and NO winerror, so keying on winerror 32 would never match and
+    would read every live updater as dead - while a copy nobody runs from
+    opens, and a missing path is simply gone."""
+    assert _REAL_PROBE(Path(sys.executable)) is True
+    copy = tmp_path / "not_running.exe"
+    copy.write_bytes(b"MZ-fake-image")
+    assert _REAL_PROBE(copy) is False
+    assert _REAL_PROBE(tmp_path / "missing.exe") is False
+
+
+def test_an_openable_updater_copy_reads_as_dead_and_the_boot_heals_at_once(
+        tmp_path, monkeypatch):
+    """The temp copy is the updater's running image: write-opening it
+    succeeding means no process runs from it. Two consecutive openable
+    samples end the wait at once - no hold, the deadline nowhere near - and
+    the boot repairs as the ordinary interrupted-update case. The real
+    probe verdicts drive this one: the fake copy really is not running."""
+    app, record_path, temp_copy = _live_record_tree(tmp_path, monkeypatch)
+    monkeypatch.setattr(pc, "APPLY_LIVENESS_CAP_S", 2.0)
+    monkeypatch.setattr(pc, "APPLY_SETTLE_POLL_S", 0.02)
+    monkeypatch.setattr(pc, "APPLY_SETTLE_HOLD_S", 2.0)
+    monkeypatch.setattr(pc, "_updater_process_alive", _REAL_PROBE)
+
+    result = pc.heal_interrupted_update(app)
+
+    assert result.apply_settle_reason == "updater_died"
+    assert result.apply_wait_s < 1.0     # the 2s hold was never consulted
+    assert result.record_consumed is True
+    assert result.temp_cleared is True
+    assert not record_path.exists()
+    assert not temp_copy.exists()
+
+
+# --- boot handoff (an old image over the freshly swapped tree) -------------------
+
+def _updater_gone(monkeypatch):
+    """Fake an updater that is no longer running (its temp copy opens for
+    write). The wait needs two dead samples before it settles as
+    "updater_died"; the autouse fixture's near-instant cap would race that
+    under load, so give the samples room."""
+    monkeypatch.setattr(pc, "_updater_process_alive", lambda path: False)
+    monkeypatch.setattr(pc, "APPLY_LIVENESS_CAP_S", 2.0)
+
+
+def test_a_boot_that_healed_the_freshly_swapped_tree_hands_off(
+        tmp_path, monkeypatch):
+    """The composite a slow boot can hit: the wait settled while the updater
+    finished the swap, so the exe on disk now carries the target version
+    while the running process is older - the heal flags the handoff and the
+    ordinary repairs still ran."""
+    app, record_path, _temp_copy = _live_record_tree(
+        tmp_path, monkeypatch, target="2.0.0.1")
+    _updater_gone(monkeypatch)
+    monkeypatch.setattr(pc, "read_file_version", lambda path: (2, 0, 0, 1))
+
+    result = pc.heal_interrupted_update(app, running_version="1.4.0")
+
+    assert result.handoff_required is True
+    assert result.version_read_failed is False
+    assert result.record_consumed is True
+    assert not record_path.exists()
+
+
+def test_a_boot_already_running_the_target_version_never_hands_off(
+        tmp_path, monkeypatch):
+    """Child of the success case: the running process IS the version on
+    disk (the user launched the new exe themselves) - no handoff, and no
+    version-read flag either."""
+    app, _record_path, _temp_copy = _live_record_tree(
+        tmp_path, monkeypatch, target="2.0.0.1")
+    _updater_gone(monkeypatch)
+    monkeypatch.setattr(pc, "read_file_version", lambda path: (2, 0, 0, 1))
+
+    result = pc.heal_interrupted_update(app, running_version="2.0.0.1")
+
+    assert result.handoff_required is False
+    assert result.version_read_failed is False
+
+
+def test_a_disk_older_than_the_target_never_hands_off(tmp_path, monkeypatch):
+    """A died-mid-swap updater leaves the OLD exe in place: the disk does
+    not hold the target version, so the old image over an old tree just
+    boots - no handoff into a half-swapped state."""
+    app, _record_path, _temp_copy = _live_record_tree(
+        tmp_path, monkeypatch, target="2.0.0.1")
+    _updater_gone(monkeypatch)
+    monkeypatch.setattr(pc, "read_file_version", lambda path: (1, 4, 0, 0))
+
+    result = pc.heal_interrupted_update(app, running_version="1.4.0")
+
+    assert result.handoff_required is False
+    assert result.version_read_failed is False
+
+
+def test_a_dead_state_record_never_hands_off(tmp_path, monkeypatch):
+    """A record the updater already settled (state=failed) is never live:
+    the settle reason stays empty and the verdict keeps the plain boot,
+    even with every other fact aligned."""
+    app, _record_path, _temp_copy = _live_record_tree(
+        tmp_path, monkeypatch, state="failed", target="2.0.0.1")
+    monkeypatch.setattr(pc, "read_file_version", lambda path: (2, 0, 0, 1))
+
+    result = pc.heal_interrupted_update(app, running_version="1.4.0")
+
+    assert result.apply_settle_reason == ""
+    assert result.handoff_required is False
+
+
+def test_a_deadline_settle_never_hands_off(tmp_path, monkeypatch):
+    """A live-but-stuck updater reads as "deadline": it may still hold
+    renames in flight, so the boot repairs and boots instead of handing
+    off."""
+    app, _record_path, _temp_copy = _live_record_tree(
+        tmp_path, monkeypatch, target="2.0.0.1")
+    monkeypatch.setattr(pc, "read_file_version", lambda path: (2, 0, 0, 1))
+    # The autouse fixture's probe reads "alive" and the cap is near-instant.
+
+    result = pc.heal_interrupted_update(app, running_version="1.4.0")
+
+    assert result.apply_settle_reason == "deadline"
+    assert result.handoff_required is False
+
+
+def test_an_unreadable_live_version_blocks_the_handoff_and_flags_it(
+        tmp_path, monkeypatch):
+    """The one fallible fact: when the updated exe's version cannot be read
+    after the retries, the handoff is refused (a plain boot is always safe)
+    and the flag tells the caller to log the downgrade."""
+    app, _record_path, _temp_copy = _live_record_tree(
+        tmp_path, monkeypatch, target="2.0.0.1")
+    _updater_gone(monkeypatch)
+    monkeypatch.setattr(pc, "read_file_version", lambda path: None)
+    monkeypatch.setattr(pc, "HANDOFF_READ_RETRY_S", 0.01)
+
+    result = pc.heal_interrupted_update(app, running_version="1.4.0")
+
+    assert result.handoff_required is False
+    assert result.version_read_failed is True
+
+
+def test_a_flaky_version_read_retries_and_still_hands_off(
+        tmp_path, monkeypatch):
+    """The new image can settle slowly right after the swap; a version read
+    that fails twice then succeeds still hands off."""
+    app, _record_path, _temp_copy = _live_record_tree(
+        tmp_path, monkeypatch, target="2.0.0.1")
+    _updater_gone(monkeypatch)
+    reads = iter([None, None, (2, 0, 0, 1)])
+    monkeypatch.setattr(pc, "read_file_version", lambda path: next(reads))
+    monkeypatch.setattr(pc, "HANDOFF_READ_RETRY_S", 0.01)
+
+    result = pc.heal_interrupted_update(app, running_version="1.4.0")
+
+    assert result.handoff_required is True
+    assert result.version_read_failed is False
+
+
+def test_a_failed_data_restore_gates_the_handoff(tmp_path, monkeypatch):
+    """A boot that owes the user a danger notice must not vanish into a
+    spawn: the data_error gate refuses the handoff even with every other
+    fact aligned."""
+    app, _record_path, _temp_copy = _live_record_tree(
+        tmp_path, monkeypatch, target="2.0.0.1")
+    _updater_gone(monkeypatch)
+    monkeypatch.setattr(pc, "read_file_version", lambda path: (2, 0, 0, 1))
+    monkeypatch.setattr(pc, "_restore_data_dir",
+                        lambda app_dir: (False, "simulated restore failure"))
+
+    result = pc.heal_interrupted_update(app, running_version="1.4.0")
+
+    assert result.data_error == "simulated restore failure"
+    assert result.handoff_required is False
+    assert result.version_read_failed is False
+
+
+def test_relaunch_app_spawns_the_updated_exe_detached_and_sanitized(
+        tmp_path, monkeypatch):
+    """The one Popen a boot makes: the updated exe, from its own directory,
+    detached, with the PyInstaller inheritance vars stripped."""
+    app = _portable_tree(tmp_path)
+    monkeypatch.setenv("_PYI_ARCHIVE_FILE", "stale")
+    monkeypatch.setenv("_MEIPASS2", "legacy")
+    monkeypatch.setenv("PATH", "kept")
+    calls = []
+
+    class FakePopen:
+        def __init__(self, argv, **kwargs):
+            calls.append((argv, kwargs))
+
+    monkeypatch.setattr(pc.subprocess, "Popen", FakePopen)
+
+    pc.relaunch_app(app)
+
+    argv, kwargs = calls[0]
+    assert argv == [str(app / pc.APP_EXE_NAME)]
+    assert kwargs["cwd"] == str(app)
+    env = kwargs["env"]
+    assert not [key for key in env if key.startswith(("_PYI_", "_MEI"))]
+    assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+    assert env["PATH"] == "kept"
+    assert kwargs["creationflags"] == pc._LAUNCH_CREATIONFLAGS
+
+
+def test_the_boot_exit_codes_stay_outside_the_updaters_contract():
+    """5 (contention) and 6 (handoff failure) are the app's own exit codes:
+    distinct from each other and outside the updater's 0-4 contract, so a
+    code can never mean two things across the two processes."""
+    updater_codes = {um.UPDATED_EXIT, um.REFUSED_EXIT,
+                     um.FAILED_RESTORED_EXIT, um.FAILED_UNRESTORED_EXIT,
+                     um.BANNED_MODULES_EXIT}
+    boot_codes = {pc.ALREADY_RUNNING_EXIT, pc.HANDOFF_FAILED_EXIT}
+    assert len(boot_codes) == 2
+    assert not boot_codes & updater_codes
+
+
+# --- boot-vs-swap ordering (the race the wait exists for) ------------------------
+
+# The updater thread's first rename waits on this event, and the boot's
+# probe stub raises it: the first probe call happens only after the heal's
+# pre-wait target read, so the record's target_version is captured before
+# the swap moves anything.
+_GO_RENAMES_TIMEOUT_S = 10.0
+
+
+def _ordering_probe_stub(go_renames, alive):
+    def probe(_path):
+        go_renames.set()
+        return alive.is_set()
+    return probe
+
+
+def test_a_full_successful_swap_lands_before_the_boot_repairs(
+        tmp_path, monkeypatch):
+    """The race the wait exists for, end to end: thread B (the updater)
+    runs its whole apply - app->.old, staging->app, the user's Data back
+    from the backup LAST, record consumed, temp copy gone - while thread A
+    (the boot) waits. B is never obstructed, A's first repair move happens
+    only after the apply, and the old image flags the handoff."""
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(temp_dir))
+    app = _portable_tree(tmp_path)
+    (app / "old-marker.txt").write_text("old", encoding="utf-8")
+    live_data = app / pc.PORTABLE_DATA_DIR_NAME
+    live_data.mkdir()
+    (live_data / "settings.json").write_text('{"k":1}', encoding="utf-8")
+    temp_copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    temp_copy.write_bytes(b"MZ-copy")
+    record = {"state": "applying", "target_version": "2.0.0.1",
+              "updater_temp_path": str(temp_copy)}
+    record_path = live_data / pc.PENDING_UPDATE_FILE
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+    staging = tmp_path / "ShamsiTray.new"
+    staging.mkdir()
+    (staging / "updated-marker.txt").write_text("new", encoding="utf-8")
+
+    order = []
+    go_renames = threading.Event()
+    swap_done = threading.Event()
+    alive = threading.Event()
+    alive.set()
+
+    def updater():
+        go_renames.wait(_GO_RENAMES_TIMEOUT_S)
+        backup = tmp_path / "ShamsiTray.old"
+        os.rename(app, backup)
+        order.append("swap:app->old")
+        os.rename(staging, app)
+        order.append("swap:staging->app")
+        os.rename(backup / pc.PORTABLE_DATA_DIR_NAME,
+                  app / pc.PORTABLE_DATA_DIR_NAME)
+        order.append("swap:old-data->app")
+        (app / pc.PORTABLE_MARKER_FILE).write_bytes(b"")
+        (app / pc.PORTABLE_DATA_DIR_NAME / pc.PENDING_UPDATE_FILE).unlink()
+        order.append("swap:record-consumed")
+        temp_copy.unlink()
+        alive.clear()
+        order.append("swap:done")
+        swap_done.set()
+
+    monkeypatch.setattr(pc, "_updater_process_alive",
+                        _ordering_probe_stub(go_renames, alive))
+    monkeypatch.setattr(pc, "read_file_version", lambda path: (2, 0, 0, 1))
+
+    real_restore = pc._restore_data_dir
+    real_consume = pc._consume_pending_record
+
+    def watched_restore(app_dir):
+        order.append("heal:restore")
+        return real_restore(app_dir)
+
+    def watched_consume(app_dir):
+        order.append("heal:consume")
+        return real_consume(app_dir)
+
+    monkeypatch.setattr(pc, "_restore_data_dir", watched_restore)
+    monkeypatch.setattr(pc, "_consume_pending_record", watched_consume)
+    monkeypatch.setattr(pc, "APPLY_LIVENESS_CAP_S", 30.0)
+    monkeypatch.setattr(pc, "APPLY_SETTLE_POLL_S", 0.02)
+    monkeypatch.setattr(pc, "APPLY_SETTLE_HOLD_S", 0.5)
+
+    thread = threading.Thread(target=updater, daemon=True)
+    thread.start()
+    result = pc.heal_interrupted_update(app, running_version="1.4.0")
+    thread.join(timeout=_GO_RENAMES_TIMEOUT_S)
+
+    # B finished its whole apply (never obstructed), and every B move
+    # preceded A's first repair move.
+    assert swap_done.wait(timeout=0) or not thread.is_alive()
+    heal_first = order.index("heal:restore")
+    assert order[:4] == ["swap:app->old", "swap:staging->app",
+                         "swap:old-data->app", "swap:record-consumed"]
+    assert order.index("swap:old-data->app") < heal_first
+    # The updated tree stands, the user's store came back inside it, and the
+    # record + temp copy are consumed by the updater - the boot's own
+    # repairs have nothing left to move.
+    assert (app / "updated-marker.txt").read_text(encoding="utf-8") == "new"
+    assert not (app / "old-marker.txt").exists()
+    assert (app / pc.PORTABLE_DATA_DIR_NAME / "settings.json").is_file()
+    assert not record_path.exists()
+    assert not temp_copy.exists()
+    backup = tmp_path / "ShamsiTray.old"
+    assert (backup / "old-marker.txt").read_text(encoding="utf-8") == "old"
+    assert result.data_restored is False
+    assert result.record_consumed is False
+    # The old image over the freshly swapped tree hands off.
+    assert result.apply_settle_reason == "settled"
+    assert result.handoff_required is True
+    assert result.version_read_failed is False
+
+
+def test_a_rolled_back_apply_leaves_the_boot_a_plain_consumption(
+        tmp_path, monkeypatch):
+    """Thread B's first rename fails and the updater writes state=failed
+    through the shared writer: the boot's wait settles on the dead state,
+    consumes the failed record and its temp copy, and boots plain - the
+    tree is untouched and no handoff fires."""
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(temp_dir))
+    app = _portable_tree(tmp_path)
+    (app / "old-marker.txt").write_text("old", encoding="utf-8")
+    live_data = app / pc.PORTABLE_DATA_DIR_NAME
+    live_data.mkdir()
+    (live_data / "settings.json").write_text('{"k":1}', encoding="utf-8")
+    temp_copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    temp_copy.write_bytes(b"MZ-copy")
+    record = {"protocol": pc.UPDATER_PROTOCOL_VERSION, "state": "applying",
+              "target_version": "2.0.0.1", "zip_sha256": "0" * 64,
+              "zip_path": r"C:\Downloads\ShamsiTrayPortable-2.0.0.1.zip",
+              "updater_temp_path": str(temp_copy), "attempts": 0,
+              "pid": 1234}
+    record_path = live_data / pc.PENDING_UPDATE_FILE
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+    # The rename target already exists: the updater's app->.old rename
+    # fails like a real obstruction would.
+    (tmp_path / "ShamsiTray.old").mkdir()
+
+    order = []
+    go_renames = threading.Event()
+    swap_done = threading.Event()
+    alive = threading.Event()
+    alive.set()
+
+    def updater():
+        go_renames.wait(_GO_RENAMES_TIMEOUT_S)
+        try:
+            os.rename(app, tmp_path / "ShamsiTray.old")
+            order.append("swap:app->old")      # must never happen
+        except OSError:
+            failed = dict(record)
+            failed["state"] = "failed"
+            failed["attempts"] = "1"
+            pc.write_pending_record(record_path, failed)
+            order.append("rollback:state-failed")
+            temp_copy.unlink()
+            alive.clear()
+            order.append("rollback:done")
+            swap_done.set()
+
+    monkeypatch.setattr(pc, "_updater_process_alive",
+                        _ordering_probe_stub(go_renames, alive))
+    # The tree was never swapped: the disk still carries the OLD version.
+    monkeypatch.setattr(pc, "read_file_version", lambda path: (1, 4, 0, 0))
+
+    real_consume = pc._consume_pending_record
+
+    def watched_consume(app_dir):
+        order.append("heal:consume")
+        return real_consume(app_dir)
+
+    monkeypatch.setattr(pc, "_consume_pending_record", watched_consume)
+    monkeypatch.setattr(pc, "APPLY_LIVENESS_CAP_S", 30.0)
+    monkeypatch.setattr(pc, "APPLY_SETTLE_POLL_S", 0.02)
+    monkeypatch.setattr(pc, "APPLY_SETTLE_HOLD_S", 0.5)
+
+    thread = threading.Thread(target=updater, daemon=True)
+    thread.start()
+    result = pc.heal_interrupted_update(app, running_version="1.4.0")
+    thread.join(timeout=_GO_RENAMES_TIMEOUT_S)
+
+    # B wrote its failed state through the shared writer, and A consumed it
+    # only after that.
+    assert swap_done.wait(timeout=0) or not thread.is_alive()
+    assert order == ["rollback:state-failed", "rollback:done", "heal:consume"]
+    assert "swap:app->old" not in order
+    # The tree is untouched; the failed record and its temp copy are gone.
+    assert (app / "old-marker.txt").read_text(encoding="utf-8") == "old"
+    assert (app / pc.PORTABLE_DATA_DIR_NAME / "settings.json").is_file()
+    assert not record_path.exists()
+    assert not temp_copy.exists()
+    assert result.record_consumed is True
+    # The dead state settled the wait, and the old image over an old tree
+    # boots plain: no handoff.
+    assert result.apply_settle_reason == "settled"
+    assert result.handoff_required is False
+    assert result.version_read_failed is False

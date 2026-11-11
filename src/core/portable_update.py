@@ -23,6 +23,7 @@ then on the record and the updater own the rest of the story.
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 from pathlib import Path
@@ -74,6 +75,11 @@ def stage_and_launch(app_dir, zip_path, target_version: str) -> None:
     temp_path = Path(tempfile.gettempdir()) / TEMP_COPY_NAME
     try:
         shutil.copy2(updater_src, temp_path)
+        # The boot heal probes liveness by write-opening this copy, and
+        # copy2 preserves a read-only source attribute: a read-only staged
+        # copy would read as a RUNNING image for the whole cap. The copy
+        # the stager owns is always writable.
+        os.chmod(temp_path, stat.S_IWRITE)
     except OSError as e:
         raise PortableApplyError(
             f"could not stage the updater copy at {temp_path} (is another "
