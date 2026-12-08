@@ -140,7 +140,7 @@ def test_holiday_dot_shows_only_collisions(calendar, holiday, event, friday, exp
                             if event else {})
     calendar.fill_calendar_grid()
     cell = next(cell for row in calendar.day_labels for cell in row if cell.jalali_date == day)
-    assert cell._holiday_dot == (expected, False)
+    assert cell._day_dots == (0, expected, False)
     if holiday:
         assert "تعطیل: Holiday" in cell.accessibleName()
     if event:
@@ -159,11 +159,40 @@ def test_holiday_dot_is_muted_outside_displayed_month(calendar, direction):
     calendar.user_events = {other.strftime("%Y-%m-%d"): {"text": "Event"}}
     calendar.fill_calendar_grid()
     cell = next(cell for row in calendar.day_labels for cell in row if cell.jalali_date == other)
-    assert cell._holiday_dot == (True, True)
+    assert cell._day_dots == (0, True, True)
     calendar.display_date = other
     calendar.fill_calendar_grid()
     cell = next(cell for row in calendar.day_labels for cell in row if cell.jalali_date == other)
-    assert cell._holiday_dot == (True, False)
+    assert cell._day_dots == (0, True, False)
+
+
+def test_several_events_on_one_date_get_a_dot_each_beyond_the_first(calendar):
+    """One event is the day number's own accent ink, so it needs no dot; each
+    further event stacks a dot. A date holds at most three events - one per
+    recurrence mode - so the grid's own ceiling is two dots."""
+    day = jdatetime.date(1405, 9, 4)
+    calendar.display_date = day
+    calendar.holidays_cache = {}
+    # The store's three modes that can land on one visible date.
+    keys = [day.strftime("%Y-%m-%d"), "0000-09-04", "0000-00-04"]
+    for count, expected in ((1, 0), (2, 1), (3, 2)):
+        calendar.user_events = {keys[index]: {"text": f"E{index}"}
+                                for index in range(count)}
+        calendar.fill_calendar_grid()
+        cell = next(cell for row in calendar.day_labels for cell in row
+                    if cell.jalali_date == day)
+        assert cell._day_dots == (expected, False, False)
+
+
+def test_the_dot_row_stops_at_what_the_cell_can_hold(qtbot):
+    """A count past the store's own ceiling still paints inside the cell - the
+    row clamps to MAX_EVENT_DOTS instead of running off the day's edge."""
+    from ui.widgets.calendar_day_cell import MAX_EVENT_DOTS, CalendarDayCell
+
+    cell = CalendarDayCell()
+    qtbot.addWidget(cell)
+    cell.set_day_dots(events=6, holiday=True)
+    assert cell._day_dots == (MAX_EVENT_DOTS, True, False)
 
 
 def test_holiday_dot_paints_exact_color_and_muted_alpha(qtbot):
@@ -176,12 +205,35 @@ def test_holiday_dot_paints_exact_color_and_muted_alpha(qtbot):
     cell.show()
     holiday = APP_CONFIG.get_current_palette()["HOLIDAY_COLOR"]
     for muted in (False, True):
-        cell.set_holiday_dot(True, muted=muted)
+        cell.set_day_dots(holiday=True, muted=muted)
         image = cell.grab().toImage()
         dpr = image.devicePixelRatio()
         actual = image.pixelColor(round(20 * dpr), round(34 * dpr))
         expected = QColor(mix_colors("#ffffff", holiday, 0.45) if muted else holiday)
         assert all(abs(a - b) <= 1 for a, b in zip(actual.getRgb()[:3], expected.getRgb()[:3]))
+
+
+def test_event_and_holiday_dots_paint_one_row_in_order(qtbot):
+    """Accent dots first, the holiday dot last, one centred row: with 3 events
+    and a holiday the row is accent · accent · holiday, so a date that is both
+    busy and official says both at once."""
+    from ui.widgets.calendar_day_cell import CalendarDayCell
+
+    cell = CalendarDayCell()
+    qtbot.addWidget(cell)
+    cell.resize(40, 40)
+    cell.setStyleSheet("background-color: #ffffff;")
+    cell.show()
+    palette = APP_CONFIG.get_current_palette()
+    cell.set_day_dots(events=3, holiday=True)
+    image = cell.grab().toImage()
+    dpr = image.devicePixelRatio()
+    for x, ink in ((12, palette["ACCENT_COLOR"]), (20, palette["ACCENT_COLOR"]),
+                   (28, palette["HOLIDAY_COLOR"])):
+        actual = image.pixelColor(round(x * dpr), round(34 * dpr))
+        expected = QColor(ink)
+        assert all(abs(a - b) <= 1
+                   for a, b in zip(actual.getRgb()[:3], expected.getRgb()[:3])), x
 
 
 def test_grid_has_six_rows_seven_cols(calendar):
@@ -348,6 +400,36 @@ def test_tooltip_lists_every_event_on_the_date(calendar):
     style = calendar._determine_day_style(jdatetime.date(1404, 5, 3), True)
     assert "one-time thing" in style.tooltip
     assert "monthly thing" in style.tooltip
+
+
+def test_tooltip_tells_same_text_events_apart_by_recurrence(calendar):
+    """Two events on one date may carry the same text - one per recurrence mode.
+
+    Listed bare they printed as two identical lines, in the very surface a user
+    reads to find out what is scheduled, so a recurring event now carries the
+    same parenthetical the day menu's rows do.
+    """
+    calendar.user_events = {
+        "1404-05-03": {"text": "پرداخت قبض", "recurrence": "none",
+                       "remove_after_finish": False},
+        "0000-00-03": {"text": "پرداخت قبض", "recurrence": "monthly",
+                       "remove_after_finish": False},
+    }
+    style = calendar._determine_day_style(jdatetime.date(1404, 5, 3), True)
+    assert style.tooltip.count("پرداخت قبض") == 2
+    assert "پرداخت قبض (ماهانه)" in style.tooltip
+    assert "پرداخت قبض (سالانه)" not in style.tooltip
+
+
+def test_a_lone_monthly_event_tooltip_carries_its_mark(calendar):
+    """The mark is not reserved for the collision case: a lone recurring event
+    says so, because that is information the cell's colour cannot carry."""
+    calendar.user_events = {
+        "0000-05-03": {"text": "شارژ ساختمان", "recurrence": "monthly",
+                       "remove_after_finish": False},
+    }
+    style = calendar._determine_day_style(jdatetime.date(1404, 5, 3), True)
+    assert "شارژ ساختمان (ماهانه)" in style.tooltip
 
 
 def test_plain_day_has_no_tooltip(calendar):

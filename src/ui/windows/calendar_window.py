@@ -37,7 +37,8 @@ from utils.ui_helpers import (FocusRingButton, clamp_popup_to_work_area,
 from ui.widgets.arrow_navigation import (ArrowMember, ArrowRow,
                                          install_arrow_rows)
 from ui.widgets.calendar_day_cell import (CalendarDateAction, CalendarDayCell,
-                                          CalendarGrid, CalendarHeaderAction, ClickableLabel)
+                                          CalendarGrid, CalendarHeaderAction,
+                                          ClickableLabel, recurrence_suffix)
 from ui.widgets.tooltip import FocusTooltipButton
 from ui.widgets.confirm_card import EVENT_PREVIEW_MARGIN_PX
 from ui.widgets.confirm_overlay import ConfirmOverlay
@@ -919,8 +920,9 @@ class PersianCalendarWidget(BaseFramelessWindow):
                 label.setAccessibleName(name)
                 is_in_display_month = ((current_day.year, current_day.month) ==
                                        (self.display_date.year, self.display_date.month))
-                label.set_holiday_dot(
-                    bool(holidays) and (current_day.weekday() == 6 or bool(entries)),
+                label.set_day_dots(
+                    events=len(entries),
+                    holiday=bool(holidays) and (current_day.weekday() == 6 or bool(entries)),
                     muted=not is_in_display_month)
                 stylesheet, tooltip = self._get_day_style(current_day, is_in_display_month)
                 label.setStyleSheet(stylesheet)
@@ -977,6 +979,9 @@ class PersianCalendarWidget(BaseFramelessWindow):
             tooltip_parts.append(f'<span style="white-space: nowrap; color:{palette["HOLIDAY_COLOR"]};">{html_reasons}</span>')
         for _key, entry in day_events:
             html_event_text = escape(str(entry.get("text", ""))).replace('\n', '<br>')
+            # Same mark the day menu's rows carry: two events with one text on
+            # one date would otherwise print as two identical lines.
+            html_event_text += escape(recurrence_suffix(entry.get("recurrence", "none")))
             tooltip_parts.append(f'<span style="color:{palette["ACCENT_COLOR"]};">{html_event_text}</span>')
         if tooltip_parts:
             style.tooltip = f"<qt>{'<br>'.join(tooltip_parts)}</qt>"
