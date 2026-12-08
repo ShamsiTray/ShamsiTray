@@ -43,6 +43,16 @@ COPY_MORPH_MS = 450
 # than acting on it, so it reads as a separate kind of row.
 DISTANCE_ACTION_TEXT = "فاصله تا امروز"
 
+# The bottom indicator row: one accent dot per event BEYOND the first (a single
+# event is already said by the day's own accent ink), then one holiday dot when
+# an official holiday coincides with Friday or with an event - the two reds the
+# day number cannot tell apart. Three event dots is what a 35px cell holds next
+# to a holiday dot (4 dots = 30px), so a fourth event and beyond read as «3».
+EVENT_DOT_RADIUS_PX = 3
+EVENT_DOT_GAP_PX = 2
+MAX_EVENT_DOTS = 3
+DOT_BASELINE_INSET_PX = 6
+
 
 # A merged event stores its lines as one text, so the menu has to fold them back
 # into a single row: Qt renders a "\n" inside QAction text as a line break, which
@@ -50,7 +60,16 @@ DISTANCE_ACTION_TEXT = "فاصله تا امروز"
 _MENU_LINE_SEPARATOR = " - "
 _MENU_LABEL_MAX_CHARS = 30
 
-_RECURRENCE_MENU_SUFFIX = {"yearly": " (سالانه)", "monthly": " (ماهانه)"}
+# A date holds at most one event per recurrence mode, so two events on one day
+# can carry the same text. Both surfaces that list them - the day menu's rows
+# and the day tooltip - name the mode so the pair stays tellable apart; the
+# one-time case is the unmarked default and adds nothing.
+RECURRENCE_SUFFIX = {"yearly": " (سالانه)", "monthly": " (ماهانه)"}
+
+
+def recurrence_suffix(mode: str) -> str:
+    """The parenthetical a recurring event carries wherever events are listed."""
+    return RECURRENCE_SUFFIX.get(mode, "")
 
 
 def _event_menu_label(entry: dict) -> str:
@@ -64,7 +83,7 @@ def _event_menu_label(entry: dict) -> str:
     text = _MENU_LINE_SEPARATOR.join(part for part in lines if part)
     if len(text) > _MENU_LABEL_MAX_CHARS:
         text = text[:_MENU_LABEL_MAX_CHARS] + "…"
-    return text + _RECURRENCE_MENU_SUFFIX.get(entry.get("recurrence", "none"), "")
+    return text + recurrence_suffix(entry.get("recurrence", "none"))
 
 
 def _copy_text_for_mode(mode: str, jdate: jdatetime.date) -> str:
@@ -523,10 +542,21 @@ class CalendarDateAction(KeyboardFocusRingMixin, ClickableLabel):
 
 
 class CalendarDayCell(KeyboardFocusRingMixin, ClickableLabel):
-    def set_holiday_dot(self, visible: bool, *, muted: bool = False) -> None:
-        state = (visible, muted)
-        if getattr(self, "_holiday_dot", None) != state:
-            self._holiday_dot = state
+    def set_day_dots(self, *, events: int = 0, holiday: bool = False,
+                     muted: bool = False) -> None:
+        """The cell's bottom indicator row.
+
+        ``events`` is how many user events the date holds and ``holiday``
+        whether an official holiday needs its own mark; both kinds paint in
+        the same row, event dots first. The first event needs no dot - the
+        day's own accent ink already says it - so only the ones beyond it
+        show, clamped to what the cell's width holds. ``muted`` fades the row
+        on adjacent-month days the way the day number fades.
+        """
+        event_dots = min(max(0, events - 1), MAX_EVENT_DOTS)
+        state = (event_dots, holiday, muted)
+        if getattr(self, "_day_dots", None) != state:
+            self._day_dots = state
             self.update()
 
     def mousePressEvent(self, event: QMouseEvent):
@@ -604,16 +634,29 @@ class CalendarDayCell(KeyboardFocusRingMixin, ClickableLabel):
 
     def paintEvent(self, event):
         super().paintEvent(event)
-        visible, muted = getattr(self, "_holiday_dot", (False, False))
-        if visible:
+        event_dots, holiday_dot, muted = getattr(self, "_day_dots",
+                                                 (0, False, False))
+        count = event_dots + (1 if holiday_dot else 0)
+        if count:
+            palette = APP_CONFIG.get_current_palette()
+            accent = QColor(palette["ACCENT_COLOR"])
+            holiday = QColor(palette["HOLIDAY_COLOR"])
+            if muted:
+                accent.setAlphaF(0.45)
+                holiday.setAlphaF(0.45)
+            diameter = 2 * EVENT_DOT_RADIUS_PX
+            pitch = diameter + EVENT_DOT_GAP_PX
+            x = (self.width() - (count * diameter
+                                 + (count - 1) * EVENT_DOT_GAP_PX)) / 2 + EVENT_DOT_RADIUS_PX
+            y = self.height() - DOT_BASELINE_INSET_PX
             painter = QPainter(self)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            color = QColor(APP_CONFIG.get_current_palette()["HOLIDAY_COLOR"])
-            if muted:
-                color.setAlphaF(0.45)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(color)
-            painter.drawEllipse(QPointF(self.width() / 2, self.height() - 6), 3, 3)
+            for index in range(count):
+                painter.setBrush(accent if index < event_dots else holiday)
+                painter.drawEllipse(QPointF(x, y),
+                                    EVENT_DOT_RADIUS_PX, EVENT_DOT_RADIUS_PX)
+                x += pitch
             painter.end()
         if self.hasFocus() and self._keyboard_focused:
             painter = QPainter(self)
