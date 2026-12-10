@@ -31,6 +31,7 @@ from utils.date_utils import (describe_date_distance, distance_status_word,
                               is_jalali_leap_year, days_in_jalali_month,
                               days_in_gregorian_month, validate_year_range,
                               gregorian_weekday_name, persian_weekday_name)
+from utils.display_text import LRM
 from utils.logger import setup_logging
 from utils.ui_helpers import (DigitsFirstCombo, FocusRingButton, KeyboardFocusRingMixin, WorkAreaCombo, YearRangeValidationMixin,
                               accent_button_stylesheet, combo_stylesheet,
@@ -574,7 +575,7 @@ class DateConverterWindow(YearRangeValidationMixin, BaseFramelessWindow):
             # A numbered label reads left-to-right, like the date row's
             # Gregorian month list (`GregorianDateSelectorRow._month_label`):
             # under an RTL base «08 - August» comes out as «August - 08».
-            months = [f"\u200e{i+1:02d} - {name}"
+            months = [f"{LRM}{i+1:02d} - {name}"
                       for i, name in enumerate(APP_CONFIG.GREGORIAN_MONTHS)]
             self.day_combo.view().setLayoutDirection(Qt.LayoutDirection.LeftToRight)
 

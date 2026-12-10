@@ -58,7 +58,8 @@ from utils.date_utils import (describe_date_distance, describe_gregorian_distanc
                               to_persian_digits, year_range_hint)
 from utils.logger import setup_logging
 from utils.ui_helpers import (KeyboardFocusRingMixin, error_color, focus_ring_ink,
-                              keyboard_focus_ring_css, legible_on, mix_colors)
+                              keyboard_focus_ring_css, legible_on, mix_colors,
+                              muted_ink)
 from .base_window import BaseFramelessWindow
 
 logger = setup_logging(__name__)
@@ -438,10 +439,14 @@ class DateDistanceWindow(BaseFramelessWindow):
         font = f"font-family: '{APP_CONFIG.FONT_FAMILY}';"
         plain = "background: transparent; border: none;"
         # One raised surface in both themes, halfway between the window and
-        # the input fill. Secondary text uses the weekday-name tone (the
-        # palette's legible muted colour); GREY_COLOR is too faint on the card.
+        # the input fill.
         card_bg = mix_colors(palette['BACKGROUND_COLOR'], palette['INPUT_BG_COLOR'], 0.5)
-        muted = palette['WEEKDAY_NAMES_COLOR']
+        # The weeks line is the quietest of one ink family, so it takes the
+        # app's muted rule floored against the card it prints on. It used to
+        # borrow WEEKDAY_NAMES_COLOR, and several packs tint that one (a
+        # steel blue, a teal, a sand): there the line read as a second accent
+        # beside white siblings instead of the same family a step quieter.
+        muted = muted_ink(palette, card_bg)
         # The copy lines' :focus ring rides their own per-state clause, the
         # same rule pattern the «کپی همه» button paints its ring with. Both
         # are resolved from the card's own fill (the ground under them).

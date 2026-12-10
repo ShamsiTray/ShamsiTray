@@ -23,6 +23,7 @@ from typing import List, Tuple
 LRI = "\u2066"  # left-to-right isolate
 PDI = "\u2069"  # pop directional isolate
 RLM = "\u200f"  # right-to-left mark
+LRM = "\u200e"  # left-to-right mark
 
 # Any bidi control already in the string means it was prepared (by this module
 # or by a caller that spelled its own isolates): re-preparing would nest
@@ -109,3 +110,33 @@ def rtl_display_text(text: str) -> str:
     if any(char in BIDI_CONTROLS for char in text):
         return text
     return RLM + isolate_latin(text)
+
+
+def direction_mark(rtl: bool) -> str:
+    """The zero-width mark that pins a paragraph base to one direction.
+
+    A caption or row that opens on weak characters - digits, punctuation, a
+    checklist dot - leaves its paragraph direction to the first strong
+    character, and the platform's guess reads the words before the number.
+    Leading a display string with the matching mark makes the base explicit;
+    it carries no ink, so a label laid out in an explicitly directed widget
+    renders identically with or without it.
+
+    The mark is display-only: accessible names, clipboard payloads and
+    logical comparisons read the unmarked wording (``strip_marks``).
+    """
+    return RLM if rtl else LRM
+
+
+def strip_marks(text: str) -> str:
+    """``text`` without the bidi controls a display form may carry.
+
+    The counterpart of every mark this module and its callers insert: a
+    sentence, an accessible name or a test compares the wording itself, and
+    a zero-width control in it is noise a screen reader may or may not
+    ignore. Strips isolates too, so a string prepared by
+    ``rtl_display_text`` can be read as plain wording.
+    """
+    if not text:
+        return text
+    return "".join(char for char in text if char not in BIDI_CONTROLS)

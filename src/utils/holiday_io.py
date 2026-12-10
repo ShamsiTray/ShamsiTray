@@ -17,12 +17,21 @@ from typing import Dict, List, Optional, Tuple
 import jdatetime
 
 from config import APP_CONFIG
+from utils.date_utils import to_persian_digits
 
 logger = logging.getLogger(__name__)
 
 
 def parse_holidays(raw) -> Tuple[Dict[int, Dict[Tuple[int, int], List[str]]], int]:
-    """Parse a raw holidays mapping, skipping malformed entries. Returns (data, skipped)."""
+    """Parse a raw holidays mapping, skipping malformed entries. Returns (data, skipped).
+
+    Description text is normalized to Persian digits HERE, at the one seam
+    every consumer reads through: the store is downloaded and swapped in as
+    shipped, so a publisher using Latin or Arabic-Indic numerals would
+    otherwise reach the calendar's tooltip, the viewer and a screen reader
+    unnormalized. Normalizing per surface left the calendar printing raw
+    names while the viewer converted them.
+    """
     if not isinstance(raw, dict):
         return {}, 1 if raw is not None else 0
     holidays_data: Dict[int, Dict[Tuple[int, int], List[str]]] = {}
@@ -60,7 +69,7 @@ def parse_holidays(raw) -> Tuple[Dict[int, Dict[Tuple[int, int], List[str]]], in
                 skipped += 1
                 logger.warning(f"Skipping invalid holiday entry {year_str!r}/{month_day_str!r}: {e}")
                 continue
-            year_holidays[(month, day)] = descriptions
+            year_holidays[(month, day)] = [to_persian_digits(d) for d in descriptions]
         holidays_data[year_int] = year_holidays
     return holidays_data, skipped
 

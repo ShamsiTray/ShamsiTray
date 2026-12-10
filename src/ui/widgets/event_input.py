@@ -13,7 +13,7 @@ meaning-caption presets, an optional «هر روز» daily chain row, and a live
 save/cancel buttons.
 
 The two hosts give the editor two shapes: the event manager's wide editor
-puts one shared label column («تاریخ:» / «تکرار:» / «یادآوری:») beside its
+puts one shared label column («تاریخ» / «تکرار:» / «یادآوری») beside its
 rows and the shared reminder panel in the control column, while the
 calendar's compact card — which lives inside the popup's own fixed
 footprint — folds everything above the buttons into two stack pages and
@@ -36,11 +36,12 @@ date-level card and the event manager's per-row dialog both ask.
 """
 import datetime
 import jdatetime
+import unicodedata
 from typing import Callable, Iterable, Optional
 
 from PySide6.QtCore import QEvent, QSize, Qt, Signal, QRegularExpression, QTimer
-from PySide6.QtGui import (QColor, QFont, QFontMetrics, QPainter,
-                           QRegularExpressionValidator, QTextOption)
+from PySide6.QtGui import (QColor, QFont, QFontMetrics, QKeyEvent, QKeySequence,
+                           QPainter, QRegularExpressionValidator, QTextOption)
 from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
                                QLineEdit, QPushButton, QScrollArea,
                                QStackedWidget, QStyle, QTextEdit, QVBoxLayout,
@@ -54,6 +55,7 @@ from utils.date_utils import (days_in_gregorian_month, days_in_jalali_month,
                               format_jalali_day_month, format_jalali_long,
                               from_persian_digits, to_persian_digits,
                               year_range_hint)
+from utils.display_text import LRM, direction_mark
 from utils.event_io import (RECURRENCE_MONTHLY, RECURRENCE_NONE, RECURRENCE_YEARLY,
                             REMINDER_DAILY_FIELD, REMINDER_MAX_DAYS_BEFORE,
                             make_event_key, normalize_reminder,
@@ -63,7 +65,7 @@ from utils.ui_helpers import (DigitsFirstCombo, FittingCombo,
                               YearRangeValidationMixin,
                               accent_button_stylesheet, center_combo_items,
                               combo_stylesheet, danger_button_stylesheet,
-                              error_color, fit_combo_width, focus_ring_ink,
+                              error_color, fit_combo_width,
                               keyboard_focus_ring_css,
                               palette_on_accent_text, set_popup_pixel_scroll)
 from .arrow_navigation import ArrowRow, install_arrow_rows
@@ -89,9 +91,13 @@ _RECURRENCE_LABELS = ("بدون تکرار", "ماهانه", "سالانه")
 # unreachable outliers like 3213.
 MIN_EVENT_YEAR = APP_CONFIG.SUPPORTED_MIN_YEAR
 MAX_EVENT_YEAR = APP_CONFIG.SUPPORTED_MAX_YEAR
-# The wide editor's form grid: the «تاریخ:»/«تکرار:»/«یادآوری:» captions share
-# one measured column, and every control starts the same distance past it, so
-# the fields, the combo and both checkboxes line up on one edge.
+# The wide editor's form grid: the «تاریخ»/«تکرار:» captions share one
+# measured column, and every field starts the same distance past it, so the
+# date row's three fields and the combo line up on one edge. The two captions
+# carry no colon of their own - the gap is the separator, and each control
+# sits one full advance past its caption - while «تکرار:» keeps the one the
+# compact card's own row already spells. The toggles are not part of that
+# column: a checkbox carries its own caption (see the reminder gate below).
 LABEL_CONTROL_GAP_PX = 12
 # The chip flow's reference width before the editor has one: the compact
 # card's own content width (the 305px popup card less its 2×12 margins).
@@ -116,9 +122,28 @@ YEAR_ACCESSIBLE_NAME = "سال"
 MONTH_ACCESSIBLE_NAME = "ماه"
 DAY_ACCESSIBLE_NAME = "روز"
 # The card's entry seat (``EventInputWidget.entry_focus``): the editor opens
-# with the keyboard here instead of in the text box, and a reader must be able
-# to say where it landed - an unnamed focusable pane announces as nothing.
+# with the keyboard here instead of in the text box (the first typed character
+# moves it there), and a reader must be able to say where it landed - an
+# unnamed focusable pane announces as nothing.
 CARD_ACCESSIBLE_NAME = "کارت رویداد"
+# Modifiers that usually turn a press into a command rather than text: such
+# a key stays the opening seat's own, except the AltGr shape that types a
+# character and the standard edit commands forwarded to the text box.
+_TEXT_ENTERING_MODIFIERS = (Qt.KeyboardModifier.ControlModifier
+                            | Qt.KeyboardModifier.AltModifier
+                            | Qt.KeyboardModifier.MetaModifier)
+# The standard edit commands the opening seat hands to the text box so
+# Ctrl+A / Ctrl+V / Ctrl+Z and friends work before the caret is armed.
+_EDIT_COMMANDS = (QKeySequence.StandardKey.Copy,
+                  QKeySequence.StandardKey.Cut,
+                  QKeySequence.StandardKey.Paste,
+                  QKeySequence.StandardKey.Undo,
+                  QKeySequence.StandardKey.Redo,
+                  QKeySequence.StandardKey.SelectAll,
+                  QKeySequence.StandardKey.Delete)
+# ``str.isprintable()`` rejects a space and the zero-width joiners a Persian
+# event types as text; only these categories are not typed characters.
+_NON_TEXT_CATEGORIES = ("Cc", "Cs", "Co", "Cn", "Zl", "Zp")
 # The reminder sub-page's own seat, one page in: opening the page lands the
 # keyboard here so the first Tab enters the picker at its selection, and a
 # reader hears the page rather than an unnamed pane.
@@ -229,20 +254,22 @@ class DateSelectorRow(YearRangeValidationMixin, QWidget):
 
     changed = Signal()  # any dimension moved; the picked date may differ
 
-    ROW_LABEL = "تاریخ:"
+    ROW_LABEL = "تاریخ"
     # Geometry of the ``ltr_date_order`` row (the distance window): the
     # caption is fixed and the day field's width is a floor, so the day and
     # month fields share the row's remaining slack in a balanced row.
     LTR_LABEL_WIDTH_PX = 56
     LTR_DAY_WIDTH_PX = 68
 
-    # Field metrics a composing window can tune for its own look (the compact
-    # event-editor values below are the default; the distance window matches
-    # the converter's taller fields and lighter caption instead).
-    FIELD_HEIGHT_PX = 34
+    # Field metrics a composing window can tune for its own look. The defaults
+    # are the editor's: the converter's 40px field with its 14px regular
+    # caption, and a day field narrow enough to read as a day - the month
+    # keeps the width its own longest label needs.
+    FIELD_HEIGHT_PX = 40
     YEAR_WIDTH_PX = 92
-    ROW_LABEL_SIZE_PX = 13
-    ROW_LABEL_BOLD = True
+    DAY_WIDTH_PX = 70
+    ROW_LABEL_SIZE_PX = 14
+    ROW_LABEL_BOLD = False
 
     # What differs between the Jalali row and its Gregorian subclass; the
     # build, the refill and the reading above these hooks are shared.
@@ -257,7 +284,8 @@ class DateSelectorRow(YearRangeValidationMixin, QWidget):
         # ``ltr_date_order`` lays the fields out the way a numeric date reads,
         # year, month, day from the left edge. The default keeps the editor's
         # historical order (the row mirrors under RTL, so adding order is the
-        # reverse of what shows).
+        # reverse of what shows). ``editor_ltr_order`` is the wide editor's
+        # reading of the same arrangement.
         self.ltr_date_order = ltr_date_order
         # ``numbered_months`` labels the months «۰۶ - شهریور» like the converter
         # and go-to-date do; the default keeps them bare.
@@ -287,12 +315,22 @@ class DateSelectorRow(YearRangeValidationMixin, QWidget):
         self.year_input.setAccessibleName(YEAR_ACCESSIBLE_NAME)
         self.month_combo.setAccessibleName(MONTH_ACCESSIBLE_NAME)
         self.day_combo.setAccessibleName(DAY_ACCESSIBLE_NAME)
-        if ltr_date_order or editor_ltr_order:
+        # The fields fill the row: the month takes the spare width (it is the
+        # one field whose own label needs room) while the year keeps a year's
+        # width and the day a day's. Parked air at the trailing end read as a
+        # form that had run out of fields. The distance window's row shares
+        # that slack between its two variable fields instead, so its pair
+        # reads as one measure.
+        if ltr_date_order:
             row_layout.addWidget(self.day_combo, 1)
             row_layout.addWidget(self.month_combo, 1)
             row_layout.addWidget(self.year_input)
+        elif editor_ltr_order:
+            row_layout.addWidget(self.day_combo, 1)
+            row_layout.addWidget(self.month_combo, 1)
+            row_layout.addWidget(self.year_input, 1)
         else:
-            row_layout.addWidget(self.year_input)
+            row_layout.addWidget(self.year_input, 1)
             row_layout.addWidget(self.month_combo, 1)
             row_layout.addWidget(self.day_combo, 1)
         if ltr_date_order or editor_ltr_order:
@@ -336,6 +374,7 @@ class DateSelectorRow(YearRangeValidationMixin, QWidget):
             # fit in update_styles measures none), so the pill is fitted
             # here; update_styles keeps it fitted on later theme passes.
             fit_combo_width(self.month_combo)
+            self._fit_field_widths()
             self.month_combo.setCurrentIndex(anchor.month - 1)
             self.month_combo.blockSignals(False)
             self._repopulate_days(anchor.year, anchor.month, anchor.day)
@@ -433,7 +472,13 @@ class DateSelectorRow(YearRangeValidationMixin, QWidget):
             f"font-size: {self.ROW_LABEL_SIZE_PX}px; font-weight: {label_weight}; "
             f"border: none; background: transparent;")
         self.year_input.setFixedHeight(self.FIELD_HEIGHT_PX)
-        self.year_input.setFixedWidth(self.YEAR_WIDTH_PX)
+        # The editor's row splits its width between the three fields, so the
+        # year keeps a floor rather than a pin; the distance row leaves the
+        # year at its own width and flexes the other two instead.
+        if self.ltr_date_order:
+            self.year_input.setFixedWidth(self.YEAR_WIDTH_PX)
+        else:
+            self.year_input.setMinimumWidth(self.YEAR_WIDTH_PX)
         # _apply_year_style keeps the red error border when the typed year is
         # out of range, so the shared style goes through it instead of QSS.
         self._apply_year_style()
@@ -444,12 +489,29 @@ class DateSelectorRow(YearRangeValidationMixin, QWidget):
             center_combo_items(combo)
             set_popup_pixel_scroll(combo)
         fit_combo_width(self.month_combo)
+        self._fit_field_widths()
         if self.ltr_date_order:
             self.row_label.setFixedWidth(self.LTR_LABEL_WIDTH_PX)
             # A floor, not a pin: the day field flexes next to the month
             # dropdown, so the row reads balanced - a fixed day beside the
             # month that swallowed all slack left the month's pill twice wide.
             self.day_combo.setMinimumWidth(self.LTR_DAY_WIDTH_PX)
+
+    def _fit_field_widths(self) -> None:
+        """Settle the editor row's field widths.
+
+        The three fields split the row's width between them, so none of them
+        claims a width of its own: the month's fitted minimum (from
+        ``fit_combo_width``) keeps every month label whole, and the year and
+        the day keep a floor - four digits' and one day's worth. The row then
+        reaches the caption column instead of parking dead air at the far
+        end, where a form that had run out of fields used to read. The
+        distance row opts out: it pins the year and lets its two variable
+        fields share the slack.
+        """
+        if self.ltr_date_order:
+            return
+        self.day_combo.setMinimumWidth(self.DAY_WIDTH_PX)
 
 
 class GregorianDateSelectorRow(DateSelectorRow):
@@ -468,7 +530,7 @@ class GregorianDateSelectorRow(DateSelectorRow):
         # base, which would reorder it to «August - 08». A leading left-to-right
         # mark makes the whole label one LTR run, so it reads as written.
         label = super()._month_label(number)
-        return "\u200e" + label if self.numbered_months else label
+        return LRM + label if self.numbered_months else label
 
     def _days_in_month(self, year: int, month: int) -> int:
         return days_in_gregorian_month(year, month)
@@ -520,7 +582,7 @@ class _ElidingLabel(QLabel):
         # words before the number and the separator dot at the far end.
         # The mark is zero-width and display-only, so text() and the
         # accessible name stay clean.
-        mark = "\u200f" if rtl else "\u200e"
+        mark = direction_mark(rtl)
         painter.drawText(self.rect(),
                          alignment | Qt.AlignmentFlag.AlignVCenter,
                          mark + text)
@@ -621,24 +683,6 @@ def _invalidate_layout_tree(layout) -> None:
         _invalidate_layout_tree(item.layout())
 
 
-class _ReminderGateCheckbox(CustomCheckbox):
-    """The «یادآوری» gate.
-
-    In the wide editor its keyboard ring spans the glyph and the caption as
-    one outline, so the host paints it (``externalFocusOutline``) - and only
-    the host knows the row it must cover. Tab's reason reaches the host
-    through its event filter; an arrow move focuses with
-    ``OtherFocusReason``, which that test deliberately refuses, so the walk's
-    own ring hook is mirrored here as a signal.
-    """
-
-    ring_armed = Signal()
-
-    def arm_keyboard_ring(self) -> None:
-        super().arm_keyboard_ring()
-        self.ring_armed.emit()
-
-
 class _PinnedStack(QStackedWidget):
     """The compact card's two pages under one height, settled per state.
 
@@ -677,6 +721,74 @@ class _PinnedStack(QStackedWidget):
         return hint
 
 
+def _is_altgr_text(modifiers) -> bool:
+    """True for the modifier shape an AltGr key delivers.
+
+    Windows reports AltGr as Ctrl+Alt (and X11 can set GroupSwitchModifier);
+    those carry a typed character and must not be read as a command."""
+    if modifiers & Qt.KeyboardModifier.GroupSwitchModifier:
+        return True
+    ctrl_alt = (Qt.KeyboardModifier.ControlModifier
+                | Qt.KeyboardModifier.AltModifier)
+    return ((modifiers & ctrl_alt) == ctrl_alt
+            and not (modifiers & Qt.KeyboardModifier.MetaModifier))
+
+
+def _is_edit_command(event) -> bool:
+    return any(event.matches(command) for command in _EDIT_COMMANDS)
+
+
+def _is_text_character(event) -> bool:
+    text = event.text()
+    return bool(text) and all(
+        unicodedata.category(ch) not in _NON_TEXT_CATEGORIES for ch in text)
+
+
+class _EntrySeat(QWidget):
+    """The editor's opening seat: focus lands here, and the first typed
+    character - or standard edit command - moves the keyboard to the text box.
+
+    The seat keeps the opening state free of an armed caret: an edit opens
+    with the event's own text already in the box, and a caret parked at its
+    start would let the first keystroke silently rewrite an event the user
+    only opened to read. A user who opened the editor to write, though,
+    starts writing at once - no Tab and no click on the box first.
+
+    Bare text-entry keys (including spaces, the Persian half-space and
+    AltGr-produced characters) travel with their character so the first
+    keystroke lands in the box. The standard edit commands (copy, cut, paste,
+    undo, redo, select-all, delete) also travel there, so they work before
+    the caret is armed. Every other modified key - the window's and editor's
+    own shortcuts (Ctrl+W, Ctrl+F, Ctrl+N, Ctrl+G, Ctrl+PgUp/PgDown, ...) -
+    and every non-printing key (Tab, the arrows, Esc) stay the seat's own,
+    so the walk and the editor's key handling are unchanged.
+    """
+
+    def __init__(self, editor: "EventInputWidget"):
+        super().__init__(editor)
+        self._editor = editor
+
+    def keyPressEvent(self, event):
+        if _is_edit_command(event):
+            self._type_into_text_box(event)
+            return
+        if (_is_text_character(event)
+                and (not (event.modifiers() & _TEXT_ENTERING_MODIFIERS)
+                     or _is_altgr_text(event.modifiers()))):
+            self._type_into_text_box(event)
+            return
+        super().keyPressEvent(event)
+
+    def _type_into_text_box(self, event) -> None:
+        box = self._editor.text_edit
+        box.setFocus(Qt.FocusReason.OtherFocusReason)
+        # A copy: the box owns the press it acts on, and the seat's own is
+        # spent the moment the keyboard moved.
+        QApplication.sendEvent(box, QKeyEvent(
+            QEvent.Type.KeyPress, event.key(), event.modifiers(),
+            event.text()))
+
+
 class EventInputWidget(QWidget):
     """An integrated widget for adding or editing a user event."""
     saved = Signal(str, str, bool, object)  # text, recurrence, remove_after_finish, reminder-or-None
@@ -710,8 +822,9 @@ class EventInputWidget(QWidget):
         open; both hosts hand the controller's settings-backed reader in.
 
         ``reminder_single_line`` lays the reminder controls on labeled rows
-        (a «یادآوری:»/«ساعت:» label column) - the wide manager editor. The
-        default folds everything above the buttons into two stack pages:
+        (the shared «تاریخ»/«تکرار:»/«یادآوری» label column) - the wide
+        manager editor. The default folds everything above the buttons into
+        two stack pages:
         the editor's home page, and a reminder sub-page the summary pill
         opens - the calendar's fixed card cannot hold the pickers inline.
         Each page measures at its own live content state, so the card's
@@ -722,12 +835,14 @@ class EventInputWidget(QWidget):
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         # The keyboard's seat when the editor opens: focus lands HERE, not in
         # the text box, so nothing starts blinking a caret or reading as the
-        # active control - and Tab walks into the form from the card's own
-        # edge. Deliberately a seat of its own rather than the card's focus
-        # policy: Qt hands focus to the nearest focusable ANCESTOR of whatever
-        # is clicked, so a focusable card would pull the caret out of the box
-        # on every click that lands on a chip, the pill or a label.
-        self.entry_focus = QWidget(self)
+        # active control - and the first typed character hands the keyboard
+        # (with that character) to the box, so opening an editor to write
+        # still starts at the first keystroke. Deliberately a seat of its own
+        # rather than the card's focus policy: Qt hands focus to the nearest
+        # focusable ANCESTOR of whatever is clicked, so a focusable card would
+        # pull the caret out of the box on every click that lands on a chip,
+        # the pill or a label.
+        self.entry_focus = _EntrySeat(self)
         self.entry_focus.setFixedSize(0, 0)
         self.entry_focus.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.entry_focus.setAccessibleName(CARD_ACCESSIBLE_NAME)
@@ -768,8 +883,8 @@ class EventInputWidget(QWidget):
         self.text_edit.setMinimumHeight(44)
 
         recurrence_row = QHBoxLayout()
-        recurrence_label_widget = self._make_reminder_row_label("تکرار:")
-        self._reminder_row_labels = [recurrence_label_widget]
+        recurrence_label_widget = self._make_row_label("تکرار:")
+        self._row_labels = [recurrence_label_widget]
         self.recurrence_combo = FittingCombo()
         self.recurrence_combo.setAccessibleName(RECURRENCE_ACCESSIBLE_NAME)
         for label in _RECURRENCE_LABELS:
@@ -793,7 +908,7 @@ class EventInputWidget(QWidget):
         # chain row, and the live summary line. The editor's gate lives in
         # _refresh_reminder_gating (the daily row exists only while the lead
         # gives the chain days to repeat over).
-        self.reminder_checkbox = _ReminderGateCheckbox("یادآوری")
+        self.reminder_checkbox = CustomCheckbox("یادآوری")
         self.lead_panel = ReminderPanel(wide=reminder_single_line)
         self.lead_picker = self.lead_panel.lead_picker
         self.time_field = self.lead_panel.time_field
@@ -813,40 +928,20 @@ class EventInputWidget(QWidget):
             main_layout.insertWidget(0, self.title_label)
             main_layout.addWidget(self.text_edit, 1)
             main_layout.addLayout(recurrence_row)
-            # The reminder block: one shared label column - «تاریخ:»,
-            # «تکرار:» and «یادآوری:» all ride the same measured width, so
-            # their right edges align on every raster - then the panel in
-            # the control column. Box layouts only: a QGridLayout caches
-            # every cell's size hint at insertion and never re-asks it, and
-            # the panel's rows must follow the controls' live shape.
-            # The box carries no caption of its own: the row's «یادآوری:»
-            # label names it, and the accessible name keeps the screen
-            # reader's contract the caption would otherwise carry.
-            self.reminder_checkbox.setText("")
-            self.reminder_checkbox.setAccessibleName("یادآوری")
-            reminder_label = self._make_reminder_row_label("یادآوری:")
-            self._reminder_row_labels.insert(0, reminder_label)
-            self._reminder_focus_label = reminder_label
-            self._reminder_focus_outline = QFrame(self)
-            self._reminder_focus_outline.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-            self._reminder_focus_outline.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            self._reminder_focus_outline.hide()
-            self.reminder_checkbox.setProperty("externalFocusOutline", True)
-            self.reminder_checkbox.installEventFilter(self)
-            # An arrow move lights the same outline Tab's focus does (the
-            # filter above only sees keyboard REASONS, and the walk focuses
-            # with OtherFocusReason).
-            self.reminder_checkbox.ring_armed.connect(
-                self._show_reminder_focus_outline)
-            reminder_label.installEventFilter(self)
-            label_width = self._reminder_label_column_width()
-            for label in self._reminder_row_labels:
+            # The form's label column: «تاریخ» and «تکرار:» share one
+            # measured width, so their right edges align on every raster and
+            # every field starts the same beat past it. Box layouts only: a
+            # QGridLayout caches every cell's size hint at insertion and
+            # never re-asks it, and the panel's rows must follow the
+            # controls' live shape.
+            label_width = self._label_column_width()
+            for label in self._row_labels:
                 label.setFixedWidth(label_width)
                 # Every caption hugs its own control. The column stays
                 # one width (the controls share one edge), but the text is
                 # aligned to that column's control side, so each caption's
                 # ink sits exactly LABEL_CONTROL_GAP_PX off its control and
-                # the shorter ones leave their slack at the reading-start
+                # the shorter one leaves its slack at the reading-start
                 # end (trailing alignment = the left edge under RTL).
                 label.setAlignment(Qt.AlignmentFlag.AlignTrailing
                                    | Qt.AlignmentFlag.AlignVCenter)
@@ -859,28 +954,21 @@ class EventInputWidget(QWidget):
             # below it, so the year field starts where every control does.
             self.date_row.layout().setSpacing(LABEL_CONTROL_GAP_PX)
             recurrence_row.setSpacing(LABEL_CONTROL_GAP_PX)
-            # The label column belongs to the rows that HAVE a caption in it;
-            # the auto-delete row has none, so nothing insets it - it reads
-            # from the editor's content edge, flush with the text box and the
-            # title above it.
-            auto_delete_row = QHBoxLayout()
-            auto_delete_row.setSpacing(LABEL_CONTROL_GAP_PX)
-            auto_delete_row.addWidget(self.remove_after_finish_checkbox)
-            auto_delete_row.addStretch()
-            main_layout.addLayout(auto_delete_row)
-            row_a = QHBoxLayout()
-            row_a.setSpacing(LABEL_CONTROL_GAP_PX)
-            row_a.addWidget(reminder_label)
-            row_a.addWidget(self.reminder_checkbox)
-            row_a.addStretch()
+            # The two toggles are one control in this shape: caption and box
+            # inside the widget, ink on the editor's content edge, the way
+            # the compact card reads both of them. Only the field rows are
+            # captioned in the column above - a checkbox that names itself
+            # needs no column, and splitting the two kinds of gate across two
+            # layouts made the same control look like two.
+            main_layout.addWidget(self.remove_after_finish_checkbox)
             reminder_block = QVBoxLayout()
             reminder_block.setContentsMargins(0, 0, 0, 0)
-            # The «یادآوری:» row and the panel under it separate at the one
+            # The «یادآوری» row and the panel under it separate at the one
             # shared reminder gap - the compact pages' COMPACT_SPACING.
             reminder_block.setSpacing(SECTION_GAP_PX)
-            reminder_block.addLayout(row_a)
-            # The panel is a captionless block like the auto-delete row: it
-            # rides the same content edge.
+            reminder_block.addWidget(self.reminder_checkbox)
+            # The panel is a bare block like the toggles: it rides the same
+            # content edge.
             reminder_block.addWidget(self.lead_panel)
             main_layout.addLayout(reminder_block)
             self._reminder_stack: Optional[QStackedWidget] = None
@@ -896,7 +984,7 @@ class EventInputWidget(QWidget):
             # The resting text box stays capped at its own limit: the
             # card's height follows state, the text's does not.
             self.text_edit.setFixedHeight(self.COMPACT_TEXT_MAX_HEIGHT_PX)
-        self._reminder_row_labels = tuple(self._reminder_row_labels)
+        self._row_labels = tuple(self._row_labels)
         self._hint_anchor: Optional[jdatetime.date] = None
         # The reminder sub-page's entry snapshot (lead, clock, daily):
         # «بازگشت» and Esc restore it, «تأیید» replaces it with the picks.
@@ -1188,16 +1276,17 @@ class EventInputWidget(QWidget):
         # Both widgets share a window only once the page is in the layout.
         QWidget.setTabOrder(self.reminder_checkbox, self._reminder_pill)
 
-    def _make_reminder_row_label(self, text: str) -> QLabel:
-        """One label column caption («یادآوری:», «ساعت:») of the wide editor."""
+    def _make_row_label(self, text: str) -> QLabel:
+        """One label column caption («تاریخ» is the date row's own) of the
+        wide editor."""
         label = QLabel(text)
         label.setObjectName("ReminderRowLabel")
         return label
 
-    def _reminder_label_column_width(self) -> int:
+    def _label_column_width(self) -> int:
         """The one width the label column shares - the date row's own
-        «تاریخ:», «تکرار:» and «یادآوری:» - from this machine's 13px bold
-        raster of the widest caption.
+        «تاریخ» and «تکرار:» - from this machine's raster of the wider
+        caption in the date row's own caption face.
 
         A label's size hint measures the app font, not the QSS one, so the
         shared column rides the same measured discipline as the fitted
@@ -1206,10 +1295,10 @@ class EventInputWidget(QWidget):
         own control keeps, and the shorter captions already carry their
         slack inside the column."""
         font = QFont(APP_CONFIG.FONT_FAMILY)
-        font.setPixelSize(13)
-        font.setBold(True)
+        font.setPixelSize(self.date_row.ROW_LABEL_SIZE_PX)
+        font.setBold(self.date_row.ROW_LABEL_BOLD)
         metrics = QFontMetrics(font)
-        labels = (*self._reminder_row_labels, self.date_row.row_label)
+        labels = (*self._row_labels, self.date_row.row_label)
         widest = max(metrics.horizontalAdvance(label.text())
                      for label in labels)
         return widest
@@ -1739,11 +1828,15 @@ class EventInputWidget(QWidget):
         # (the spent chips and the daily row), the way the recurrence
         # modes re-stamp above.
         self._refresh_reminder_gating()
-        for label in getattr(self, "_reminder_row_labels", ()):
+        for label in getattr(self, "_row_labels", ()):
+            # One caption face for the whole column: the date row's own
+            # knobs, so «تاریخ» and «تکرار:» cannot drift apart. The toggles
+            # carry their own captions and re-face themselves above.
+            weight = "bold" if self.date_row.ROW_LABEL_BOLD else "normal"
             label.setStyleSheet(
-                f"color: {palette['TEXT_COLOR']}; font-family: '{APP_CONFIG.FONT_FAMILY}'; font-size: 13px; font-weight: bold; border: none; background: transparent;")
-        if self._reminder_single_line and not self._reminder_focus_outline.isHidden():
-            self._show_reminder_focus_outline()
+                f"color: {palette['TEXT_COLOR']}; font-family: '{APP_CONFIG.FONT_FAMILY}'; "
+                f"font-size: {self.date_row.ROW_LABEL_SIZE_PX}px; font-weight: {weight}; "
+                f"border: none; background: transparent;")
         self._apply_summary_style()
         if self._reminder_stack is not None:
             # The compact card's pill and stack height, re-measured for
@@ -2159,7 +2252,7 @@ class EventInputWidget(QWidget):
         off: the compact card hides the summary pill with it (the pickers
         stay inside the sub-page, which is hidden as a non-current page)
         and a fresh open never lands on a leftover sub-page, while the
-        wide editor keeps its «یادآوری:» row holding just the checkbox and
+        wide editor keeps its «یادآوری» row holding just the checkbox and
         drops the pickers. The daily row's and the summary line's own
         visibility re-derive in the hint refresh that follows."""
         checked = self.reminder_checkbox.isChecked()
@@ -2573,20 +2666,6 @@ class EventInputWidget(QWidget):
         self._shape_release_timer.stop()
 
     def eventFilter(self, watched, event) -> bool:
-        if self._reminder_single_line:
-            if watched is self.reminder_checkbox:
-                if event.type() == QEvent.Type.FocusIn:
-                    if event.reason() in (Qt.FocusReason.TabFocusReason,
-                                          Qt.FocusReason.BacktabFocusReason,
-                                          Qt.FocusReason.ShortcutFocusReason):
-                        self._show_reminder_focus_outline()
-                elif event.type() in (QEvent.Type.FocusOut, QEvent.Type.MouseButtonPress,
-                                       QEvent.Type.Hide):
-                    self._reminder_focus_outline.hide()
-            if (watched in (self.reminder_checkbox, self._reminder_focus_label)
-                    and event.type() in (QEvent.Type.Move, QEvent.Type.Resize)
-                    and not self._reminder_focus_outline.isHidden()):
-                self._show_reminder_focus_outline()
         # Installed only while a shape change is parked, so the whole app's
         # event stream passes through here for the rest of one gesture.
         if (getattr(self, "_shape_parked", False)
@@ -2595,23 +2674,6 @@ class EventInputWidget(QWidget):
             QApplication.instance().removeEventFilter(self)
             self._shape_release_timer.start()
         return super().eventFilter(watched, event)
-
-    def _show_reminder_focus_outline(self) -> None:
-        label = self._reminder_focus_label
-        icon = self.reminder_checkbox.icon_label
-        label_rect = label.rect()
-        label_rect.moveTopLeft(label.mapTo(self, label_rect.topLeft()))
-        icon_rect = icon.rect()
-        icon_rect.moveTopLeft(icon.mapTo(self, icon_rect.topLeft()))
-        bounds = label_rect.united(icon_rect).adjusted(-4, -3, 4, 3)
-        palette = APP_CONFIG.get_current_palette()
-        ink = focus_ring_ink(palette["BACKGROUND_COLOR"],
-                             palette["BACKGROUND_COLOR"])
-        self._reminder_focus_outline.setStyleSheet(
-            f"QFrame {{ background: transparent; border: 1px solid {ink}; border-radius: 6px; }}")
-        self._reminder_focus_outline.setGeometry(bounds)
-        self._reminder_focus_outline.show()
-        self._reminder_focus_outline.raise_()
 
     def _apply_summary_style(self) -> None:
         """Re-theme the summary line(s) from the errored verdict.

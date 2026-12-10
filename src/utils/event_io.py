@@ -55,6 +55,7 @@ from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 import jdatetime
 
 from config import APP_CONFIG
+from utils.display_text import LRM, RLM
 
 logger = logging.getLogger(__name__)
 
@@ -361,9 +362,8 @@ def breakable(text: str) -> str:
     return _UNBREAKABLE_RUN.sub(join_chunks, text)
 
 
-# Invisible bidi marks: RLM is a strong R, LRM a strong L; both carry no ink.
-_RLM_MARK = "\u200f"
-_LRM_MARK = "\u200e"
+# Strong-directional characters decide a line's direction; the marks that pin
+# it live in ``utils.display_text``.
 _STRONG_BIDI_TYPES = ("L", "R", "AL")
 
 
@@ -399,8 +399,8 @@ def anchored(text: str) -> str:
     """
     anchored_lines = []
     for line in text.split("\n"):
-        suffix = _LRM_MARK if _last_strong_direction(line) == "L" else ""
-        anchored_lines.append(_RLM_MARK + line + suffix)
+        suffix = LRM if _last_strong_direction(line) == "L" else ""
+        anchored_lines.append(RLM + line + suffix)
     return "\n".join(anchored_lines)
 
 

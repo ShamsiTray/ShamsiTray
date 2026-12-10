@@ -7,6 +7,7 @@ ever touching the host's sound scheme or its audio device: the winreg surface is
 faked in the module's own namespace (winreg may not even exist off Windows) the
 way the theme backend's tests fake theirs, and the player is replaced wholesale.
 """
+import logging
 import os
 import threading
 import time
@@ -114,10 +115,40 @@ def fake_sound_stack(monkeypatch):
     _FakeWinSound.calls = ()
     ns._MEMORY_CACHE = None
     ns._MEMORY_BUFFERS.clear()
+    ns._PLAY_FAILURE_LOGGED = False
     monkeypatch.setattr(ns, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(ns, "winreg", _FakeWinReg, raising=False)
     monkeypatch.setattr(ns, "winsound", _FakeWinSound, raising=False)
     monkeypatch.delenv("SystemRoot", raising=False)
+
+
+class _Captured(logging.Handler):
+    """Collects the module's own records: its logger sets propagate = False."""
+
+    def __init__(self):
+        super().__init__(level=logging.DEBUG)
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+    @property
+    def warnings(self):
+        return [record.getMessage() for record in self.records
+                if record.levelno >= logging.WARNING]
+
+
+@pytest.fixture
+def captured():
+    handler = _Captured()
+    previous_level = ns.logger.level
+    ns.logger.setLevel(logging.DEBUG)
+    ns.logger.addHandler(handler)
+    try:
+        yield handler
+    finally:
+        ns.logger.removeHandler(handler)
+        ns.logger.setLevel(previous_level)
 
 
 ASSIGNED = r"C:\Windows\media\Windows Notify Calendar.wav"
@@ -436,6 +467,113 @@ def test_a_failing_play_is_swallowed():
     assert player.calls == [("memory", ASSIGNED), ("wav", ASSIGNED),
                             ("alias", ns.REMINDER_ALIAS),
                             ("alias", ns.FALLBACK_ALIAS)]
+
+
+def test_a_mid_ping_mute_keeps_the_last_refusal(captured):
+    """Memory and file both fail, then the scheme reads muted before the alias
+    step: the one warning still names the last refusal instead of losing it
+    with the empty fallback."""
+    _assigned()
+
+    class _MutingPlayer(_RecordingPlayer):
+        def _record(self, route, target):
+            if route == "wav":
+                _FakeWinReg.assignment = "(None)"
+            super()._record(route, target)
+
+    player = _MutingPlayer()
+    player.refuse = {"memory", "wav"}
+    _ping(player=player, exists=lambda path: True)
+    assert player.calls == [("memory", ASSIGNED), ("wav", ASSIGNED)]
+    assert len(captured.warnings) == 1
+    assert "refused: wav" in captured.warnings[0]
+
+
+def test_a_plan_failure_is_logged_and_warned(captured):
+    """A probe or file-existence check that raises while building the plan is
+    still a swallowed garnish failure: a debug line and the session's one
+    WARNING, never an unhandled worker exception."""
+    _assigned()
+
+    def explode(path):
+        raise RuntimeError("probe exploded")
+
+    player = _RecordingPlayer()
+    _ping(player=player, exists=explode)
+    assert player.calls == []
+    messages = [record.getMessage() for record in captured.records]
+    assert any("Reminder sound skipped: probe exploded" in message
+               for message in messages)
+    assert len(captured.warnings) == 1
+    assert "could not be played" in captured.warnings[0]
+    assert "probe exploded" in captured.warnings[0]
+
+
+def test_parallel_failed_pings_warn_only_once(captured):
+    """Two failed pings can finish together on their workers: only one spends
+    the session's warning."""
+    _assigned()
+    party = 8
+    barrier = threading.Barrier(party)
+
+    class _BarrierPlayer(_RecordingPlayer):
+        def __init__(self):
+            super().__init__()
+            self.refuse = {"memory", "wav", "alias"}
+
+        def play_alias(self, alias):
+            if alias == ns.FALLBACK_ALIAS:
+                barrier.wait(timeout=5)
+            super().play_alias(alias)
+
+    player = _BarrierPlayer()
+    workers = []
+    for _ in range(party):
+        worker = ns.play_reminder_sound(player=player,
+                                        exists=lambda path: True)
+        assert worker is not None
+        workers.append(worker)
+    for worker in workers:
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+    assert not barrier.broken, "a worker never reached the fallback barrier"
+    assert sum(1 for route, target in player.calls
+               if route == "alias" and target == ns.FALLBACK_ALIAS) == party
+    assert len(captured.warnings) == 1
+
+
+def test_a_ping_that_played_nothing_warns_once_per_session(captured):
+    """A trimmed Windows image (the Media folder wiped, the sound scheme gone)
+    leaves every route refused, and silence then has to be readable from the
+    shipped INFO log: one WARNING names the plan and the last refusal, and a
+    later silent ping in the same session stays at debug level so a daily
+    reminder's card cannot fill the log."""
+    _assigned()
+    player = _RecordingPlayer()
+    player.refuse = {"memory", "wav", "alias"}
+    _ping(player=player, exists=lambda path: True)
+    _ping(player=player, exists=lambda path: True)
+
+    assert len(captured.warnings) == 1, "the warning repeated"
+    line = captured.warnings[0]
+    assert "could not be played" in line
+    assert "file route" in line and ASSIGNED in line
+    assert "refused: alias" in line, "the last refusal is not in the line"
+
+
+def test_a_played_ping_warns_nothing(captured):
+    _assigned()
+    _ping(player=_RecordingPlayer(), exists=lambda path: True)
+    assert captured.warnings == []
+
+
+@pytest.mark.parametrize("method", ns.PLAYBACK_METHODS)
+def test_a_muted_reminder_warns_nothing(method, captured):
+    """The user's own mute is the answer, not a fault - and the plan never
+    reaches a player, so nothing attempted and nothing failed."""
+    _assigned("(None)")
+    _ping(player=_RecordingPlayer(), method=method)
+    assert captured.warnings == []
 
 
 def test_the_memory_ping_does_not_wait_for_the_sound():

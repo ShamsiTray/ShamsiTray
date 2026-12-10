@@ -122,8 +122,12 @@ def test_the_text_box_stays_compact_through_the_basic_toggle(tray, qtbot):
     _click(editor.lead_picker._chips[7], qtbot)
     _click(editor.daily_checkbox, qtbot)
     qtbot.wait(20)
-    four_lines = 4 * QFontMetricsF(box.font()).lineSpacing()
-    assert box.height() >= four_lines - 1
+    # The tallest honest state buys its room from the text box: with the
+    # 40px date row the band under the pin holds three full lines and
+    # change, never fewer - the panel's own rows are the ones that never
+    # yield (the test below).
+    lines = QFontMetricsF(box.font()).lineSpacing()
+    assert box.height() >= 3 * lines - 1
     assert manager.rect().adjusted(MARGIN, MARGIN, -MARGIN, -MARGIN).contains(editor.geometry())
 
 

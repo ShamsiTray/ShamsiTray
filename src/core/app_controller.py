@@ -2512,7 +2512,15 @@ class SystemTrayIcon(QSystemTrayIcon):
         system choice anchors on the Windows verdict itself, not the key it
         resolved to when the session opened, so the cancel re-reads the
         backend: a Windows flip while the gallery was up reverts onto the
-        flip instead of yesterday's answer."""
+        flip instead of yesterday's answer.
+
+        A preview paints only the gallery's own panel, so the app already
+        wears the baseline and there is usually nothing to put back: the
+        apply sweep (the global stylesheet, the tray icon and menu, every
+        visible window's restyle) is skipped rather than re-applied to the
+        theme it would land on, and a close of an unpicked session stays
+        invisible. The sweep still runs when the resolved target really
+        moved - the system flip above."""
         self._gallery_pending_theme = None
         choice = self._theme_choice()
         if choice == APP_CONFIG.Theme.SYSTEM:
@@ -2521,6 +2529,8 @@ class SystemTrayIcon(QSystemTrayIcon):
             logger.warning(f"Gallery revert target '{theme_key}' is unknown; "
                            f"re-resolving the stored preference instead.")
             theme_key = choice
+        if theme_key == self.current_theme:
+            return
         self.current_theme = theme_key
         self._apply_theme()
 

@@ -55,6 +55,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QHBoxLayout,
 
 from config import APP_CONFIG
 from utils.date_utils import from_persian_digits, to_persian_digits
+from utils.display_text import RLM, strip_marks
 from utils.event_io import (REMINDER_DAILY_FIELD, REMINDER_MAX_DAYS_BEFORE,
                             normalize_reminder)
 from utils.ui_helpers import (KEYBOARD_FOCUS_PROPERTY, KeyboardFocusRingMixin,
@@ -130,7 +131,7 @@ def reminder_lead_label(days_before: int) -> str:
         body = f"{to_persian_digits(days_before // 7)} هفته قبل"
     else:
         body = f"{to_persian_digits(days_before)} روز قبل"
-    return "\u200f" + body
+    return RLM + body
 
 
 def reminder_lead_short_label(days_before: int) -> str:
@@ -152,7 +153,7 @@ def lead_days_caption(days_before: int) -> str:
     be swapped for days as soon as the value left a multiple of seven, and
     the row's one line is fitted on the widest caption the range can
     spell. The preset chips keep their own week wording («۱ هفته»)."""
-    return "\u200f" + to_persian_digits(days_before) + " روز"
+    return RLM + to_persian_digits(days_before) + " روز"
 
 
 def daily_span_label(days_before: int) -> str:
@@ -163,7 +164,7 @@ def daily_span_label(days_before: int) -> str:
     two can never word it differently. The paragraph opens on the strong
     «از», so the lead's RLM mark has nothing to hold here and stays out of
     the text (and out of the accessible names built from it)."""
-    lead = reminder_lead_label(days_before).lstrip("\u200f")
+    lead = strip_marks(reminder_lead_label(days_before))
     return f"از {lead} تا روز رویداد"
 
 
@@ -192,7 +193,7 @@ def reminder_chip_sentence(reminder) -> str:
     if days > 0 and canonical.get(REMINDER_DAILY_FIELD):
         body = f"{REMINDER_DAILY_TEXT} {daily_span_label(days)}"
     else:
-        body = reminder_lead_label(days).removeprefix("\u200f")
+        body = strip_marks(reminder_lead_label(days))
         if days > 0:
             body += " از رویداد"
     return (f"{REMINDER_SUMMARY_PREFIX}{body}، "
@@ -248,7 +249,7 @@ def reminder_summary_short_text(reminder) -> str:
         return ""
     if not canonical.get(REMINDER_DAILY_FIELD) or canonical["days_before"] == 0:
         return reminder_summary_text(canonical)
-    lead = reminder_lead_short_label(canonical["days_before"]).lstrip("\u200f")
+    lead = strip_marks(reminder_lead_short_label(canonical["days_before"]))
     # The mark rides the chip wording because a chip caption is
     # digit-leading; here «هر روز» opens the string and owns the paragraph
     # base, so the mark would ride for nothing.

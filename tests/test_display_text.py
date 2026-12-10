@@ -8,8 +8,9 @@ first strong character is Latin lays its words out left to right.
 import pytest
 
 from help_content import HELP_SECTIONS
-from utils.display_text import (BIDI_CONTROLS, LRI, PDI, RLM, isolate_latin,
-                                latin_runs, rtl_display_text)
+from utils.display_text import (BIDI_CONTROLS, LRM, LRI, PDI, RLM,
+                                direction_mark, isolate_latin, latin_runs,
+                                rtl_display_text, strip_marks)
 
 PERSIAN = "یادآوری برای ساعت ۰۹:۳۰"
 
@@ -132,3 +133,24 @@ def test_the_content_module_stays_clean_data():
             strings.extend(shortcut.label for shortcut in row.shortcuts)
         for value in strings:
             assert not any(char in BIDI_CONTROLS for char in value), value
+
+
+def test_the_direction_mark_names_the_direction_it_pins():
+    """A caption that opens on digits has no strong character to take a base
+    from, so the surface pins it: RLM for an RTL reading, LRM for an LTR one."""
+    assert direction_mark(rtl=True) == RLM
+    assert direction_mark(rtl=False) == LRM
+    assert not direction_mark(rtl=True).isprintable()
+    assert not direction_mark(rtl=False).isprintable()
+
+
+def test_stripping_marks_leaves_the_wording_a_reader_hears():
+    """Accessible names and sentences read the wording, never the display
+    marks: both the mark and a prepared isolate pair come off, and text that
+    carries none is returned unchanged."""
+    assert strip_marks(f"{RLM}۲ روز قبل") == "۲ روز قبل"
+    assert strip_marks(f"{LRM}08 - August") == "08 - August"
+    prepared = f"{RLM}کلید {LRI}Esc{PDI}"
+    assert strip_marks(prepared) == "کلید Esc"
+    assert strip_marks("همان روز") == "همان روز"
+    assert strip_marks("") == ""

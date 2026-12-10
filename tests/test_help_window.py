@@ -34,11 +34,11 @@ from ui.windows.help_window import (BODY_TARGET_RATIO, CARD_GAP_PX,
                                     SCROLL_FADE_HEIGHT_PX, SCROLL_GUTTER_PX,
                                     SEARCH_DEBOUNCE_MS, TIP_MIN_RATIO,
                                     TIP_TARGET_RATIO, HelpWindow, _body_ink,
-                                    _fold, _highlight_html, _keycap_colours,
-                                    _normalize, _tip_ground, empty_icon_ink,
+                                    _highlight_html, _keycap_colours,
+                                    _tip_ground, empty_icon_ink,
                                     empty_title_ink)
 from tests.qt_mousing import move, press, release
-from utils.date_utils import to_persian_digits
+from utils.date_utils import normalize_search_text, to_persian_digits
 from utils.display_text import BIDI_CONTROLS, rtl_display_text
 from utils.ui_helpers import (SCROLL_BOTTOM_PAD_PX, contrast_ratio, legible_on,
                               mix_colors, muted_ink, palette_on_accent_text)
@@ -1195,38 +1195,13 @@ def test_escape_in_the_search_field_clears_before_it_closes(qtbot):
     assert not window.isVisible()
 
 
-def test_the_matcher_folds_every_spelling_of_one_word():
-    """The manual writes «نمی‌شود» and a reader may write «نمی شود» or
-    «نمیشود»: matching drops what carries no ink - whitespace and the Unicode
-    format characters, the zero-width non-joiner above all - so all three
-    spellings become one needle. The letters and the case still fold."""
-    spelled = {_normalize(text) for text in ("نمی‌شود", "نمی شود", "نمیشود")}
-    assert spelled == {_normalize("نمیشود")}
-    assert _normalize("نمی\u00a0شود") == _normalize("نمیشود")
-    assert _normalize("نمی\u200bشود") == _normalize("نمیشود")
-    assert _normalize("يادآوري") == _normalize("یادآوری")
-    assert _normalize("CTRL") == _normalize("ctrl")
-
-
-def test_a_folded_character_names_the_span_it_came_from():
-    """The matched form and the reader's form differ only by what was dropped,
-    so every kept character must remember where it sat in the original string:
-    that mapping is what paints a match back onto the author's spelling."""
-    text = "می شود"
-    folded, spans = _fold(text)
-    assert folded == "میشود"
-    assert len(spans) == len(folded)
-    assert [text[start:end] for start, end in spans] == list(folded)
-    # The dropped space is inside the run's span, not a character of its own.
-    assert spans[1] == (1, 2) and spans[2] == (3, 4)
-
-
 def test_a_match_across_a_separator_marks_the_word_whole():
     """A word matched across the separator is marked as one run: the ZWNJ (or
     the space) stays inside the wash instead of splitting it, and the run ends
     on the word's own edges - no neighbouring character is dragged in."""
     for text in ("برای این کار نمی‌شود.", "برای این کار نمی شود."):
-        marked = _highlight_html(text, _normalize("نمی شود"), "#123456")
+        marked = _highlight_html(text, normalize_search_text("نمی شود"),
+                                 "#123456")
         start = marked.index('style="background-color:#123456;">') + len(
             'style="background-color:#123456;">')
         end = marked.index("</span>", start)
@@ -1236,7 +1211,7 @@ def test_a_match_across_a_separator_marks_the_word_whole():
 def test_a_character_folded_to_several_is_marked_once():
     """Case folding can expand one source character (ß -> ss); a single-letter
     match inside that expansion marks the source character once, never twice."""
-    marked = _highlight_html("Straße", _normalize("s"), "#123456")
+    marked = _highlight_html("Straße", normalize_search_text("s"), "#123456")
     opening = '<span style="background-color:#123456;">'
     assert marked.replace(opening, "").replace("</span>", "") == "Straße"
     assert f"{opening}S</span>" in marked

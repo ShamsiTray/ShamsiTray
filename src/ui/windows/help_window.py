@@ -12,7 +12,6 @@ Persian/Latin strings reach the labels through ``utils.display_text``, which is
 the one place their direction and isolation are decided.
 """
 import html
-import unicodedata
 from typing import List, Optional, Tuple
 
 from PySide6.QtCore import QEvent, QRectF, QSize, Qt, QTimer, Signal
@@ -26,7 +25,8 @@ from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel,
 from config import APP_CONFIG
 from help_content import (HELP_SECTIONS, HELP_TITLE, HelpRow, HelpSection,
                           HelpShortcut)
-from utils.date_utils import to_persian_digits
+from utils.date_utils import (fold_search_spans, normalize_search_text,
+                              to_persian_digits)
 from utils.display_text import isolate_latin, rtl_display_text
 from utils.logger import setup_logging
 from utils.ui_helpers import (FramelessDragForwarder, FramelessDragHandle,
@@ -168,42 +168,6 @@ EMPTY_TITLE_MIN_CONTRAST = 7.0
 # ``AlignLeading`` is the reading edge in whichever direction the label
 # resolved - ``AlignRight`` mirrors to the LEFT edge under RTL.
 _TEXT_ALIGN = Qt.AlignmentFlag.AlignLeading | Qt.AlignmentFlag.AlignVCenter
-
-_FOLD = str.maketrans({
-    "ي": "ی", "ك": "ک", "ى": "ی", "ة": "ه",
-    **dict(zip("۰۱۲۳۴۵۶۷۸۹" + "٠١٢٣٤٥٦٧٨٩", "0123456789" * 2)),
-})
-
-
-def _fold(text: str) -> Tuple[str, List[Tuple[int, int]]]:
-    """The matching form of ``text``, with each folded character's source span.
-
-    Matching folds away what carries no ink: whitespace and the Unicode format
-    characters - the zero-width non-joiner above all - so the manual's
-    «نمی‌شود» answers to «نمی شود» and «نمیشود» alike. Letters fold through
-    ``_FOLD`` and case, as before.
-
-    ``spans[i]`` is the slice of ``text`` folded character ``i`` came from, so
-    a match found in the folded form can be painted back onto the reader's own
-    spelling - separators included, since they stay in the original string.
-    """
-    folded: List[str] = []
-    spans: List[Tuple[int, int]] = []
-    for index, char in enumerate(text):
-        if char.isspace() or unicodedata.category(char) == "Cf":
-            continue
-        # One source character can fold to several (case folding's ß -> ss);
-        # each of them names the same span, so either half marks the whole
-        # character.
-        for folded_char in char.translate(_FOLD).casefold():
-            folded.append(folded_char)
-            spans.append((index, index + 1))
-    return "".join(folded), spans
-
-
-def _normalize(text: str) -> str:
-    """The matching form alone - what ``_fold`` drops, and why, lives there."""
-    return _fold(text)[0]
 
 
 def _escape(text: str) -> str:
@@ -351,7 +315,7 @@ def _highlight_html(text: str, needle: str, highlight: str,
     ``text`` is already prepared for display, so the isolate controls ride
     outside the matched run and the paragraph keeps its base direction.
     """
-    folded, spans = _fold(text)
+    folded, spans = fold_search_spans(text)
     if not needle:
         return _escape(text)
     style = f"background-color:{highlight};"
@@ -383,7 +347,7 @@ def _highlight_html(text: str, needle: str, highlight: str,
 
 def _snippet(text: str, needle: str) -> str:
     """A short window around the first match, so a result reads in context."""
-    folded, spans = _fold(text)
+    folded, spans = fold_search_spans(text)
     position = folded.find(needle) if needle else -1
     if position < 0:
         # Nothing to frame: a hit in the term has no match in the body, so the
@@ -1239,8 +1203,8 @@ class HelpWindow(BaseFramelessWindow):
     def _index_rows(self):
         """The folded search index, built once per content set.
 
-        Folding a candidate (Arabic/Persian letter and case normalisation) cost
-        a pass per keystroke; the manual is static, so the folded forms are
+        Folding a candidate (the shared ``normalize_search_text`` pass) cost a
+        pass per keystroke; the manual is static, so the folded forms are
         computed the first time a query needs them and kept.
         """
         if self._search_index is None:
@@ -1252,13 +1216,13 @@ class HelpWindow(BaseFramelessWindow):
                         f"{' '.join(shortcut.keys)}  {shortcut.label}"
                         for shortcut in row.shortcuts)
                     index.append((section_index, section, row,
-                                  [(text, _normalize(text))
+                                  [(text, normalize_search_text(text))
                                    for text in candidates if text]))
             self._search_index = index
         return self._search_index
 
     def _search_hits(self, query: str):
-        needle = _normalize(query)
+        needle = normalize_search_text(query)
         hits = []
         if not needle:
             return hits
@@ -1280,7 +1244,7 @@ class HelpWindow(BaseFramelessWindow):
             self._set_empty_query(query)
             return self._empty_page
 
-        needle = _normalize(query)
+        needle = normalize_search_text(query)
         palette = APP_CONFIG.get_current_palette()
         highlight = rgba_string(palette["ACCENT_COLOR"], 0.35)
         ink = palette["TEXT_COLOR"]

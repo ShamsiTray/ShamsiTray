@@ -71,12 +71,13 @@ class CustomCheckbox(KeyboardFocusRingMixin, QWidget):
         """A captionless box is the whole control, a captioned one leads a
         row of its own.
 
-        The wide editor's «یادآوری:» gate is named by the row's own label,
-        so it carries no caption - and an empty label still kept its slot
-        AND its 4px spacing, parking the box ~10px inside the row's reading
-        edge. Qt drops a hidden widget from a layout (with its spacing), and
-        a glyph-width slot puts the ink on the edge itself. A captioned box
-        keeps its slot and caption exactly as they always were.
+        A box built with no caption (the widget keeps the case: ``setText``
+        with an empty string) has nothing to line up with, and an empty
+        label still kept its slot AND its 4px spacing - parking the box
+        ~10px inside the row's reading edge. Qt drops a hidden widget from a
+        layout (with its spacing), and a glyph-width slot puts the ink on the
+        edge itself. A captioned box keeps its slot and caption exactly as
+        they always were.
 
         A glyph's ink can run a fraction of a device pixel past its advance.
         Flushed against the widget edge, that outer antialiased border column
@@ -144,7 +145,7 @@ class CustomCheckbox(KeyboardFocusRingMixin, QWidget):
         caption - the inputs' ``:focus`` border, on a widget whose children
         paint its state. Paint-only, so no row's width budget moves, and
         keyboard-only per the shared ring mixin's reason verdict."""
-        if self.property("externalFocusOutline") or not (self.hasFocus() and self._keyboard_focused):
+        if not (self.hasFocus() and self._keyboard_focused):
             return
         palette = APP_CONFIG.get_current_palette()
         painter = QPainter(self)

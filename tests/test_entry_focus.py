@@ -2,18 +2,22 @@
 
 Both the event editor and the go-to-date card used to open with the caret
 blinking in a text box - a control nobody had touched yet, and one that also
-took the first Tab stop. The card now owns its own entry seat: focus lands on
-the card itself (its zero-size seat), no caret shows, Esc still cancels and the
-first Tab walks into the form at the card's reading order. A click on a
-non-focusable part of the card must never take the caret away from a box the
-user is typing in - Qt hands focus to the nearest focusable ancestor of a
-clicked widget, which is exactly why the seat is a widget of its own instead of
-the card's focus policy.
+took the first Tab stop. Each card now owns its own entry seat: focus lands on
+the zero-size seat, no caret shows, Esc still cancels and the first Tab walks
+into the form at the card's reading order. The event editor's seat also hands
+the first typed CHARACTER to its text box, so opening the editor to write still
+starts at the first keystroke; the go-to-date card's seat only walks.
+
+A click on a non-focusable part of the card must never take the caret away
+from a box the user is typing in - Qt hands focus to the nearest focusable
+ancestor of a clicked widget, which is exactly why the seat is a widget of its
+own instead of the card's focus policy.
 """
 
 import jdatetime
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtGui import QKeyEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -76,18 +80,90 @@ def test_the_text_box_paints_no_focus_border_until_the_user_reaches_it(tray, qtb
     assert top_border() == accent
 
 
-def test_typing_on_the_card_waits_for_the_text_box(tray, qtbot):
-    calendar, editor = _open_calendar_editor(tray, qtbot)
+@pytest.mark.parametrize("shape", ["calendar", "manager"])
+def test_typing_on_the_card_starts_the_text_box(tray, qtbot, shape):
+    """The seat is not a dead pane: the first typed character lands in the box.
+
+    Typing over an event the user opened to edit therefore still reaches the
+    box - the caret is armed by the user's own first keystroke, never by the
+    open."""
+    host, editor = _HOSTS[shape](tray, qtbot)
     QTest.keyClicks(editor.entry_focus, "milk")
     qtbot.wait(10)
-    assert editor.text_edit.toPlainText() == ""
-    assert editor.isVisible()
-
-    QTest.keyClick(editor.entry_focus, Qt.Key.Key_Tab)
-    qtbot.wait(10)
-    QTest.keyClicks(editor.text_edit, "milk")
-    qtbot.wait(10)
     assert editor.text_edit.toPlainText() == "milk"
+    assert editor.text_edit.hasFocus()
+
+
+@pytest.mark.parametrize("shape", ["calendar", "manager"])
+@pytest.mark.parametrize("first", [" ", "\u200c", "\u00a0"])
+def test_a_space_or_half_space_on_the_card_starts_the_text_box(
+        tray, qtbot, shape, first):
+    """Spaces and the Persian half-space are text even though
+    ``str.isprintable()`` rejects them, so they must not stay on the seat."""
+    host, editor = _HOSTS[shape](tray, qtbot)
+    key = Qt.Key.Key_Space if first == " " else 0
+    event = QKeyEvent(QEvent.Type.KeyPress, key,
+                      Qt.KeyboardModifier.NoModifier, first)
+    QApplication.sendEvent(editor.entry_focus, event)
+    qtbot.wait(10)
+    # QTextEdit inserts a non-breaking space as an ordinary one.
+    expected = " " if first == "\u00a0" else first
+    assert editor.text_edit.toPlainText() == expected
+    assert editor.text_edit.hasFocus()
+
+
+@pytest.mark.parametrize("modifiers", [
+    Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier,
+    Qt.KeyboardModifier.GroupSwitchModifier,
+])
+def test_altgr_characters_on_the_card_reach_the_text_box(
+        tray, qtbot, modifiers):
+    """An AltGr key arrives with Ctrl+Alt on Windows (or the group-switch
+    modifier elsewhere): its typed character belongs in the event text, not
+    in a command shortcut."""
+    calendar, editor = _open_calendar_editor(tray, qtbot)
+    assert editor.entry_focus.hasFocus()
+    event = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_At, modifiers, "@")
+    QApplication.sendEvent(editor.entry_focus, event)
+    qtbot.wait(10)
+    assert editor.text_edit.toPlainText() == "@"
+    assert editor.text_edit.hasFocus()
+
+
+@pytest.mark.parametrize("shape", ["calendar", "manager"])
+def test_select_all_on_the_card_reaches_the_text_box(tray, qtbot, shape):
+    """Ctrl+A is a standard edit command: it forwards to the box before the
+    caret was ever armed, instead of dying on the bare seat."""
+    host, editor = _HOSTS[shape](tray, qtbot)
+    editor.set_data("سلام", RECURRENCE_NONE, False,
+                    anchor=jdatetime.date.today())
+    QTest.keyClick(editor.entry_focus, Qt.Key.Key_A,
+                   Qt.KeyboardModifier.ControlModifier)
+    qtbot.wait(10)
+    assert editor.text_edit.hasFocus()
+    assert editor.text_edit.textCursor().selectedText() == "سلام"
+
+
+def test_paste_as_the_first_action_on_the_card_reaches_the_text_box(tray, qtbot):
+    calendar, editor = _open_calendar_editor(tray, qtbot)
+    QApplication.clipboard().setText("دنیا")
+    QTest.keyClick(editor.entry_focus, Qt.Key.Key_V,
+                   Qt.KeyboardModifier.ControlModifier)
+    qtbot.wait(10)
+    assert editor.text_edit.hasFocus()
+    assert editor.text_edit.toPlainText() == "دنیا"
+
+
+def test_a_command_key_on_the_card_wakes_no_caret(tray, qtbot):
+    """A non-edit modified press is a command, not text: it stays the seat's
+    own, so the window's shortcuts keep their key and the box stays untouched."""
+    calendar, editor = _open_calendar_editor(tray, qtbot)
+    QTest.keyClick(editor.entry_focus, Qt.Key.Key_K,
+                   Qt.KeyboardModifier.ControlModifier)
+    qtbot.wait(10)
+    assert editor.entry_focus.hasFocus()
+    assert editor.text_edit.toPlainText() == ""
+    assert not editor.text_edit.hasFocus()
 
 
 @pytest.mark.parametrize("shape", ["calendar", "manager"])

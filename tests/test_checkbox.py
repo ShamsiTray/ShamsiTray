@@ -384,7 +384,7 @@ def test_custom_checkbox_mouse_click_focus_never_paints_the_ring(qtbot):
 # --- the captionless row ---------------------------------------------------------------
 
 def test_an_empty_caption_gives_its_slot_back_to_the_box(qtbot):
-    """O3: the wide editor's «یادآوری:» gate carries no caption of its own -
+    """O3: the wide editor's «یادآوری» gate carries no caption of its own -
     the row's label beside it names it. An empty caption must therefore cost
     nothing: today the blank label keeps its slot and its 4px spacing, so
     the box inks ~10px inside the row's reading edge. Hidden, the box takes
