@@ -56,6 +56,68 @@ def test_keyboard_edit_returns_to_the_rebuilt_row(manager, qtbot, finish):
     qtbot.waitUntil(lambda: not editor.isVisible())
     row = next(row for row in manager._rows if row.key == key)
     assert manager.focusWidget() is row.edit_button
+    # A keyboard open owes its control the ring back, not just the focus.
+    assert row.edit_button._keyboard_focused
+
+
+@pytest.mark.parametrize("surface", ["add", "edit"])
+def test_a_pointer_close_settles_on_the_window_seat(manager, qtbot, surface):
+    """A mouse-only close rings nothing and arms nothing.
+
+    Qt hands the keyboard to the next widget in the tab chain when the
+    focused editor child hides, and reports that move as a Tab walk: the
+    «افزودن رویداد» button came back ringed after every mouse close, and a
+    stray Return then opened a blank editor. The close settles on the
+    window's own seat instead - the state the manager opens in - so the ring
+    is gone and Return reaches nothing.
+    """
+    if surface == "add":
+        QTest.mouseClick(manager.add_button, Qt.MouseButton.LeftButton)
+    else:
+        QTest.mouseClick(manager._rows[0].edit_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    editor = manager.event_input_widget
+    assert editor.isVisible()
+    assert manager._edit_return_focus is None
+    QTest.mouseClick(editor.cancel_button, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: not editor.isVisible())
+    assert manager.focusWidget() is manager
+    assert not manager.add_button._keyboard_focused
+    QTest.keyClick(manager, Qt.Key.Key_Return)
+    QApplication.processEvents()
+    assert not editor.isVisible()
+
+
+def test_a_keyboard_add_returns_the_ring_to_its_button(manager, qtbot):
+    """A keyboard add started at «افزودن رویداد», so the close ends there."""
+    manager.add_button.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    assert manager.add_button._keyboard_focused
+    QTest.keyClick(manager.add_button, Qt.Key.Key_Return)
+    editor = manager.event_input_widget
+    assert editor.isVisible()
+    assert manager._return_focus_widget is manager.add_button
+    QTest.keyClick(editor.entry_focus, Qt.Key.Key_Escape)
+    qtbot.waitUntil(lambda: not editor.isVisible())
+    assert manager.focusWidget() is manager.add_button
+    assert manager.add_button._keyboard_focused
+
+
+@pytest.mark.parametrize("finish", ["cancel", "save"])
+def test_a_pointer_add_close_returns_to_the_window_seat(manager, qtbot, finish):
+    QTest.mouseClick(manager.add_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    editor = manager.event_input_widget
+    assert editor.isVisible()
+    if finish == "save":
+        editor.text_edit.setPlainText("Fresh")
+        QTest.mouseClick(editor.save_button, Qt.MouseButton.LeftButton)
+    else:
+        QTest.mouseClick(editor.cancel_button, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: not editor.isVisible())
+    assert manager.focusWidget() is manager
+    assert not manager.add_button._keyboard_focused
+
 
 
 def test_a_row_that_vanished_hands_focus_to_its_neighbour(tray, manager, qtbot):
@@ -66,10 +128,3 @@ def test_a_row_that_vanished_hands_focus_to_its_neighbour(tray, manager, qtbot):
     gone = "0000-13-01"  # a key no rebuilt row carries
     manager._restore_edit_focus((gone, 0))
     assert manager.focusWidget() is manager._rows[0].edit_button
-
-
-def test_a_mouse_edit_does_not_force_row_focus(manager):
-    row = manager._rows[0]
-    QTest.mouseClick(row.edit_button, Qt.MouseButton.LeftButton)
-    QTest.mouseClick(manager.event_input_widget.cancel_button, Qt.MouseButton.LeftButton)
-    assert manager.focusWidget() is not row.edit_button

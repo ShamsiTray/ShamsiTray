@@ -153,7 +153,12 @@ def test_manager_date_fields_visual_year_month_day_and_keyboard_reverse(tray, qt
     assert QApplication.focusWidget() is row.year_input
 
 
-def test_manager_reminder_focus_encloses_label_and_checkbox(tray, qtbot):
+def test_manager_reminder_focus_ring_encloses_label_and_checkbox(tray, qtbot):
+    """The gate's ring is one outline over the glyph AND the caption.
+
+    A captioned box paints the ring over both its parts, so the manager host
+    needs no outline of its own: the widget that takes the focus is the
+    widget that draws it."""
     tray._open_event_manager()
     window = tray.event_manager_window
     QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
@@ -161,17 +166,18 @@ def test_manager_reminder_focus_encloses_label_and_checkbox(tray, qtbot):
     editor = window.event_input_widget
     box = editor.reminder_checkbox
     box.setFocus(Qt.FocusReason.TabFocusReason)
-    qtbot.waitUntil(lambda: editor._reminder_focus_outline.isVisible())
-    outline = editor._reminder_focus_outline.geometry()
-    for widget in (editor._reminder_row_labels[0], box.icon_label):
+    qtbot.waitUntil(lambda: box._keyboard_focused)
+    ring = box._focus_ring_rect()
+    for widget in (box.text_label, box.icon_label):
         bounds = widget.rect()
-        bounds.moveTopLeft(widget.mapTo(editor, bounds.topLeft()))
-        assert outline.contains(bounds)
+        bounds.moveTopLeft(widget.mapTo(box, bounds.topLeft()))
+        assert ring.contains(bounds)
     QTest.mouseClick(box, Qt.MouseButton.LeftButton)
-    assert editor._reminder_focus_outline.isHidden()
+    assert box._keyboard_focused is False
 
 
-def test_manager_reminder_focus_survives_toggle_and_theme_change(tray, qtbot):
+def test_manager_reminder_focus_ring_survives_toggle_and_theme_change(tray, qtbot):
+    """A theme swap re-faces the box; the ring keeps enclosing both parts."""
     tray._open_event_manager()
     window = tray.event_manager_window
     QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
@@ -179,19 +185,19 @@ def test_manager_reminder_focus_survives_toggle_and_theme_change(tray, qtbot):
     editor = window.event_input_widget
     box = editor.reminder_checkbox
     box.setFocus(Qt.FocusReason.TabFocusReason)
-    qtbot.waitUntil(lambda: editor._reminder_focus_outline.isVisible())
+    qtbot.waitUntil(lambda: box._keyboard_focused)
     QTest.keyClick(box, Qt.Key.Key_Space)
     assert box.isChecked()
-    assert editor._reminder_focus_outline.isVisible()
+    assert box._keyboard_focused
     tray._gallery_commit_theme("catppuccin_latte")
-    assert editor._reminder_focus_outline.isVisible()
-    from utils.ui_helpers import focus_ring_ink
-    palette = APP_CONFIG.get_current_palette()
-    ink = focus_ring_ink(palette["BACKGROUND_COLOR"],
-                         palette["BACKGROUND_COLOR"])
-    assert ink in editor._reminder_focus_outline.styleSheet()
+    assert box._keyboard_focused
+    ring = box._focus_ring_rect()
+    for widget in (box.text_label, box.icon_label):
+        bounds = widget.rect()
+        bounds.moveTopLeft(widget.mapTo(box, bounds.topLeft()))
+        assert ring.contains(bounds)
     editor.text_edit.setFocus(Qt.FocusReason.TabFocusReason)
-    assert editor._reminder_focus_outline.isHidden()
+    assert not box.hasFocus()
 
 
 def test_holiday_viewer_tabs_right_arrow_then_year_then_left_arrow(qtbot):

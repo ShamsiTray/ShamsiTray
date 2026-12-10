@@ -63,6 +63,7 @@ from ui.widgets.window_chrome import WindowTitleBar, apply_windows_styles
 from utils.ui_helpers import hover_border_color, mix_colors, muted_ink
 from utils.date_utils import (days_in_jalali_month, normalize_search_text,
                               persian_month_name, to_persian_digits)
+from utils.display_text import RLM
 from utils.event_io import (RECURRENCE_MONTHLY, RECURRENCE_NONE,
                             RECURRENCE_YEARLY, REMINDER_DAILY_FIELD,
                             REMINDER_FIELD, ask_is_stale,
@@ -482,11 +483,11 @@ class EventRow(QFrame):
         # row's own field fill, the ground they actually print on.
         row_fill = palette['INPUT_BG_COLOR']
         date_color = muted_ink(palette, row_fill) if self._expired else palette['ACCENT_COLOR']
-        # RLM (\u200f) leads the date span: the digits-only date carries no
-        # strong character of its own, so the mark pins the label's paragraph
-        # to the RTL reading instead of leaving it to the platform default.
+        # The mark leads the date span: a digits-only date carries no strong
+        # character of its own, so it pins the label's paragraph to the RTL
+        # reading instead of leaving it to the platform default.
         self.date_label.setText(
-            f"<span style='color:{date_color}; font-weight:bold'>\u200f"
+            f"<span style='color:{date_color}; font-weight:bold'>{RLM}"
             f"{_event_date_label(self.key)}</span>")
         if self.tag_label is not None:
             # One dot-plus-marker run in the tag's own paragraph: the dot
@@ -574,13 +575,22 @@ class EventManagerWindow(BaseFramelessWindow):
     # reserved limit line this margin once paid for) while the editor's own
     # minimum stays below it.
     EDITOR_OVERLAY_MARGIN_PX = 8
-    EDITOR_PREFERRED_TOP_PX = 56
+    # The card's resting anchor: the 40px drag strip plus the overlay's own
+    # 8 px margin, so its top sits one margin below the strip. It is also the
+    # highest anchor the basic reminder state can grow down from inside the
+    # fixed frame - a 56 px inset lifted the card 7 px the moment the panel
+    # opened, moving the toggle out from under the cursor.
+    EDITOR_PREFERRED_TOP_PX = 48
 
     def __init__(self, controller):
         super().__init__()
         self.controller = controller
         self._editing_key: Optional[str] = None
+        # Where a close hands the keyboard back: the row a keyboard open came
+        # from, and the button a keyboard add came from (see
+        # _restore_edit_focus).
         self._edit_return_focus = None
+        self._return_focus_widget = None
         # Date/recurrence the editor opened with, so a save that changed neither
         # can keep the stored key (and with it the recurring anchor).
         self._edit_initial: Optional[tuple] = None
@@ -764,7 +774,7 @@ class EventManagerWindow(BaseFramelessWindow):
         footer_row.addStretch()
         main_layout.addLayout(footer_row)
 
-        # Wide reminder block: «یادآوری:» labels the checkbox + lead-picker
+        # Wide reminder block: «یادآوری» labels the checkbox + lead-picker
         # row, «ساعت:» the clock row with its presets, and the «هر روز»
         # switch plus the live summary align under the content column.
         self.event_input_widget = EventInputWidget(self,
@@ -797,6 +807,7 @@ class EventManagerWindow(BaseFramelessWindow):
             self.event_input_widget.hide()
         self._editing_key = None
         self._edit_return_focus = None
+        self._return_focus_widget = None
         self.overlay_blocker.hide()
         super().hideEvent(event)
 
@@ -877,12 +888,14 @@ class EventManagerWindow(BaseFramelessWindow):
                     continue
             if search_text:
                 # The haystack carries the displayed label PLUS the anchor
-                # month's name, so typing «مهر» or a year finds an event whose
-                # numeric label (۱۴۰۵/۰۸/۰۱) names no month.
+                # month's name, normalized as one raw string so the whitespace
+                # fold spans the date/month gap: typing «۱۴۰۵/۰۷/۰۱ مهر» finds
+                # an event whose numeric label (۱۴۰۵/۰۷/۰۱) names no month.
                 text_haystack = normalize_search_text(str(entry.get("text", "")))
-                date_haystack = normalize_search_text(_event_date_label(key))
+                raw_date = _event_date_label(key)
                 if parsed is not None and parsed[1] is not None:
-                    date_haystack += " " + normalize_search_text(persian_month_name(parsed[1]))
+                    raw_date += " " + persian_month_name(parsed[1])
+                date_haystack = normalize_search_text(raw_date)
                 if search_text not in text_haystack and search_text not in date_haystack:
                     continue
             if is_expired and not show_past and selected_type != _TYPE_PAST:
@@ -1080,6 +1093,12 @@ class EventManagerWindow(BaseFramelessWindow):
         if self.event_input_widget.isVisible():
             return
         self._edit_return_focus = None
+        # Only a keyboard open owes the button its ring back; a pointer open
+        # settles on the window's own seat (see _restore_edit_focus).
+        self._return_focus_widget = (
+            self.add_button
+            if self.add_button._keyboard_focused and self.add_button.hasFocus()
+            else None)
         self._editing_key = None
         self._edit_initial = None
         self.event_input_widget.set_title("افزودن رویداد جدید")
@@ -1119,11 +1138,13 @@ class EventManagerWindow(BaseFramelessWindow):
         if key not in self.user_events or self.event_input_widget.isVisible():
             return
         # Only a keyboard open owes the row its focus back: the pointer is
-        # still where the user left it, and moving focus there would fight it.
+        # still where the user left it, so a pointer close settles on the
+        # window's own seat instead of arming a control offscreen.
         self._edit_return_focus = next(
             ((key, index) for index, row in enumerate(self._rows)
              if row.key == key and row.edit_button._keyboard_focused
              and row.edit_button.hasFocus()), None)
+        self._return_focus_widget = None
         self._editing_key = key
         self._edit_initial = None
         entry = self.user_events[key]
@@ -1223,7 +1244,7 @@ class EventManagerWindow(BaseFramelessWindow):
                         "not saving the edit.")
             return
 
-        return_focus = self._edit_return_focus
+        return_focus, return_widget = self._take_return_focus()
         self._hide_event_input_widget(restore_focus=False)
         replace_keys = list(collisions)
         if editing_key is not None and new_key != editing_key:
@@ -1247,7 +1268,7 @@ class EventManagerWindow(BaseFramelessWindow):
             if return_focus:
                 # A save that re-keys the event still lands on the same row.
                 return_focus = (new_key, return_focus[1])
-        self._restore_edit_focus(return_focus)
+        self._restore_edit_focus(return_focus, return_widget)
 
     def _colliding_keys(self, new_key: str, exclude: Optional[str] = None) -> list:
         """Stored keys other than ``exclude`` that show on a date ``new_key`` shows on."""
@@ -1270,25 +1291,62 @@ class EventManagerWindow(BaseFramelessWindow):
             self, "رویداد تکراری", message, detail="\n".join(texts),
             confirm_text="جایگزینی", cancel_text="انصراف", danger=False)
 
-    def _hide_event_input_widget(self, restore_focus=True):
-        return_focus = self._edit_return_focus
+    def _take_return_focus(self):
+        """Take what the close owes the keyboard, clearing the slots."""
+        target = self._edit_return_focus
+        widget = self._return_focus_widget
         self._edit_return_focus = None
+        self._return_focus_widget = None
+        return target, widget
+
+    def _hide_event_input_widget(self, restore_focus=True):
+        target, widget = self._take_return_focus()
         self._editing_key = None
         self._edit_initial = None
         self.event_input_widget.hide()
         self.overlay_blocker.hide()
         if restore_focus:
-            self._restore_edit_focus(return_focus)
+            self._restore_edit_focus(target, widget)
 
-    def _restore_edit_focus(self, target):
-        """Hand the keyboard back to the row the editor was opened from."""
-        if not target or not self._rows or not self.isVisible():
+    def _restore_edit_focus(self, target, widget=None):
+        """Hand the keyboard back where a closed editor found it.
+
+        A keyboard open owes its control the ring back - the rebuilt row it
+        came from, or the «افزودن رویداد» button a keyboard add started at.
+        A pointer open owes nothing: it settles on the window's own seat, the
+        state the manager opens in, so nothing is ringed and no control sits
+        armed to reopen the editor from a stray Return. Qt's own move when the
+        focused child hides walks the tab chain with a Tab reason, which
+        painted the add button's ring after a mouse-only close.
+
+        Re-setting an ALREADY focused widget changes nothing, so the restore
+        clears first: the focus-in that follows is a real one and carries the
+        reason above.
+        """
+        if not self.isVisible():
             return
-        key, index = target
-        row = next((row for row in self._rows if row.key == key),
-                   self._rows[min(index, len(self._rows) - 1)])
-        self.scroll_area.ensureWidgetVisible(row)
-        row.edit_button.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        focus = self
+        reason = Qt.FocusReason.OtherFocusReason
+        if target and self._rows:
+            key, index = target
+            row = next((row for row in self._rows if row.key == key),
+                       self._rows[min(index, len(self._rows) - 1)])
+            self.scroll_area.ensureWidgetVisible(row)
+            focus = row.edit_button
+            reason = Qt.FocusReason.ShortcutFocusReason
+        elif widget is not None and self._widget_can_take_focus(widget):
+            focus = widget
+            reason = Qt.FocusReason.ShortcutFocusReason
+        focus.clearFocus()
+        focus.setFocus(reason)
+
+    @staticmethod
+    def _widget_can_take_focus(widget) -> bool:
+        try:
+            return (widget.isVisible() and widget.isEnabled()
+                    and widget.focusPolicy() != Qt.FocusPolicy.NoFocus)
+        except RuntimeError:  # a rebuilt list may have deleted the button
+            return False
 
     def _on_import(self):
         if self._import_events_from_dialog(parent=self):

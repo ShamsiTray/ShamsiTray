@@ -22,6 +22,7 @@ from utils.date_utils import (
     format_jalali_day_month,
     format_jalali_long,
     format_jalali_numeric,
+    fold_search_spans,
     from_persian_digits,
     gregorian_month_name,
     gregorian_weekday_name,
@@ -497,6 +498,31 @@ def test_normalize_search_text_folds_arabic_letters_and_zwnj():
 
 def test_normalize_search_text_is_case_insensitive():
     assert normalize_search_text("Meeting") == normalize_search_text("meeting")
+
+
+def test_normalize_search_text_folds_every_spelling_of_one_word():
+    """A word is spelled as the writer hears it: the fold drops what carries no
+    ink - whitespace and the Unicode format characters, the zero-width non-joiner
+    above all - so «نمی‌شود», «نمی شود» and «نمیشود» become one needle."""
+    spelled = {normalize_search_text(text)
+               for text in ("نمی‌شود", "نمی شود", "نمیشود")}
+    assert spelled == {normalize_search_text("نمیشود")}
+    assert normalize_search_text("نمی\u00a0شود") == normalize_search_text("نمیشود")
+    assert normalize_search_text("نمی\u200bشود") == normalize_search_text("نمیشود")
+    assert normalize_search_text("CTRL") == normalize_search_text("ctrl")
+
+
+def test_a_folded_character_names_the_span_it_came_from():
+    """The folded form and the reader's form differ only by what was dropped, so
+    every kept character must remember where it sat in the original string: that
+    mapping is what lets a search mark paint back onto the author's spelling."""
+    text = "می شود"
+    folded, spans = fold_search_spans(text)
+    assert folded == "میشود"
+    assert len(spans) == len(folded)
+    assert [text[start:end] for start, end in spans] == list(folded)
+    # The dropped space is inside the run's span, not a character of its own.
+    assert spans[1] == (1, 2) and spans[2] == (3, 4)
 
 
 def test_normalize_search_text_adds_the_arabic_digit_range():

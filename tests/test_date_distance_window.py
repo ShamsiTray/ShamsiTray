@@ -31,7 +31,7 @@ from ui.windows.date_distance_window import (CALENDAR_GREGORIAN, COPIED_MESSAGE,
 from utils.date_utils import (describe_date_distance, describe_gregorian_distance,
                               format_distance_total_months, format_distance_units,
                               format_distance_weeks, to_persian_digits, year_range_hint)
-from utils.ui_helpers import contrast_ratio, legible_on, mix_colors
+from utils.ui_helpers import contrast_ratio, legible_on, mix_colors, muted_ink
 
 from tests.qt_mousing import press
 
@@ -335,11 +335,18 @@ def test_distance_rows_use_the_converter_field_metrics(window):
         assert "font-size: 14px; font-weight: normal;" in row.row_label.styleSheet()
 
 
-def test_event_editor_rows_keep_their_compact_metrics():
-    # The knobs are opt-in per surface: the distance window copies the
-    # converter, the event editor keeps the compact defaults.
+def test_event_editor_rows_match_the_converter_metrics():
+    # One metric language: the event editor now reads the converter's 40px
+    # fields and its regular 14px caption. The distance window still declares
+    # its own knobs with the same numbers on purpose - an editor-only retune
+    # must not quietly move the distance rows, which are judged on their own.
     assert (DateSelectorRow.FIELD_HEIGHT_PX, DateSelectorRow.YEAR_WIDTH_PX,
-            DateSelectorRow.ROW_LABEL_SIZE_PX, DateSelectorRow.ROW_LABEL_BOLD) == (34, 92, 13, True)
+            DateSelectorRow.DAY_WIDTH_PX, DateSelectorRow.ROW_LABEL_SIZE_PX,
+            DateSelectorRow.ROW_LABEL_BOLD) == (40, 92, 70, 14, False)
+    assert (DistanceRowMetrics.FIELD_HEIGHT_PX, DistanceRowMetrics.ROW_LABEL_SIZE_PX,
+            DistanceRowMetrics.ROW_LABEL_BOLD) == (
+        DateSelectorRow.FIELD_HEIGHT_PX, DateSelectorRow.ROW_LABEL_SIZE_PX,
+        DateSelectorRow.ROW_LABEL_BOLD)
     assert (DateSelectorRow.LTR_LABEL_WIDTH_PX, DateSelectorRow.LTR_DAY_WIDTH_PX) == (56, 68)
 
 
@@ -785,6 +792,25 @@ def test_hero_colour_clears_large_text_contrast_in_both_themes(theme):
 
 def test_legible_on_leaves_a_readable_colour_alone():
     assert legible_on("#1a6fa8", "#ffffff") == "#1a6fa8"
+
+
+def test_the_weeks_line_is_the_shared_muted_ink_on_every_theme(window):
+    """The weeks line is the quietest of one ink family, so it reads the app's
+    muted rule - the pack's grey, floored only as far as the card it prints on
+    demands. It used to borrow WEEKDAY_NAMES_COLOR, which several packs tint
+    (a steel blue, a teal, a sand): there the line sat beside its white
+    siblings in a foreign hue, reading as a second accent."""
+    try:
+        for theme, _name, palette in APP_CONFIG.theme_catalog():
+            APP_CONFIG.set_theme(theme)
+            window.update_styles()
+            card = mix_colors(palette["BACKGROUND_COLOR"],
+                              palette["INPUT_BG_COLOR"], 0.5)
+            ink = muted_ink(palette, card)
+            assert ink in window.result_weeks.styleSheet(), theme
+            assert contrast_ratio(QColor(ink), QColor(card)) >= 4.5, theme
+    finally:
+        APP_CONFIG.set_theme("dark")
 
 
 def test_theme_update_restyles_every_part(window):

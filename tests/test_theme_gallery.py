@@ -1531,6 +1531,59 @@ def test_controller_restore_puts_back_the_opened_theme(tray):
     assert tray._gallery_pending_theme is None, "restore drops the in-flight pick"
 
 
+def test_closing_an_unpicked_gallery_does_not_restyle_the_app(tray, monkeypatch):
+    """A preview paints only the gallery's own panel, so a close has nothing
+    to put back: the app-wide apply sweep (its «Theme set to …» line, the
+    stylesheet, the tray icon and every visible window) stays off, while the
+    in-flight pick is still dropped."""
+    key = APP_CONFIG.CURRENT_THEME_CHOICE_SETTING_KEY
+    tray.settings.setValue(key, "dark")
+    tray.current_theme = APP_CONFIG.Theme.DARK
+    applied = []
+    monkeypatch.setattr(tray, "_apply_theme", lambda: applied.append(1))
+
+    tray._open_theme_gallery()
+    window = tray.theme_gallery_window
+    window._preview("melange")
+    window.close()
+
+    assert applied == [], "an unpicked close re-applied the theme"
+    assert tray.current_theme == APP_CONFIG.Theme.DARK
+    assert tray.settings.value(key) == "dark", "the preference stays untouched"
+    assert tray._gallery_pending_theme is None
+
+
+def test_closing_the_gallery_still_follows_a_system_flip(tray, monkeypatch):
+    """The one close that must restyle: the preference is «system» and the
+    Windows verdict moved while the gallery was up, so the cancel lands on the
+    flip instead of the answer the session opened on."""
+    key = APP_CONFIG.CURRENT_THEME_CHOICE_SETTING_KEY
+    tray.settings.setValue(key, APP_CONFIG.Theme.SYSTEM)
+    tray.current_theme = APP_CONFIG.Theme.DARK
+    monkeypatch.setattr(tray.theme_backend, "theme",
+                        lambda: APP_CONFIG.SYSTEM_LIGHT_THEME)
+    applied = []
+    original = tray._apply_theme
+
+    def counting():
+        applied.append(tray.current_theme)
+        original()
+
+    monkeypatch.setattr(tray, "_apply_theme", counting)
+
+    tray._open_theme_gallery()
+    window = tray.theme_gallery_window
+    window._preview("melange")
+    window.close()
+
+    assert tray.current_theme == APP_CONFIG.SYSTEM_LIGHT_THEME
+    assert applied == [APP_CONFIG.SYSTEM_LIGHT_THEME]
+    assert APP_CONFIG.get_current_palette() is APP_CONFIG._theme_map[
+        APP_CONFIG.SYSTEM_LIGHT_THEME]
+    assert tray.settings.value(key) == APP_CONFIG.Theme.SYSTEM, \
+        "the preference is still a system choice"
+
+
 def test_controller_commit_rebaselines_the_session(tray):
     """A commit becomes the session's baseline, so a later cancel reverts to
     the applied theme instead of un-applying it - the rule the gallery's

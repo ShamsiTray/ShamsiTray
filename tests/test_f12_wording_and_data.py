@@ -10,6 +10,7 @@ never come back.
 The calendar header's month title and Gregorian date line are not a defect -
 they answer different questions (see ``test_calendar_window.py``).
 """
+import json
 import re
 import zipfile
 from html import unescape
@@ -30,7 +31,8 @@ from ui.widgets.event_input import EventInputWidget
 from ui.widgets.go_to_date import GoToDateWindow
 from ui.windows.converter_window import DateConverterWindow
 from ui.windows.holiday_viewer_window import (HolidayRowWidget,
-                                              HolidayViewerWindow)
+                                              HolidayViewerWindow,
+                                              split_lunar_date)
 from ui.windows.tutorial_window import TutorialWindow
 from utils.holiday_io import parse_holidays
 
@@ -249,6 +251,35 @@ def test_every_portable_refusal_has_a_persian_reason(tmp_path, monkeypatch):
 
 
 # --- one digit system in the holiday data ---------------------------------------
+
+
+def test_the_bundled_holiday_store_carries_one_digit_system():
+    payload = json.loads(APP_CONFIG.HOLIDAYS_FILE_PATH.read_text(encoding="utf-8"))
+    offenders = []
+    for year, entries in payload["holidays"].items():
+        for month_day, descriptions in entries.items():
+            for description in ([descriptions] if isinstance(descriptions, str)
+                                else descriptions):
+                if LATIN_DIGITS & set(description) or ARABIC_INDIC_DIGITS & set(description):
+                    offenders.append(f"{year}/{month_day}: {description}")
+    assert offenders == [], offenders
+    # The version stays where it is on purpose: the digit normalization is a
+    # formatting fix, and an existing install keeps its own copy of the store
+    # until the next real data release replaces it.
+    assert payload["version"] == 140500
+
+
+def test_the_store_seam_normalizes_every_digit_system():
+    """One seam, every consumer: a stored or downloaded copy that still carries
+    Arabic-Indic or Latin numerals is parsed to Persian, so the viewer, the
+    calendar's tooltip and its accessible name cannot disagree."""
+    data, skipped = parse_holidays({"1407": {"3-14": ["تاسوعای حسینی [ ٩ محرم ]",
+                                                 "قیام 15 خرداد"]}})
+    assert skipped == 0
+    names = data[1407][(3, 14)]
+    assert names == ["تاسوعای حسینی [ ۹ محرم ]", "قیام ۱۵ خرداد"]
+    assert split_lunar_date(names[0]) == ("تاسوعای حسینی", "۹ محرم")
+    assert split_lunar_date(names[1]) == ("قیام ۱۵ خرداد", "")
 
 
 def test_the_viewer_renders_persian_digits_from_a_mixed_store(qtbot):

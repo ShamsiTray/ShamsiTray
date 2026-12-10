@@ -33,8 +33,8 @@ from ui.windows.event_manager_window import (AUTO_DELETE_MARKER,
                                              _event_date_label)
 from utils.event_io import recurrence_of_key as _event_recurrence
 from ui.widgets.checkbox import CustomCheckbox
-from ui.widgets.event_input import (EventInputWidget, REMINDER_PAST_HINT,
-                                    _ElidingLabel)
+from ui.widgets.event_input import (EventInputWidget,
+                                    REMINDER_PAST_HINT, _ElidingLabel)
 from ui.widgets.go_to_date import GoToDateWindow
 from ui.widgets.reminder_controls import daily_span_label
 from ui.windows.date_distance_window import DateDistanceWindow
@@ -238,6 +238,27 @@ def test_manager_search_matches_arabic_indic_digits_in_event_text(manager):
     assert manager.rows_layout.count() - 1 == 1
 
 
+def test_manager_search_answers_a_spaced_spelling_of_the_stored_word(manager):
+    """The fold drops what carries no ink, the same rule the manual's search
+    uses: a user who remembers «نمی شود» finds an event stored as «نمی‌شود»
+    (and the other way round), which used to read as a missing event."""
+    manager.controller.user_events["1404-05-05"] = {
+        "text": "امروز نمی‌شود", "recurrence": "none",
+        "remove_after_finish": False}
+    for query in ("نمی شود", "نمیشود", "نمی‌شود"):
+        manager.search_input.setText(query)
+        _settle_search()
+        assert manager.rows_layout.count() - 1 == 1, query
+
+    manager.controller.user_events["1404-05-05"] = {
+        "text": "امروز نمی شود", "recurrence": "none",
+        "remove_after_finish": False}
+    # The query is already the reverse spelling: re-setting it would not start
+    # the search timer, so rebuild the rows directly.
+    manager.refresh_list()
+    assert manager.rows_layout.count() - 1 == 1
+
+
 def test_manager_search_also_matches_the_date_label(manager):
     """Typing a year or a month name must find an event whose numeric label
     spells neither («۱۴۰۵/۰۸/۰۱» names no month)."""
@@ -250,6 +271,17 @@ def test_manager_search_also_matches_the_date_label(manager):
     manager.search_input.setText("1404")
     _settle_search()
     assert manager.rows_layout.count() - 1 == 1
+
+
+def test_manager_search_matches_a_date_plus_its_month_name(manager):
+    """The whitespace fold spans the date/month gap: a query naming the date
+    and its month finds the event, while date-only and month-only still do."""
+    manager.controller.user_events["1405-07-01"] = {
+        "text": "جلسه", "recurrence": "none", "remove_after_finish": False}
+    for query in ("۱۴۰۵/۰۷/۰۱ مهر", "۱۴۰۵/۰۷/۰۱", "مهر"):
+        manager.search_input.setText(query)
+        _settle_search()
+        assert manager.rows_layout.count() - 1 == 1, query
 
 
 def test_manager_count_label_counts_the_hidden_past_filter(manager):
@@ -886,16 +918,16 @@ def test_manager_editor_overlay_keeps_margins_in_its_tallest_state(manager):
 def test_the_recurrence_row_keeps_its_own_metrics(manager):
     """F3 + K8: «تکرار» is the row the user knows - 34 px tall, the combo at
     its fitted 112x34 and 10 px of air above and below. The shared label
-    column widened the label BOX (its right edge aligned with «تاریخ:» and
-    «یادآوری:»), and the grid's one gap puts the combo 12 px past it; the
-    row's own numbers never moved with either and are pinned here so a
-    future re-layout cannot quietly trade them again."""
+    column widened the label BOX (its right edge aligned with «تاریخ»), and
+    the grid's one gap puts the combo 12 px past it; the row's own numbers
+    never moved with either and are pinned here so a future re-layout cannot
+    quietly trade them again."""
     editor = manager.event_input_widget
     manager._on_add_requested()
     QApplication.processEvents()
     editor.layout().activate()
     combo = editor.recurrence_combo
-    labels = (*editor._reminder_row_labels, editor.date_row.row_label)
+    labels = (*editor._row_labels, editor.date_row.row_label)
     label = next(w for w in labels if w.text() == "تکرار:")
     row = combo.geometry()
     assert combo.height() == 34 and label.height() == 34
@@ -1540,8 +1572,6 @@ def test_split_lunar_date():
     assert split_lunar_date("تاسوعای حسینی [ ۹ محرم ]") == ("تاسوعای حسینی", "۹ محرم")
     assert split_lunar_date("عیدنوروز") == ("عیدنوروز", "")
     assert split_lunar_date("") == ("", "")
-    # Nondecimal digits survive; Arabic-Indic digits normalize to Persian.
-    assert split_lunar_date("روز ² [ ٩ محرم ]") == ("روز ²", "۹ محرم")
 
 
 def test_holiday_viewer_lunar_date_rides_its_title_line():
@@ -2282,16 +2312,16 @@ def _ink_columns(widget) -> list:
 def test_the_manager_editor_rows_share_one_form_grid(manager):
     """K8 + O4 + R1: the wide editor keeps TWO edges, not one.
 
-    The captioned rows («تاریخ:», «تکرار:», «یادآوری:») keep the shared
-    label column - one width, one trailing widget edge at the editor's
-    content margin - and every caption's INK hugs its own control at the
-    same 12 px beat, so the shorter captions carry their slack at the
-    column's reading-start side and their right edges are ragged by
-    design. The bare rows carry no caption at all (their boxes are named
-    by the label column above them), so the caption column is the only
-    thing that ever insets a row: they run at the editor's own content
-    edge, flush with the text box and the title. Their vertical rhythm is
-    the one the date row and the text box already keep."""
+    The field rows («تاریخ», «تکرار:») keep the shared label column - one
+    width, one trailing widget edge at the editor's content margin - and
+    every caption's INK hugs its own control on the form's 12 px beat, so
+    the shorter caption carries its slack at the column's reading-start
+    side and the captions' reading-start ends are ragged by design. The
+    toggles are NOT in that column: a checkbox names itself (caption and
+    box in one widget, the compact card's shape), so both read on the
+    editor's own content edge. Everything bare - the two toggles, the panel
+    - runs at that same edge, flush with the text box and the title. The
+    vertical rhythm is the one the date row and the text box already keep."""
     manager._on_add_requested()
     editor = manager.event_input_widget
     QApplication.processEvents()
@@ -2311,17 +2341,15 @@ def test_the_manager_editor_rows_share_one_form_grid(manager):
     def right_edge(widget):
         return widget.mapTo(editor, QPoint(widget.width() - 1, 0)).x()
 
-    reminder_label, recurrence_label = editor._reminder_row_labels
+    recurrence_label = editor._row_labels[0]
     date_label = editor.date_row.row_label
-    labels = (date_label, recurrence_label, reminder_label)
+    labels = (date_label, recurrence_label)
     labelled = ((date_label, editor.day_combo),
-                (recurrence_label, editor.recurrence_combo),
-                (reminder_label, editor.reminder_checkbox))
+                (recurrence_label, editor.recurrence_combo))
     content_edge = right_edge(editor.text_edit)
 
     # One label column: one widget width, one widget edge. The ink hugs
-    # each control instead: every caption's control-side ink gap is the
-    # same 12 px beat, and the captions' reading-start ends are ragged.
+    # each control instead, on the form's own beat.
     assert len({label.width() for label in labels}) == 1
     assert {right_edge(label) for label in labels} == {content_edge}
     ink_gaps = []
@@ -2343,17 +2371,24 @@ def test_the_manager_editor_rows_share_one_form_grid(manager):
     # R1's trade: the reading-start ends are no longer on one beat.
     assert len(set(ink_starts)) > 1, ink_starts
 
-    # One control column, 12 px past the label column.
+    # One control column for the date row's fields and the combo, 12 px past
+    # the label column.
     assert len({right_edge(control) for _, control in labelled}) == 1
     assert (content_edge - right_edge(labelled[0][1])
             == labels[0].width() + 12)
     # The date reads year, month, day from the left; day meets the caption.
     assert right_edge(editor.year_input) < box(editor.month_combo)[0]
     assert right_edge(editor.month_combo) < box(editor.day_combo)[0]
+    # The row fills the form: the three fields reach the content edge on the
+    # far side and the caption beat on the near one, so no dead air is
+    # parked at the trailing end.
+    assert box(editor.year_input)[0] == box(editor.text_edit)[0]
+    assert abs(box(date_label)[0] - right_edge(editor.day_combo) - 12) <= 1
 
     # The bare rows run on the content edge itself.
-    assert right_edge(editor.remove_after_finish_checkbox) == content_edge
-    assert right_edge(editor.lead_panel) == content_edge
+    for widget in (editor.remove_after_finish_checkbox, editor.reminder_checkbox,
+                   editor.lead_panel):
+        assert right_edge(widget) == content_edge
 
     # Every vertical gap between the rows is the same one.
     rows = [
@@ -2362,7 +2397,7 @@ def test_the_manager_editor_rows_share_one_form_grid(manager):
         (None, editor.text_edit),
         (recurrence_label, editor.recurrence_combo),
         (None, editor.remove_after_finish_checkbox),
-        (reminder_label, editor.reminder_checkbox),
+        (None, editor.reminder_checkbox),
     ]
     spans = []
     for label, control in rows:
@@ -2377,35 +2412,16 @@ def test_the_manager_editor_rows_share_one_form_grid(manager):
     assert gaps == [reference] * len(gaps)
 
 
-def test_the_label_column_is_exactly_its_widest_caption(manager):
-    """The column is the widest caption's own advance, with no padding.
+def test_both_toggles_read_as_one_kind_of_control(manager):
+    """The reminder gate and the auto-delete box are the same control.
 
-    The +4 this used to carry pushed every control 4 px past the shared
-    12 px beat, and the widest caption («یادآوری:») showed that excess in
-    its own gap - the one row where the column's slack cannot be blamed on
-    a shorter label.
-    """
-    manager._on_add_requested()
-    editor = manager.event_input_widget
-    QApplication.processEvents()
-    font = QFont(APP_CONFIG.FONT_FAMILY)
-    font.setPixelSize(13)
-    font.setBold(True)
-    metrics = QFontMetrics(font)
-    reminder_label, recurrence_label = editor._reminder_row_labels
-    date_label = editor.date_row.row_label
-    widest = max(metrics.horizontalAdvance(label.text())
-                 for label in (date_label, recurrence_label, reminder_label))
-    assert reminder_label.text() == "یادآوری:"
-    assert widest == metrics.horizontalAdvance(reminder_label.text())
-    for label in (date_label, recurrence_label, reminder_label):
-        assert label.width() == widest
-
-
-def test_the_widest_label_inks_twelve_pixels_off_its_control(manager):
-    """Ink, not geometry: the widest caption's last glyph reaches the
-    column's control-side edge, so the 12 px beat is what the eye sees
-    between «یادآوری:» and the box it names."""
+    They used to be two shapes: the auto-delete caption belonged to its own
+    widget on the content edge, while the gate was a captionless box named by
+    a caption in the form's label column - so the two toggles read as two
+    different kinds of thing, and a press on the gate's caption took a
+    different path through the press than its own glyph did. Both are
+    captioned boxes now: one widget, one caption at the reading edge, one
+    glyph beat, one face, one press path."""
     manager._on_add_requested()
     editor = manager.event_input_widget
     QApplication.processEvents()
@@ -2416,30 +2432,73 @@ def test_the_widest_label_inks_twelve_pixels_off_its_control(manager):
     editor.layout().activate()
     QApplication.processEvents()
 
-    reminder_label = editor._reminder_row_labels[0]
-    control = editor.reminder_checkbox
-    label_ink = _ink_columns(reminder_label)
-    assert label_ink
-    # The caption is right-aligned in its column, so the leftover - the
-    # glyph's own side bearing, if any - sits at the control's side.
-    assert min(label_ink) <= 2
-    label_x = reminder_label.mapTo(manager, QPoint(0, 0)).x()
-    control_x = control.mapTo(manager, QPoint(0, 0)).x()
-    assert label_x - (control_x + control.width()) == 12
-    assert label_x + min(label_ink) - (control_x + control.width()) <= 14
+    def right_edge(widget):
+        return widget.mapTo(editor, QPoint(widget.width() - 1, 0)).x()
+
+    auto_delete = editor.remove_after_finish_checkbox
+    gate = editor.reminder_checkbox
+    assert auto_delete.text_label.isVisible()
+    assert gate.text_label.isVisible()
+    assert gate.text_label.text() == "یادآوری"
+    for box in (auto_delete, gate):
+        # The caption leads the row: it reads at the widget's reading edge,
+        # with a checkbox's 3 px contents margin and nothing else.
+        assert right_edge(box) == right_edge(box.text_label) + 3
+        # The glyph sits the box slot left of the caption, at the one 4 px
+        # beat every captioned box keeps.
+        assert box.icon_label.width() == box.BOX_SLOT_PX
+        assert (box.text_label.x()
+                - (box.icon_label.x() + box.icon_label.width())) == 4
+        ink = _ink_columns(box.icon_label)
+        assert min(ink) == 0
+        assert max(ink) < box.icon_label.width() - 1
+    # One caption face: the two toggles cannot drift apart.
+    assert (auto_delete.text_label.styleSheet()
+            == gate.text_label.styleSheet())
+    # And no label-column caption is left naming the gate.
+    assert [label.text() for label in editor._row_labels] == ["تکرار:"]
 
 
-def test_the_reminder_caption_colon_rides_on_the_control_side(manager):
-    """«یادآوری:» reads with its colon at the caption's left end - the
-    control's side - exactly like «تاریخ:» and «تکرار:».
+def test_the_label_column_is_exactly_its_widest_caption(manager):
+    """The column is the widest form caption's own advance, with no padding.
+
+    The +4 this used to carry pushed every control 4 px past the shared
+    12 px beat. The column now holds the field captions only («تاریخ»,
+    «تکرار:») - each toggle names itself - and rides the date row's own
+    caption knobs, so a retune of that face cannot leave the column
+    measuring the old one.
+    """
+    manager._on_add_requested()
+    editor = manager.event_input_widget
+    QApplication.processEvents()
+    font = QFont(APP_CONFIG.FONT_FAMILY)
+    font.setPixelSize(editor.date_row.ROW_LABEL_SIZE_PX)
+    font.setBold(editor.date_row.ROW_LABEL_BOLD)
+    metrics = QFontMetrics(font)
+    recurrence_label = editor._row_labels[0]
+    date_label = editor.date_row.row_label
+    widest = max(metrics.horizontalAdvance(label.text())
+                 for label in (date_label, recurrence_label))
+    assert recurrence_label.text() == "تکرار:"
+    assert widest == max(metrics.horizontalAdvance("تاریخ"),
+                         metrics.horizontalAdvance("تکرار:"))
+    for label in (date_label, recurrence_label):
+        assert label.width() == widest
+
+
+def test_the_one_kept_caption_colon_rides_on_the_control_side(manager):
+    """«تکرار:» is the editor's one caption colon, and it reads at the
+    caption's left end - the control's side.
 
     The colon is the caption's trailing run; under RTL that is the word's
     left end, which is where R1 puts the ink (the captions are aligned to
-    the control side). Pixel extents alone cannot tell which glyph sits at
-    which end - both ends move alike when the colon is dropped - so the
-    check reads the laid-out glyph positions: the colon paints at x=0 of
-    the line. A leading-colon twin is the discriminating control: the same
-    glyph then lands on the far (reading-start) side.
+    the control side). «تاریخ» carries none: a column-only caption is
+    separated from its control by the 12 px gap itself, and the toggles
+    carry their caption inside the widget. Pixel extents alone cannot tell
+    which glyph sits at which end - both ends move alike when the colon is
+    dropped - so the check reads the laid-out glyph positions: the colon
+    paints at x=0 of the line. A leading-colon twin is the discriminating
+    control: the same glyph then lands on the far (reading-start) side.
     """
     manager._on_add_requested()
     editor = manager.event_input_widget
@@ -2466,18 +2525,18 @@ def test_the_reminder_caption_colon_rides_on_the_control_side(manager):
                     found.append(run.positions()[index].x())
         return found, line.naturalTextWidth()
 
-    for label in (*editor._reminder_row_labels, editor.date_row.row_label):
-        text = label.text()
-        assert text.endswith(":")
-        with_colon, width = colon_columns(text)
-        assert len(with_colon) == 1, text
-        # The control side is the line's left end under RTL.
-        assert with_colon[0] < width / 2.0, text
-        assert with_colon[0] <= 1.0, text
-        # Control: the same colon, logically first, lands on the other side.
-        leading, leading_width = colon_columns(":" + text.rstrip(":"))
-        assert len(leading) == 1
-        assert leading[0] > leading_width / 2.0
+    labels = (*editor._row_labels, editor.date_row.row_label)
+    assert [label.text() for label in labels] == ["تکرار:", "تاریخ"]
+    text = "تکرار:"
+    with_colon, width = colon_columns(text)
+    assert len(with_colon) == 1, text
+    # The control side is the line's left end under RTL.
+    assert with_colon[0] < width / 2.0, text
+    assert with_colon[0] <= 1.0, text
+    # Control: the same colon, logically first, lands on the other side.
+    leading, leading_width = colon_columns(":" + text.rstrip(":"))
+    assert len(leading) == 1
+    assert leading[0] > leading_width / 2.0
 
 
 def test_the_clock_gaps_match_in_both_editors(tray, qtbot):

@@ -14,6 +14,7 @@ from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import QLabel, QPushButton, QWidget, QVBoxLayout, QApplication
 
 from config import APP_CONFIG
+from utils.display_text import LRM
 from utils.ui_helpers import FocusRingButton, copied_pill_ground, legible_on
 
 # The one hover delay every custom tooltip waits - the day cell reads it too, so
@@ -153,7 +154,7 @@ class CustomTooltip(QWidget):
             # menu's copied row answers the same pull with its own painter
             # pin. The mark rides the label, not flash_tooltip's arguments,
             # so the text contract stays plain.
-            text = f"\u200e{text}"
+            text = f"{LRM}{text}"
         self._label.setText(text)
         self.adjustSize()
 

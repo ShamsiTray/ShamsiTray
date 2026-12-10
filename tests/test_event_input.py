@@ -387,7 +387,7 @@ def test_the_reminder_gap_is_one_shared_value(qtbot):
     ride the panel's SECTION_GAP_PX - one constant owning the reminder
     block's rhythm, never two that can drift apart - and a heading sits
     HEADING_GAP_PX over the control it names. The block's gap below the
-    «یادآوری:» row is SECTION_GAP_PX; above it the block is one row of
+    «یادآوری» row is SECTION_GAP_PX; above it the block is one row of
     the wide editor's own 10px main rhythm."""
     editor = _make_editor(qtbot)
     assert EventInputWidget.COMPACT_SPACING == SECTION_GAP_PX
@@ -1034,38 +1034,37 @@ def _reminder_block(editor):
         if block is None:
             continue
         for j in range(block.count()):
-            row = block.itemAt(j).layout()
+            item = block.itemAt(j)
+            if item.widget() is editor.reminder_checkbox:
+                return block
+            row = item.layout()
             if row is not None and row.indexOf(editor.reminder_checkbox) >= 0:
                 return block
     return None
 
 
 def test_the_wide_editor_lays_the_reminder_on_labeled_rows(qtbot):
-    """Manager layout: one shared label column - «یادآوری:» labels the
-    checkbox row - and the panel is a captionless block under it on the
-    content edge, where the summary (the panel's own label) reads too."""
+    """Manager layout: the gate is a captioned box on the content edge, and
+    the panel is a bare block under it on that same edge, where the summary
+    (the panel's own label) reads too."""
     editor = EventInputWidget(reminder_single_line=True)
     qtbot.addWidget(editor)
     block = _reminder_block(editor)
     assert block is not None
-    row_a = block.itemAt(0).layout()
-    assert row_a.indexOf(editor._reminder_row_labels[0]) >= 0
-    assert row_a.indexOf(editor.reminder_checkbox) >= 0
-    assert row_a.indexOf(editor.lead_panel) < 0
+    assert block.itemAt(0).widget() is editor.reminder_checkbox
     assert block.itemAt(1).widget() is editor.lead_panel
     # The panel's own summary IS the wide editor's hint label.
     assert editor.reminder_hint_label is editor.lead_panel.summary_label
     assert editor._subpage_summary_label is None
-    # The wide checkbox carries no caption of its own: the row's «یادآوری:»
-    # label names it, and the accessible name keeps screen readers working.
-    assert editor.reminder_checkbox.text_label.text() == ""
+    # The gate names itself the way the auto-delete box does: caption and
+    # accessible name on the widget, no label-column caption of its own.
+    assert editor.reminder_checkbox.text_label.text() == "یادآوری"
     assert editor.reminder_checkbox.accessibleName() == "یادآوری"
-    # The label column is one shared width: both reminder labels and the
-    # date row's «تاریخ:» hold it, so their right edges align.
-    label = editor._reminder_row_labels[0]
+    # The label column is one shared width: «تاریخ» and «تکرار:» hold it, so
+    # their right edges align.
+    label = editor._row_labels[0]
     assert label.minimumWidth() == editor.date_row.row_label.minimumWidth() > 0
-    assert label.text() == "یادآوری:"
-    assert editor._reminder_row_labels[1].text() == "تکرار:"
+    assert label.text() == "تکرار:"
 
 
 # --- prefill flows -------------------------------------------------------------------
@@ -1671,11 +1670,14 @@ def test_inline_lead_chip_arrow_focus_keeps_the_tab_stop(qtbot):
     assert QApplication.focusWidget() is selected
 
 
-def test_arrow_focus_lights_the_reminder_gate_outline(qtbot):
-    """The wide editor's reminder gate paints its ring as one outline over
-    the glyph and the caption, and the host owns it. Tab's reason reached
-    the host; an arrow move focuses with OtherFocusReason and lit nothing, so
-    ↓ from «حذف پس از گذشت تاریخ» landed on a focused control with no ring."""
+def test_arrow_focus_lights_the_reminder_gate_ring(qtbot):
+    """An arrow move onto the gate lights the ring it paints for itself.
+
+    The gate is an ordinary captioned box now: one outline over the glyph and
+    the caption, drawn by the widget, so the arrow walk and Tab light the same
+    ring. An arrow move focuses with OtherFocusReason - a control that took
+    the focus without arming its ring would read as unfocused, which is what
+    this pins (Tab's reason alone is covered by the box's own suite)."""
     editor = EventInputWidget(reminder_single_line=True)
     qtbot.addWidget(editor)
     editor.show()
@@ -1683,14 +1685,20 @@ def test_arrow_focus_lights_the_reminder_gate_outline(qtbot):
     QApplication.processEvents()
     editor.remove_after_finish_checkbox.setFocus(Qt.FocusReason.TabFocusReason)
     QApplication.processEvents()
-    assert editor._reminder_focus_outline.isHidden()
+    assert editor.reminder_checkbox._keyboard_focused is False
     QTest.keyClick(editor.remove_after_finish_checkbox, Qt.Key.Key_Down)
     QApplication.processEvents()
-    assert QApplication.focusWidget() is editor.reminder_checkbox
-    assert not editor._reminder_focus_outline.isHidden()
-    QTest.mouseClick(editor.reminder_checkbox, Qt.MouseButton.LeftButton)
+    box = editor.reminder_checkbox
+    assert QApplication.focusWidget() is box
+    assert box._keyboard_focused is True
+    ring = box._focus_ring_rect()
+    for part in (box.icon_label, box.text_label):
+        bounds = part.rect()
+        bounds.moveTopLeft(part.mapTo(box, bounds.topLeft()))
+        assert ring.contains(bounds), part.text()
+    QTest.mouseClick(box, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
-    assert editor._reminder_focus_outline.isHidden()
+    assert box._keyboard_focused is False
 
 
 def test_closing_the_page_never_leaves_focus_on_a_hidden_control(qtbot):
@@ -3906,7 +3914,7 @@ def test_clock_cells_fit_the_widest_two_digits(qtbot):
 def test_clock_field_height_matches_the_lead_chips(qtbot):
     """R3: the field rides the chips' height in both editor shapes - the
     wide manager editor dropped it to the chips' 26px with them, instead
-    of the taller 34px row its own dtors used."""
+    of the taller date-row fields beside it."""
     for wide in (True, False):
         panel = ReminderPanel(wide)
         qtbot.addWidget(panel)
@@ -5831,30 +5839,93 @@ def _ink_columns(label) -> list:
     return columns
 
 
-def test_the_wide_editor_gate_inks_on_the_control_column_edge(qtbot):
-    """O3: the wide editor's «یادآوری» gate is captionless by design (the
-    row's own label names it), and the empty caption kept its slot AND its
-    4px spacing - the tick's ink landed about 10px inside the column. It now
-    ends on the very edge the recurrence combo ends on, the control column
-    every labelled row starts from - and R2's guard keeps the box's own
-    border one pixel inside that edge instead of clipping it."""
+def test_the_gate_is_a_captioned_box_whose_caption_is_its_own(qtbot):
+    """O3 + R1 + the toggle parity: the wide editor's gate carries the
+    «یادآوری» caption itself, like the auto-delete box.
+
+    It used to be a captionless box named by a caption in the form's label
+    column, with the host painting a second outline around both - so the two
+    toggles read as two kinds of control (and the caption's press bypassed
+    the widget's own press path). One widget now: the caption leads the row at
+    the editor's reading edge, the glyph takes its one 4px beat left of it,
+    and the caption is part of every press, focus and ring the box answers.
+    R2's guard keeps the glyph's own border one pixel inside its ink instead
+    of clipping it."""
     host = QWidget()
     editor = _editor_in_host(qtbot, host, reminder_single_line=True)
     gate = editor.reminder_checkbox
-    combo = editor.recurrence_combo
-    assert not gate.text_label.isVisible()
-    gate_edge = gate.mapTo(editor, QPoint(gate.width() - 1, 0)).x()
-    assert gate_edge == combo.mapTo(editor, QPoint(combo.width() - 1, 0)).x()
+    label = gate.text_label
+    assert label.isVisible()
+    assert label.text() == "یادآوری"
+    assert gate.accessibleName() == "یادآوری"
+    assert label.x() > gate.icon_label.x()
+    assert label.x() - (gate.icon_label.x() + gate.icon_label.width()) == 4
     ink = _ink_columns(gate.icon_label)
     assert ink
-    assert max(ink) == gate.icon_label.width() - 2
-    assert gate.icon_label.mapTo(editor, QPoint(max(ink), 0)).x() == gate_edge - 1
+    assert max(ink) < gate.icon_label.width()
+    gate_edge = gate.mapTo(editor, QPoint(gate.width() - 1, 0)).x()
+    assert gate.icon_label.mapTo(editor, QPoint(max(ink), 0)).x() <= gate_edge - 1
+    # The caption reads on the content edge, not in the label column.
+    label_edge = label.mapTo(editor, QPoint(label.width() - 1, 0)).x()
+    assert gate_edge - label_edge == 3
+
+
+def test_the_gate_caption_toggles_the_box_in_one_press(qtbot, monkeypatch):
+    """A press on «یادآوری» is a press on the box, so the card moves with it.
+
+    The old gate's caption was the row's own label with a press handler wired
+    to the box: that path bypassed the widget's ``mouse_toggle_in_progress``
+    flag, so the parked shape signal was never flushed - the panel vanished at
+    the press and the host re-fitted the card one release later (the flick).
+    The caption is the widget's own caption now, so both halves land in the
+    same frame: one shape emission, while the button is still held. A gate
+    that cannot act (a one-time event behind today) answers nothing."""
+    today = jdatetime.date(1404, 7, 18)
+    _freeze_editor_clock(
+        monkeypatch, datetime.datetime(2025, 10, 10, 10, 0), today=today)
+    editor = EventInputWidget(reminder_single_line=True)
+    qtbot.addWidget(editor)
+    editor.show()
+    editor.set_data("متن", RECURRENCE_NONE, False, anchor=today)
+    QApplication.processEvents()
+    box = editor.reminder_checkbox
+    assert box.isEnabled() and not box.isChecked()
+
+    held = []
+    editor.reminder_shape_changed.connect(
+        lambda: held.append(bool(QApplication.mouseButtons())))
+    QTest.mousePress(box.text_label, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert box.isChecked()
+    assert held == [True], held  # flushed with the press, not after it
+    assert editor.lead_panel.isVisible()
+    QTest.mouseRelease(box.text_label, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert held == [True], held  # nothing left to re-fit a frame later
+    assert QApplication.focusWidget() is box
+    assert not box._keyboard_focused  # the pointer did not arrive by keyboard
+
+    QTest.mouseClick(box.text_label, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert not box.isChecked()
+    assert not editor.lead_panel.isVisible()
+
+    # A dead date greys the gate; its caption must not tick it anyway.
+    editor.set_data("متن", RECURRENCE_NONE, False,
+                    anchor=today - jdatetime.timedelta(days=3))
+    QApplication.processEvents()
+    assert not box.isEnabled()
+    QTest.mouseClick(box.text_label, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert not box.isChecked()
 
 
 def test_both_editors_keep_their_captioned_checkboxes_as_they_were(qtbot):
-    """O3 changes the captionless case only. Every captioned box - the
-    compact gate, the daily row and the wide auto-delete row - keeps its
-    caption at the reading edge, its 22px slot and its one 4px beat."""
+    """Every checkbox in both editors is the same captioned control - the
+    compact gate, the daily row, the wide auto-delete row and the wide gate:
+    its caption at the reading edge, its BOX_SLOT slot and its one 4px beat.
+    (The captionless case is the widget's own, still pinned by
+    test_checkbox; no editor builds one.)"""
     host = QWidget()
     compact = _editor_in_host(qtbot, host)
     compact.set_data("متن", RECURRENCE_NONE, False,
@@ -5878,6 +5949,7 @@ def test_both_editors_keep_their_captioned_checkboxes_as_they_were(qtbot):
     wide_host = QWidget()
     wide = _editor_in_host(qtbot, wide_host, reminder_single_line=True)
     check(wide.remove_after_finish_checkbox)
+    check(wide.reminder_checkbox)
 
 
 # --- F2: the clock's digits hold their place under the mouse ---------------

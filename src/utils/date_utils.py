@@ -5,8 +5,9 @@ Date and Calendar Utilities
 This module contains helper functions related to date manipulation, formatting,
 and calendar-specific logic for both Jalali (Shamsi) and Gregorian systems.
 """
+import unicodedata
 from dataclasses import dataclass
-from typing import Optional
+from typing import List, Optional, Tuple
 
 import datetime
 
@@ -78,37 +79,69 @@ def format_gregorian_numeric(jdate: jdatetime.date) -> str:
     gdate = jdate.togregorian()
     return f"{gdate.year}/{gdate.month:02d}/{gdate.day:02d}"
 
-# --- free-text search normalization ---------------------------------------------
+# --- free-text search folding ----------------------------------------------------
 #
 # A Persian keyboard layout does not stop users pasting text from elsewhere, and
-# a search that fails on «علي» vs «علی» reads as "the event is gone". Both sides
-# of the comparison go through this map, so the spellings converge on one form
-# instead of the query having to match the stored text exactly.
+# a search that fails on «علي» vs «علی» reads as "the event is gone". A word is
+# also spelled as the writer hears it: «نمی‌شود», «نمی شود» and «نمیشود» are the
+# same word, so the fold drops everything that carries no ink as well. Both
+# sides of the comparison go through it - the typed query and every candidate.
 
-_SEARCH_NORMALIZE_MAP = {
+_SEARCH_FOLD = str.maketrans({
     # Persian digits -> Latin
     **{ord(p): str(e) for e, p in enumerate(APP_CONFIG.PERSIAN_DIGITS)},
     # Arabic-Indic digits -> Latin (from_persian_digits covers the Persian set
     # only, which is why the search needs its own table)
     **{ord(p): str(e) for e, p in enumerate(_ARABIC_INDIC_DIGITS)},
-    # Arabic yeh/kaf -> the Persian letters that are actually stored
+    # Arabic yeh/kaf, alef maksura and ta marbuta -> the Persian letters that
+    # are actually stored
     ord("ي"): "ی",
     ord("ك"): "ک",
-    # ZWNJ: «می‌شود» must match «میشود»
-    0x200C: None,  # None = dropped by translate
-}
+    ord("ى"): "ی",
+    ord("ة"): "ه",
+})
+
+
+def fold_search_spans(text: str) -> Tuple[str, List[Tuple[int, int]]]:
+    """The matching form of ``text`` and each folded character's source span.
+
+    Folding drops what carries no ink: whitespace and the Unicode format
+    characters, the zero-width non-joiner above all. So the spellings every
+    writer picks between - «نمی‌شود», «نمی شود», «نمیشود» - converge on one
+    form, and so does a sentence's stray double space.
+
+    ``spans[i]`` is the ``(start, end)`` slice of ``text`` that folded character
+    ``i`` came from, so a match found in the folded form can be painted back
+    onto the reader's own spelling (with its separators inside the run) instead
+    of a re-spelled copy of the text. Callers that only compare text read the
+    string half through ``normalize_search_text``.
+    """
+    if not isinstance(text, str):
+        text = str(text)
+    folded: List[str] = []
+    spans: List[Tuple[int, int]] = []
+    for index, char in enumerate(text):
+        if char.isspace() or unicodedata.category(char) == "Cf":
+            continue
+        # One source character can fold to several (case folding's ß -> ss);
+        # each of them names the same span, so either half marks the whole
+        # character.
+        for folded_char in char.translate(_SEARCH_FOLD).casefold():
+            folded.append(folded_char)
+            spans.append((index, index + 1))
+    return "".join(folded), spans
 
 
 def normalize_search_text(text: str) -> str:
     """Normalize free-text search input on BOTH sides of a comparison.
 
-    Persian and Arabic-Indic digits become Latin, Arabic yeh/kaf become the
-    Persian letters, the zero-width non-joiner is dropped, and the result is
-    lowercased - so «کتاب علي», «کتاب علی» and «کتاب‌علی» all match each other,
-    and 12 / ۱۲ / ١٢ each find «جلسه ۱۲ نفره».
+    Persian and Arabic-Indic digits become Latin, the Arabic letter forms become
+    the Persian letters, what carries no ink is dropped, and case is folded - so
+    «کتاب علي», «کتاب علی», «کتاب‌علی» and «کتاب على» all match each other,
+    «نمی شود» finds «نمی‌شود», and 12 / ۱۲ / ١٢ each find «جلسه ۱۲ نفره». The
+    rule itself lives in ``fold_search_spans``.
     """
-    s = str(text) if not isinstance(text, str) else text
-    return s.translate(_SEARCH_NORMALIZE_MAP).lower()
+    return fold_search_spans(text)[0]
 
 
 def is_gregorian_leap_year(year: int) -> bool:

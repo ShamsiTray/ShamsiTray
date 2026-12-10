@@ -61,6 +61,7 @@ from ui.widgets.snooze_progress import SnoozeProgress
 from ui.widgets.tooltip import FocusTooltipButton
 from utils.date_utils import (format_jalali_day_month, format_jalali_long,
                               to_persian_digits)
+from utils.display_text import RLM
 from utils.event_io import anchored, truncate_preview
 from utils.logger import setup_logging
 from utils.ui_helpers import (CoverVerdict, FocusRingButton, HWND_TOPMOST,
@@ -446,7 +447,7 @@ class ReminderRow(QFrame):
         for index, kind in enumerate(self._snooze_kinds):
             if index:
                 menu.addSeparator()
-            action = menu.addAction("\u200f" + SNOOZE_KIND_LABELS[kind])
+            action = menu.addAction(RLM + SNOOZE_KIND_LABELS[kind])
             action.triggered.connect(
                 lambda _checked=False, kind=kind:
                 self._emit_after_menu_close(menu, kind))

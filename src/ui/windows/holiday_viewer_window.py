@@ -33,6 +33,7 @@ from ui.widgets.tooltip import FocusTooltipButton
 from ui.widgets.window_chrome import WindowTitleBar, apply_windows_styles
 from utils.date_utils import (describe_date_distance, persian_month_name,
                               persian_weekday_name, to_persian_digits)
+from utils.display_text import RLM
 from utils.logger import setup_logging
 from utils.ui_helpers import (ReservedRailScrollArea, SCROLL_BOTTOM_PAD_PX, WorkAreaCombo,
                               center_combo_items, combo_stylesheet,
@@ -60,12 +61,10 @@ MONTH_GAP_ABOVE_LINE_PX = 8
 def split_lunar_date(text: str) -> Tuple[str, str]:
     """Split «تاسوعای حسینی [ ۹ محرم ]» into ("تاسوعای حسینی", "۹ محرم").
 
-    Every digit system is normalized to Persian here, at the one seam every
-    row's title goes through: the bundled store is normalized too, but a
-    downloaded or older copy can still carry Arabic-Indic or ASCII numerals,
-    and the viewer's one convention is Persian.
+    The text arrives from the parsed store, which normalizes every digit
+    system to Persian at its load seam (``holiday_io.parse_holidays``), so
+    both this window and the calendar's own tooltip read one convention.
     """
-    text = to_persian_digits(text)
     subs = [m.strip() for m in _LUNAR_RE.findall(text)]
     return _LUNAR_RE.sub("", text).strip(), " · ".join(subs)
 
@@ -519,9 +518,8 @@ class HolidayViewerWindow(BaseFramelessWindow):
         # there, so the PRINTED numbers take the hue through legible_on against
         # that fill while the white word on it stays crisp.
         accent = legible_on(palette["ACCENT_COLOR"], palette["INPUT_BG_COLOR"])
-        rlm = "\u200f"
         text = (f"<b style='color:{accent}'>{to_persian_digits(count)}</b> روز تعطیل در سال "
-                f"{to_persian_digits(year)}{rlm}")
+                f"{to_persian_digits(year)}{RLM}")
         if fridays:
             text += (f" &nbsp;|&nbsp; <b style='color:{accent}'>{to_persian_digits(fridays)}</b>"
                      f" مورد در جمعه")
