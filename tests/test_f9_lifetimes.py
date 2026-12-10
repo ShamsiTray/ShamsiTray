@@ -111,8 +111,8 @@ def test_a_tray_menu_rebuild_releases_what_it_replaced(tray, qtbot):
 
     current = tray.contextMenu()
     assert current is not first
-    assert len(current.actions()) == 21
-    assert len([a for a in current.actions() if isinstance(a, QWidgetAction)]) == 11
+    assert len(current.actions()) == 23
+    assert len([a for a in current.actions() if isinstance(a, QWidgetAction)]) == 12
     assert tray.findChildren(QWidgetAction) == []
     assert not isValid(first)  # the replaced menu died with its rows
 

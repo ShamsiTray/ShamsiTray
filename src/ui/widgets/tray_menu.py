@@ -63,6 +63,12 @@ def add_theme_gallery_action(tray, menu):
                     lambda: close_menu_then(tray, tray._open_theme_gallery))
 
 
+def add_help_action(tray, menu):
+    """The manual's tray door: same page as F1, reachable without the keys."""
+    add_menu_action(tray, menu, "راهنما",
+                    lambda: close_menu_then(tray, tray._open_help))
+
+
 def add_startup_action(tray, menu):
     if not sys.platform.startswith('win'):
         return
@@ -126,8 +132,10 @@ def add_auto_check_action(tray, menu):
 
 def build_tray_menu(tray):
     """Compose the tray context menu; row order and separators live here.
-    The reading order is deliberate - opener rows, then the settings block
-    with exit last - and pinned verbatim by test_app_controller."""
+    The reading order is deliberate - opener rows, then the settings block and
+    the update check, then the manual and exit last - and pinned verbatim by
+    test_app_controller. The manual sits beside Exit rather than in the opener
+    run: the top block is the tools, and a reference door is not one."""
     menu = TrayMenu()
     add_menu_action(tray, menu, "تبدیل تاریخ",
                     lambda: close_menu_then(tray, tray._open_date_converter))
@@ -153,6 +161,8 @@ def build_tray_menu(tray):
     menu.add_divider()
     add_menu_action(tray, menu, "بررسی بروزرسانی",
                     lambda: close_menu_then(tray, lambda: tray._check_for_updates(manual=True)))
+    menu.add_divider()
+    add_help_action(tray, menu)
     menu.add_divider()
     add_menu_action(tray, menu, "خروج", QApplication.quit)
     return menu
