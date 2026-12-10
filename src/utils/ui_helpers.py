@@ -15,7 +15,7 @@ from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QPainter, QPaint
 from PySide6.QtWidgets import (QAbstractItemView, QAbstractScrollArea,
                                QApplication, QComboBox,
                                QPushButton, QScrollArea, QStyle, QStyleOptionComboBox,
-                               QStylePainter)
+                               QStylePainter, QWidget)
 
 from config import APP_CONFIG
 from utils.date_utils import from_persian_digits
@@ -178,16 +178,18 @@ class FramelessDragMixin:
 
     Interactive children (buttons, inputs) consume their own mouse events, so a
     press on them never reaches these handlers and never starts a drag.
+    ``handle_drag_press`` takes ``respect_strip=False`` for a host that hands
+    the grab to an explicit handle instead (see ``FramelessDragForwarder``).
     """
 
     drag_strip_height: Optional[int] = None
     drag_bottom_keep_visible: Optional[int] = None
     _drag_position: Optional[QPoint] = None
 
-    def handle_drag_press(self, event) -> bool:
+    def handle_drag_press(self, event, *, respect_strip: bool = True) -> bool:
         if event.button() != Qt.MouseButton.LeftButton:
             return False
-        strip = self.drag_strip_height
+        strip = self.drag_strip_height if respect_strip else None
         if strip is not None and event.position().y() >= strip:
             return False
         self._drag_position = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
@@ -242,6 +244,54 @@ class FramelessDragMixin:
         if self.handle_drag_release(event):
             return
         super().mouseReleaseEvent(event)
+
+
+class FramelessDragForwarder:
+    """Hand a child surface's own mouse events to its window's drag handlers.
+
+    ``FramelessDragMixin`` grabs a window from a strip at its own top edge. A
+    surface whose content starts on that edge has no strip to spare - the
+    presses belong to the content - so the host turns the strip off
+    (``drag_strip_height = 0``) and this forwards the grab from the blank
+    patches that should still drag. The move, the clamp and the grab stay in
+    the mixin; only the entry point differs. A host that is mostly interactive
+    (the help window's section rail) narrows the grip in
+    ``_drag_press_is_grip`` and keeps its own presses everywhere else.
+    """
+
+    def _drag_host(self):
+        host = self.window()
+        return host if isinstance(host, FramelessDragMixin) else None
+
+    def _drag_press_is_grip(self, event) -> bool:
+        return True
+
+    def mousePressEvent(self, event):
+        host = self._drag_host()
+        if (self._drag_press_is_grip(event) and host is not None
+                and host.handle_drag_press(event, respect_strip=False)):
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        host = self._drag_host()
+        if host is not None and host.handle_drag_move(event):
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        host = self._drag_host()
+        if host is not None and host.handle_drag_release(event):
+            return
+        super().mouseReleaseEvent(event)
+
+
+class FramelessDragHandle(FramelessDragForwarder, QWidget):
+    """A blank patch of a frameless window that drags it - an explicit grip.
+
+    Laid across the blank areas a window must still be movable by once no top
+    strip can carry the drag (the help window's caption row beside its buttons).
+    """
 
 
 # The virtual-key codes of the mouse buttons the hover driver cross-checks

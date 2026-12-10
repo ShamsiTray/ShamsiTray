@@ -390,5 +390,6 @@ class Config:
         FA_BELL = '\uf0f3'  # the reminder card's header and the manager's bell
         FA_CALENDAR_DAY = '\uf073'  # the reminder row's jump-to-date glyph
         FA_CHEVRON_LEFT = '\uf053'  # the reminder pill's open-sub-page chevron
+        FA_MAGNIFYING_GLASS = '\uf002'  # the help window's search field
 
 APP_CONFIG = Config()

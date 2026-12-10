@@ -2405,10 +2405,10 @@ def _tray_menu_row_texts(menu):
 
 def test_tray_menu_rows_read_actions_before_settings(tray):
     """The menu reads top-to-bottom as one opener run - converter, distance,
-    events, holidays, themes - then the settings block with the auto-check
-    row still right above the manual check it complements, exit last. The
-    order is deliberate and pinned verbatim so a later edit cannot shuffle
-    it."""
+    events, holidays, themes - then the settings block with the auto-check row
+    still right above the manual check it complements, then the manual's own
+    door beside exit. The order is deliberate and pinned verbatim so a later
+    edit cannot shuffle it."""
     # The autostart row exists only where the app adds it (tray_menu.py gates
     # the Run key on Windows), so the verbatim pin carries the same gate.
     autostart_row = (["راه اندازی همراه با سیستم"]
@@ -2424,6 +2424,7 @@ def test_tray_menu_rows_read_actions_before_settings(tray):
         "صدای یادآوری",
         "بررسی خودکار بروزرسانی",
         "بررسی بروزرسانی",
+        "راهنما",
         "خروج",
     ]
 

@@ -19,8 +19,8 @@ from typing import TYPE_CHECKING, Dict, List, Optional
 from urllib.parse import urlparse
 
 import jdatetime
-from PySide6.QtCore import (QCoreApplication, QEventLoop, QRect, QTimer, QUrl,
-                            Qt)
+from PySide6.QtCore import (QCoreApplication, QEvent, QEventLoop, QRect, QTimer,
+                            QUrl, Qt)
 from PySide6.QtGui import QCursor, QDesktopServices, QIcon
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
@@ -45,6 +45,7 @@ from ui.windows.calendar_window import PersianCalendarWidget
 from ui.windows.converter_window import DateConverterWindow
 from ui.windows.date_distance_window import DateDistanceWindow
 from ui.windows.event_manager_window import EventManagerWindow
+from ui.windows.help_window import HelpWindow
 from ui.windows.holiday_viewer_window import HolidayViewerWindow
 from ui.windows.theme_gallery_window import ThemeGalleryWindow
 from ui.widgets.reminder_card import ReminderCard
@@ -301,6 +302,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         self.event_manager_window: Optional[EventManagerWindow] = None
         self.holiday_viewer_window: Optional[HolidayViewerWindow] = None
         self.tutorial_window: Optional["TutorialWindow"] = None
+        self.help_window: Optional[HelpWindow] = None
         self.theme_gallery_window: Optional[ThemeGalleryWindow] = None
         # Built lazily on the first evaluate that has rows; declared here so
         # _apply_theme (which re-styles it when visible) can run before the
@@ -335,6 +337,15 @@ class SystemTrayIcon(QSystemTrayIcon):
         # The card's ordering under the popup ends with it: the popup leaving
         # is what raises the card back over whatever it left on top.
         self.calendar_widget.popup_hidden.connect(self._on_calendar_popup_hidden)
+
+        # F1 works from anywhere in the app - the popup, a tool window, the
+        # manager's editor - and from a cold start, before the popup has ever
+        # been shown. A QShortcut cannot do that: one parented to a widget
+        # whose window has never been shown is not in Qt's shortcut map yet,
+        # and the calendar is a popup that arrives on the first tray click.
+        # So the key is watched on the application instead. F1 is unbound in
+        # every field, so nothing is taken from a control that owns it.
+        QApplication.instance().installEventFilter(self)
 
         # A static singleShot holds the bound method - and with it the whole
         # controller - until it fires, so a controller with no other references
@@ -451,7 +462,8 @@ class SystemTrayIcon(QSystemTrayIcon):
             self.calendar_widget.update_styles()
         for window in (self.converter_window, self.distance_window,
                        self.event_manager_window, self.theme_gallery_window,
-                       self.holiday_viewer_window, self.tutorial_window):
+                       self.holiday_viewer_window, self.help_window,
+                       self.tutorial_window):
             if window and window.isVisible():
                 window.update_styles()
         if self.reminder_card is not None:
@@ -2525,3 +2537,23 @@ class SystemTrayIcon(QSystemTrayIcon):
     def _open_holiday_viewer(self):
         self._show_or_raise("holiday_viewer_window",
                             lambda: HolidayViewerWindow(self.holidays_cache))
+
+    def _open_help(self):
+        self._show_or_raise("help_window", HelpWindow)
+
+    def eventFilter(self, obj, event):
+        """The app-wide F1 door (see ``__init__`` for why it is a filter and
+        not a QShortcut).
+
+        A modal ask is exempt: the help window is not its child, so a card
+        someone is still answering would block the manual behind it and read
+        as a frozen window.
+        """
+        if (event.type() == QEvent.Type.KeyPress
+                and event.key() == Qt.Key.Key_F1
+                and event.modifiers() == Qt.KeyboardModifier.NoModifier
+                and QApplication.activeModalWidget() is None):
+            self._open_help()
+            event.accept()
+            return True
+        return super().eventFilter(obj, event)
