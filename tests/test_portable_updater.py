@@ -197,15 +197,17 @@ class Harness:
             pc.signal_update_ready(token)
         return self._proc
 
-    def patch_rename_to_fail_on(self, failing_calls):
-        """Real os.rename, injecting OSError at the given call numbers."""
+    def patch_rename_to_fail_on(self, failing_calls, error=None):
+        """Real os.rename, injecting ``error`` (or a plain OSError) at the
+        given call numbers."""
         real = os.rename
         calls = []
 
         def fake(src, dst):
             calls.append((src, dst))
             if len(calls) in failing_calls:
-                raise OSError(f"injected rename failure #{len(calls)}")
+                raise (error if error is not None
+                       else OSError(f"injected rename failure #{len(calls)}"))
             real(src, dst)
 
         self._rename_calls = calls
@@ -540,10 +542,15 @@ def test_a_failed_first_rename_removes_the_staging_tree(staged):
 
 # --- swap failures: every forward step reverses --------------------------------
 
-@pytest.mark.parametrize("failing_call", [1, 2, 3],
+@pytest.mark.parametrize("failing_call,verdict",
+                         [(1, "not applied"), (2, "back in place"),
+                          (3, "back in place")],
                          ids=["retire", "lift", "data"])
 def test_a_failure_in_any_rename_step_restores_the_previous_version(
-        staged, failing_call):
+        staged, failing_call, verdict):
+    """Every forward step reverses. The FIRST one has nothing to reverse, so
+    the report says the update was not applied instead of claiming a swap was
+    undone - the folder was simply never touched."""
     before = staged.snapshot()
     staged.patch_rename_to_fail_on({failing_call})
 
@@ -552,7 +559,80 @@ def test_a_failure_in_any_rename_step_restores_the_previous_version(
     assert rc == um.FAILED_RESTORED_EXIT
     assert staged.snapshot() == before, "the original tree must be intact"
     assert staged.read_back_record()["state"] == "failed"
-    assert "back in place" in staged.box_text()
+    assert verdict in staged.box_text()
+    if failing_call == 1:
+        assert "Nothing was moved" in staged.box_text()
+        assert "reversed" not in staged.box_text()
+
+
+@pytest.mark.parametrize("failing_call", [1, 2, 3],
+                         ids=["retire", "lift", "data"])
+def test_a_failed_run_leaves_no_staging_tree(staged, failing_call):
+    """The extracted tree (the whole bundle) never outlives a failed apply:
+    the next attempt re-extracts from the zip anyway, and a leftover sat on
+    the user's disk until then."""
+    staged.patch_rename_to_fail_on({failing_call})
+
+    assert staged.run() == um.FAILED_RESTORED_EXIT
+
+    assert not staged.stage_path().exists(), "the staging tree must not linger"
+
+
+def test_a_held_folder_is_reported_as_in_use(staged):
+    """A folder another program holds (Windows' sharing violation) is the
+    ordinary cause, and the report names it plainly: the raw WinError text
+    stays in the log, the user reads what to close."""
+    error = PermissionError(
+        13, "The process cannot access the file because it is being used by "
+            "another process")
+    error.winerror = 32
+    staged.patch_rename_to_fail_on({1}, error=error)
+
+    assert staged.run() == um.FAILED_RESTORED_EXIT
+
+    text = staged.box_text()
+    assert "another program is using it" in text
+    assert "Close any window" in text
+    assert "WinError" not in text
+    assert "Nothing was moved" in text
+    assert not staged.stage_path().exists()
+
+
+def test_access_denied_is_not_reported_as_a_folder_in_use(staged):
+    """A permissions refusal (ERROR_ACCESS_DENIED) is a different problem:
+    telling the user another program holds the folder would send them closing
+    windows that were never the cause."""
+    error = PermissionError(13, "Access is denied")
+    error.winerror = 5
+    staged.patch_rename_to_fail_on({1}, error=error)
+
+    assert staged.run() == um.FAILED_RESTORED_EXIT
+
+    text = staged.box_text()
+    assert "another program is using it" not in text
+    assert "Close any window" not in text
+    assert "Access is denied" in text  # the technical cause still names itself
+
+
+def test_a_mid_swap_sharing_failure_still_reverses_and_cleans_up(staged):
+    """The reported shape when the hold bites on a later move: the app folder
+    already retired to the backup, then the lift is refused. The previous
+    version comes back, the staging tree does not survive, and the report
+    names the holder instead of a raw WinError."""
+    error = PermissionError(13, "in use")
+    error.winerror = 32
+    before = staged.snapshot()
+    staged.patch_rename_to_fail_on({2}, error=error)
+
+    assert staged.run() == um.FAILED_RESTORED_EXIT
+
+    text = staged.box_text()
+    assert "another program is using it" in text
+    assert "back in place" in text
+    assert "WinError" not in text
+    assert staged.snapshot() == before
+    assert not staged.stage_path().exists()
+    assert not staged.backup_path().exists()
 
 
 def test_rollback_failure_names_the_manual_recovery(staged):
