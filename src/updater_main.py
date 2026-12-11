@@ -71,10 +71,19 @@ _BACKUP_SUFFIX = ".old"
 
 # The old process holds its exe image open; renames wait instead of failing on
 # the last-moment teardown lag. Each wait is bounded - a wedged app refuses the
-# run rather than hanging the updater.
+# run rather than hanging the updater. The window is ~3 s because the holder is
+# usually not the app at all (a shell window sitting in the folder, an antivirus
+# scan of the freshly extracted tree) and the run is detached, so patience
+# costs nobody anything a visible wait would.
 PARENT_EXIT_TIMEOUT_MS = 30_000
-_RENAME_ATTEMPTS = 3
-_RENAME_RETRY_DELAY_S = 0.2
+_RENAME_ATTEMPTS = 12
+_RENAME_RETRY_DELAY_S = 0.25
+# ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION: the folder is held open.
+_SHARING_WINERRORS = (32, 33)
+# What a held folder reads as, and what to do about it. The raw OSError text
+# (with its WinError number) stays in the log: it told a user nothing.
+_IN_USE_ADVICE = ("Close any window, editor or antivirus scan that is using "
+                  "that folder, then check for updates again.")
 
 # A relaunched tray app is proven when it is still alive this long after
 # Popen. Any exit within the window is a failed boot and rolls back - the
@@ -557,6 +566,31 @@ def _rename(src: Path, dst: Path) -> None:
             time.sleep(_RENAME_RETRY_DELAY_S)
 
 
+def _is_sharing_violation(error: BaseException) -> bool:
+    """True when Windows refused the move because something holds the folder.
+
+    os.rename reports a held directory as PermissionError with winerror 32
+    (ERROR_SHARING_VIOLATION), while the errno-13 shape carries no winerror at
+    all - the same pair the boot heal's liveness probe documents. A winerror
+    that IS present decides on its own: access denied (5) is a permissions
+    problem, and reporting it as "another program is using the folder" would
+    send the user closing windows that were never the cause. The cause chain is
+    walked because _swap_forward re-raises each step inside its own named
+    OSError.
+    """
+    seen = set()
+    current: Optional[BaseException] = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        winerror = getattr(current, "winerror", None)
+        if winerror is not None:
+            return winerror in _SHARING_WINERRORS
+        if isinstance(current, PermissionError):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def _swap_forward(app_dir: Path, staging: Path, backup: Path,
                   state: _SwapState) -> None:
     """The transactional forward walk; each step names itself in its error.
@@ -589,7 +623,8 @@ def _swap_forward(app_dir: Path, staging: Path, backup: Path,
 
 
 def _rollback(swapping: _SwapState, backup: Path,
-              app_dir: Path, cause: str) -> Tuple[int, str]:
+              app_dir: Path, cause: str,
+              sharing: bool = False) -> Tuple[int, str]:
     """Reverse every completed forward step; report the manual recovery when
     even the reversal fails.
 
@@ -597,7 +632,15 @@ def _rollback(swapping: _SwapState, backup: Path,
     rollback may delete that tree or rename the backup back only once Data
     is safely back under the backup: removing the live tree while the store
     still sits inside it would delete the user's data.
+
+    The report has to be truthful about how far the run got: a failure on the
+    FIRST move leaves the folder exactly as it was, and telling the user the
+    swap was "reversed" (or that the previous version is "back in place") for
+    a run that moved nothing made a folder-in-use problem read as a failed
+    swap. The technical cause keeps its place in the log either way.
     """
+    touched = (swapping.moved_old or swapping.moved_new
+               or swapping.moved_data)
     problems: List[str] = []
     data_evacuated = True
     if swapping.moved_new and (app_dir / pc.PORTABLE_DATA_DIR_NAME).exists():
@@ -651,11 +694,30 @@ def _rollback(swapping: _SwapState, backup: Path,
         _log("ROLLBACK FAILED:\n    " + "\n    ".join(reason))
         return FAILED_UNRESTORED_EXIT, "\n\n".join(reason)
 
+    if not touched:
+        # Nothing was ever moved, so there is nothing to restore: the folder is
+        # untouched and the report says exactly that.
+        _log(f"nothing had been moved - the update was not applied: {cause}")
+        reason = (f"The update was not applied: {_failure_phrase(cause, sharing)}."
+                  f"\n\nNothing was moved - {app_dir} is exactly as it was, and "
+                  f"your current version still runs.")
+        if sharing:
+            reason += "\n\n" + _IN_USE_ADVICE
+        return FAILED_RESTORED_EXIT, reason
+
     _log(f"reversed the swap after a failure: {cause}")
     return FAILED_RESTORED_EXIT, (
-        f"The update failed: {cause}\n\n"
+        f"The update failed: {_failure_phrase(cause, sharing)}\n\n"
         f"The previous version is back in place and ShamsiTray was not "
-        f"changed. Check for updates again later.")
+        f"changed. {_IN_USE_ADVICE if sharing else 'Check for updates again later.'}")
+
+
+def _failure_phrase(cause: str, sharing: bool) -> str:
+    """How the report names the cause; a held folder reads as itself."""
+    if sharing:
+        return ("Windows refused to move the app folder - another program is "
+                "using it")
+    return cause
 
 
 # --- postconditions and launch ------------------------------------------------
@@ -863,15 +925,29 @@ def _apply_update(app_dir: Path, record: dict, record_path: Path,
             "updates again")
 
     swapping = _SwapState()
+
+    def fail(code: int, reason: str) -> Tuple[int, str]:
+        """Every post-staging failure: the staged tree never outlives the run.
+
+        A refused swap used to leave the extracted tree (the whole bundle,
+        ~115 MB) sitting beside the app folder until some later attempt wiped
+        it. Nothing needs it - the zip is the source of truth and the next
+        attempt re-extracts - so a failed run cleans up after itself. Best
+        effort: the report must never be masked by a cleanup error.
+        """
+        if staging.exists():
+            _rmtree_best_effort(staging)
+            if staging.exists():
+                _log(f"could not remove the staging tree {staging}")
+        _write_record(record_path, record, "failed")
+        return code, reason
+
     try:
         _swap_forward(app_dir, staging, backup, swapping)
     except OSError as e:
-        code, reason = _rollback(swapping, backup, app_dir, str(e))
-        # A failure before the staged tree moved into place leaves it beside
-        # the app folder; remove this attempt's staging tree only.
-        _rmtree_best_effort(staging)
-        _write_record(record_path, record, "failed")
-        return code, reason
+        code, reason = _rollback(swapping, backup, app_dir, str(e),
+                                 sharing=_is_sharing_violation(e))
+        return fail(code, reason)
 
     post_failure = _postconditions(app_dir, record, had_data, had_settings)
     if post_failure is not None:
@@ -879,8 +955,7 @@ def _apply_update(app_dir: Path, record: dict, record_path: Path,
         code, reason = _rollback(swapping, backup, app_dir,
                                  f"the swapped-in tree failed its own checks "
                                  f"({post_failure})")
-        _write_record(record_path, record, "failed")
-        return code, reason
+        return fail(code, reason)
 
     # The staged tree is proven and live: drop the staging sentinel so the
     # published app folder carries no updater bookkeeping.
@@ -891,8 +966,7 @@ def _apply_update(app_dir: Path, record: dict, record_path: Path,
     if launch_failure is not None:
         code, reason = _rollback(swapping, backup, app_dir,
                                  launch_failure)
-        _write_record(record_path, record, "failed")
-        return code, reason
+        return fail(code, reason)
     try:
         boot_failure = _launch_confirmed(proc, token)
     except (_UnconfirmedContention, _UnconfirmedLaunch) as e:
@@ -907,8 +981,7 @@ def _apply_update(app_dir: Path, record: dict, record_path: Path,
         _log(boot_failure)
         code, reason = _rollback(swapping, backup, app_dir,
                                  boot_failure)
-        _write_record(record_path, record, "failed")
-        return code, reason
+        return fail(code, reason)
 
     return _finish_success(app_dir, record)
 
