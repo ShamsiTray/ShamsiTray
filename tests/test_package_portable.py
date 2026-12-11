@@ -16,7 +16,6 @@ import sys
 import unicodedata
 import zipfile
 from pathlib import Path, PurePosixPath
-from types import SimpleNamespace
 
 import pytest
 
@@ -360,6 +359,129 @@ def test_a_locked_packaging_tree_refuses_the_refresh(tmp_path, monkeypatch):
         pkg.refresh_packaging_tree(source, target)
 
 
+def test_a_freeze_that_is_the_packaging_folder_is_left_alone(tmp_path):
+    """The GUI's own output can already BE the packaging folder; wiping it to
+    copy it onto itself would destroy the only tree both flavors need."""
+    target = tmp_path / "output" / "ShamsiTray"
+    target.mkdir(parents=True)
+    (target / pc.APP_EXE_NAME).write_bytes(b"app-exe")
+    (target / "keep.dll").write_bytes(b"keep")
+
+    pkg.refresh_packaging_tree(target, target)
+
+    assert (target / pc.APP_EXE_NAME).is_file()
+    assert (target / "keep.dll").is_file()
+
+
+# --- the freeze is found, not hand-placed -----------------------------------------
+
+def test_the_freeze_is_found_where_the_gui_wrote_it(tmp_path):
+    """A GUI freeze writes its output next to wherever it was started, so
+    the documented dist/<stem> is not the only place a real tree lands. No
+    candidate carries the tray exe except the GUI's output folder here."""
+    source = tmp_path / "dist" / "ShamsiTray"        # absent: CLI never ran
+    gui_output = tmp_path / "output" / "ShamsiTray"
+    (gui_output / "PySide6").mkdir(parents=True)
+    (gui_output / pc.APP_EXE_NAME).write_bytes(b"app-exe")
+
+    assert pkg.resolve_freeze_tree(source=source) == gui_output
+
+
+def test_a_workpath_is_never_mistaken_for_a_freeze(tmp_path):
+    """PyInstaller's analysis folder shares the tree's name; only a folder
+    carrying the tray exe is a freeze."""
+    source = tmp_path / "dist" / "ShamsiTray"
+    (tmp_path / "build" / "ShamsiTray" / "localpycs").mkdir(parents=True)
+    found = tmp_path / "output" / "ShamsiTray"
+    found.mkdir(parents=True)
+    (found / pc.APP_EXE_NAME).write_bytes(b"app-exe")
+
+    assert pkg.resolve_freeze_tree(source=source) == found
+
+
+def test_no_freeze_anywhere_names_every_place_it_looked(tmp_path):
+    source = tmp_path / "dist" / "ShamsiTray"
+
+    with pytest.raises(pkg.PackagingError) as refused:
+        pkg.resolve_freeze_tree(source=source)
+
+    message = str(refused.value)
+    assert "freeze the app first" in message
+    # Each candidate is spelled out, so the user can see where a tree of
+    # their own would have been picked up - and --freeze is named as the way
+    # out for a tree somewhere else.
+    for candidate in pkg.freeze_candidates(source):
+        assert str(candidate) in message
+    assert "--freeze" in message
+
+
+def test_an_explicit_freeze_wins_over_the_discovery(tmp_path):
+    named = tmp_path / "somewhere" / "ShamsiTray"
+    (named / "PySide6").mkdir(parents=True)
+    (named / pc.APP_EXE_NAME).write_bytes(b"app-exe")
+    target = tmp_path / "output" / "ShamsiTray"
+    target.mkdir(parents=True)
+
+    assert pkg.sync_packaging_tree(target, freeze=named) == named
+
+    assert (target / pc.APP_EXE_NAME).is_file()
+
+
+def test_the_sync_refreshes_the_default_folder_from_the_discovered_freeze(
+        tmp_path, monkeypatch):
+    source = make_dist(tmp_path)
+    target = tmp_path / "output" / "ShamsiTray"
+    target.mkdir(parents=True)
+    (target / "stale.dll").write_bytes(b"old")
+    monkeypatch.setattr(pkg, "DEFAULT_PACKAGING_DIR", target)
+    monkeypatch.setattr(pkg, "FROZEN_APP_TREE", source)
+
+    assert pkg.sync_packaging_tree(target) == source
+
+    assert (target / pc.APP_EXE_NAME).is_file()
+    assert not (target / "stale.dll").exists()
+
+
+def test_the_sync_skips_a_non_default_folder_and_the_refresh_switch(
+        tmp_path, monkeypatch):
+    source = make_dist(tmp_path)
+    target = tmp_path / "elsewhere" / "ShamsiTray"
+    target.mkdir(parents=True)
+    monkeypatch.setattr(pkg, "DEFAULT_PACKAGING_DIR",
+                        tmp_path / "output" / "ShamsiTray")
+    monkeypatch.setattr(pkg, "FROZEN_APP_TREE", source)
+
+    # An explicit --dist is used as it is, and --no-refresh means the same.
+    assert pkg.sync_packaging_tree(target) is None
+    assert pkg.sync_packaging_tree(
+        tmp_path / "output" / "ShamsiTray", refresh=False) is None
+    assert not (target / pc.APP_EXE_NAME).exists()
+
+
+def test_the_portable_release_needs_no_dist_folder(tmp_path, monkeypatch,
+                                                   capsys):
+    """The end-to-end shape of the fix: a freeze sitting exactly where the
+    GUI wrote it (the packaging folder) packages with no dist/ folder, no
+    copy, and no --freeze."""
+    monkeypatch.setattr(pkg, "FROZEN_APP_TREE", tmp_path / "dist" / "ShamsiTray")
+    packaging = tmp_path / "output" / "ShamsiTray"
+    monkeypatch.setattr(pkg, "DEFAULT_PACKAGING_DIR", packaging)
+    gui_freeze = make_dist(tmp_path)                 # = dist/ShamsiTray
+    shutil.move(str(gui_freeze), str(packaging))
+    shutil.rmtree(tmp_path / "dist")
+
+    assert pkg.resolve_freeze_tree() == packaging
+    assert pkg.sync_packaging_tree(packaging) == packaging
+
+    zip_path, digest = pkg.package_portable(
+        packaging, make_updater(tmp_path), tmp_path / "out", ZIP_VERSION)
+    with zipfile.ZipFile(zip_path) as zf:
+        assert pc.MANIFEST_NAME in zf.namelist()
+        assert pc.PORTABLE_MARKER_FILE in zf.namelist()
+    assert digest == pc.sha256_file(zip_path)
+    assert not (packaging / pc.PORTABLE_MARKER_FILE).exists()
+
+
 # --- the one gate, both flows -------------------------------------------------------
 
 def test_the_gate_runs_purity_before_the_shape_gates(tmp_path):
@@ -454,9 +576,9 @@ def test_the_installer_wrapper_accepts_an_explicit_iscc_path(
 
     def fake_run(cmd, **kwargs):
         invoked["cmd"] = cmd
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return pkg.build_progress.CommandResult(returncode=0, tail="")
 
-    monkeypatch.setattr(bi.subprocess, "run", fake_run)
+    monkeypatch.setattr(bi.build_progress, "run_streaming", fake_run)
 
     assert bi.main(["--iscc", str(fake_iscc)]) == 0
     assert invoked["cmd"][0] == str(fake_iscc)
@@ -484,7 +606,7 @@ def test_the_installer_wrapper_refuses_to_compile_a_custom_dist(
     def no_compile(*args, **kwargs):
         pytest.fail("ISCC must not run for a custom --dist")
 
-    monkeypatch.setattr(bi.subprocess, "run", no_compile)
+    monkeypatch.setattr(bi.build_progress, "run_streaming", no_compile)
 
     assert bi.main(["--dist", str(custom), "--no-refresh",
                     "--iscc", str(fake_iscc)]) == 1

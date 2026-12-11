@@ -88,6 +88,14 @@
   {
    "optionDest": "pathex",
    "value": "src"
+  },
+  {
+   "optionDest": "excludes",
+   "value": "greenlet"
+  },
+  {
+   "optionDest": "excludes",
+   "value": "PyQt6"
   }
  ],
  "nonPyinstallerOptions": {
