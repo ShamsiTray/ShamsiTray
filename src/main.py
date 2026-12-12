@@ -18,11 +18,13 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 from config import APP_CONFIG
 from portable_common import (ALREADY_RUNNING_EXIT, HANDOFF_FAILED_EXIT,
                              PORTABLE_DATA_DIR_NAME, UPDATE_READY_TOKEN_ENV,
-                             await_update_ready, heal_interrupted_update,
-                             live_update_owner, record_boot_failure,
-                             relaunch_app, signal_update_ready,
+                             await_update_ready, clean_superseded_backup,
+                             heal_interrupted_update, live_update_owner,
+                             record_boot_failure, relaunch_app,
+                             signal_update_ready, take_update_announcement,
                              update_scratch_dirs, valid_update_token)
 from utils.asset_loader import verify_assets, load_fonts
+from utils.date_utils import to_persian_digits
 from utils.json_settings import JsonSettings
 from utils.logger import install_qt_message_handler, setup_logging
 from utils.settings_migration import migrate_from_registry
@@ -520,6 +522,30 @@ def main():
             logger.warning("Could not signal updater readiness.")
     for title, message, kwargs in pending_notices:
         ConfirmDialog.notify(None, title, message, **kwargs)
+
+    # A portable update's own boot. The handoff note was written before the
+    # previous copy quit, and only a boot already running the note's target
+    # version may announce it - that IS the swap's proof. The retired backup
+    # tree goes in the same breath: its rollback window was one good boot,
+    # and a stray .old makes the next update refuse to run. Both are silent
+    # in the ordinary case (no note, no backup) and both run after the tray
+    # is up, because a boot that cannot show it owes the user the previous
+    # tree they can still run.
+    if APP_CONFIG.IS_PORTABLE_BUILD and APP_CONFIG.APP_DIR:
+        announced = take_update_announcement(APP_CONFIG.APP_DIR,
+                                             APP_CONFIG.APP_VERSION)
+        if announced:
+            logger.info("portable boot: the update to %s is live.", announced)
+            ConfirmDialog.notify(
+                None, "بروزرسانی",
+                f"برنامه با موفقیت به نسخه {to_persian_digits(announced)} بروزرسانی شد.",
+                glyph=APP_CONFIG.FAS.FA_SQUARE_CHECK_SOLID)
+        # A restore notice points the user at the same backup folder, so the
+        # cleanup waits for a boot that owes no such sentence.
+        if not (heal is not None and (heal.data_restored or heal.data_error)):
+            if clean_superseded_backup(APP_CONFIG.APP_DIR,
+                                       APP_CONFIG.APP_VERSION):
+                logger.info("portable boot: removed the retired backup tree.")
 
     if not settings.value(APP_CONFIG.TUTORIAL_SHOWN_SETTING_KEY, False, type=bool):
         logger.info("First run detected: Showing tutorial window")

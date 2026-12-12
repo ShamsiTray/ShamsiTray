@@ -714,17 +714,19 @@ def test_update_downloaded_portable_stages_and_quits_after_launch(
                         staticmethod(lambda *a, **k: True))
     monkeypatch.setattr(controller_module.portable_update,
                         "stage_and_launch",
-                        lambda app_dir, zip_path, version, sha256: order.append(
+                        lambda app_dir, zip_path, version, sha256, from_version: order.append(
                             ("stage", str(app_dir), str(zip_path), version,
-                             sha256)))
+                             sha256, from_version)))
     monkeypatch.setattr(controller_module.QApplication, "quit",
                         staticmethod(lambda: order.append("quit")))
     tray._on_update_downloaded(
         r"C:\Downloads\ShamsiTrayPortable-9.9.9.zip", "9.9.9", "ab" * 32)
 
+    # The note the update confirmation is built from needs BOTH ends: the
+    # running version is what tells the next boot the swap ran.
     assert order == [("stage", r"D:\ShamsiTrayPortable",
                       r"C:\Downloads\ShamsiTrayPortable-9.9.9.zip", "9.9.9.0",
-                      "ab" * 32),
+                      "ab" * 32, APP_CONFIG.APP_VERSION),
                      "quit"]
 
 
@@ -739,7 +741,7 @@ def test_update_downloaded_portable_keeps_release_label_for_ask(
         staticmethod(lambda *a, **k: asked.append(a) or True))
     monkeypatch.setattr(
         controller_module.portable_update, "stage_and_launch",
-        lambda app_dir, zip_path, version, sha256: staged.append(version))
+        lambda app_dir, zip_path, version, sha256, from_version: staged.append(version))
     monkeypatch.setattr(controller_module.QApplication, "quit",
                         staticmethod(lambda: None))
 
@@ -761,7 +763,7 @@ def test_update_downloaded_portable_derives_numeric_target_from_suffixed_label(
         staticmethod(lambda *a, **k: asked.append(a) or True))
     monkeypatch.setattr(
         controller_module.portable_update, "stage_and_launch",
-        lambda app_dir, zip_path, version, sha256: staged.append(version))
+        lambda app_dir, zip_path, version, sha256, from_version: staged.append(version))
     monkeypatch.setattr(controller_module.QApplication, "quit",
                         staticmethod(lambda: None))
 

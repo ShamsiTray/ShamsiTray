@@ -1063,7 +1063,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         try:
             portable_update.stage_and_launch(
                 Path(APP_CONFIG.APP_DIR), Path(zip_path), target_version,
-                expected_sha256)
+                expected_sha256, APP_CONFIG.APP_VERSION)
         except portable_update.PortableApplyError as e:
             # The log keeps the technical fact (paths, errno text); the user
             # hears only the Persian sentence the module owns.

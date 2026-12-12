@@ -17,6 +17,8 @@ import hashlib
 import json
 import logging
 import os
+import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -1421,6 +1423,159 @@ def _clear_recorded_temp(record_path: Path, app_dir: Path) -> bool:
         return False
     try:
         temp_path.unlink()
+        return True
+    except OSError:
+        return False
+
+# --- the update handoff note --------------------------------------------------
+
+# The app notes an intended update in Data just before it quits, and the next
+# boot reads it. The updater reports refusals and failures and says nothing on
+# success, so a swap that worked read exactly like a swap that never happened;
+# only the new build's own boot can prove the target version is what now runs.
+LAST_UPDATE_FILE = "last_update.json"
+
+# How long a note naming a version OTHER than this boot's is trusted: an
+# updater that failed leaves its note behind, and an hour is far past the
+# updater's worst honest run (its liveness cap is 3 minutes, the pid wait 30
+# seconds). Past that, the note is stale and removed silently.
+LAST_UPDATE_STALE_S = 3600.0
+
+
+def record_update_handoff(app_dir, from_version: str, to_version: str) -> None:
+    """Note the intended update for the next boot to confirm.
+
+    Raises OSError so the stager decides the severity: the app-side staging
+    writes this best-effort (a confirmation nobody can report is worth less
+    than refusing a good update).
+    """
+    path = Path(app_dir) / PORTABLE_DATA_DIR_NAME / LAST_UPDATE_FILE
+    body = {"from": str(from_version), "to": str(to_version), "at": time.time()}
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(body, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def update_handoff_path(app_dir) -> Path:
+    """The note's exact path (the stager removes it when a refusal follows)."""
+    return Path(app_dir) / PORTABLE_DATA_DIR_NAME / LAST_UPDATE_FILE
+
+
+def take_update_announcement(app_dir, running_version: str,
+                             now: Optional[float] = None) -> Optional[str]:
+    """Consume the handoff note; return the version to announce, or None.
+
+    Announced only when THIS process already runs the target version - that is
+    the proof the swap landed and the app was relaunched from the new tree.
+    Every other verdict removes the file silently: a boot at the source
+    version means the update did not land (the updater's own dialog already
+    said why) and a version that is neither end means the note is stale. The
+    one note kept is a young one still at the source version: the updater may
+    be staging behind this boot, and a boot that outlived it must not consume
+    the confirmation the relaunch is about to earn.
+    """
+    path = update_handoff_path(app_dir)
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        # Unreadable, but it WAS read: a torn note can never become usable.
+        _remove_quiet(path)
+        return None
+    if not isinstance(body, dict):
+        _remove_quiet(path)
+        return None
+    stated = body.get("to")
+    target = normalize_version(stated)
+    running = normalize_version(running_version)
+    source = normalize_version(body.get("from"))
+    if target is not None and running is not None and target == running:
+        _remove_quiet(path)
+        return str(stated) if stated is not None else target
+    if source is not None and running is not None and source == running:
+        try:
+            age = (now if now is not None else time.time()) - float(body.get("at"))
+        except (TypeError, ValueError):
+            age = LAST_UPDATE_STALE_S + 1.0
+        if 0.0 <= age < LAST_UPDATE_STALE_S:
+            return None
+    _remove_quiet(path)
+    return None
+
+
+def _remove_quiet(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        # A note left behind is consumed by a later boot or overwritten by the
+        # next handoff; it never changes a verdict.
+        _log.debug("could not remove %s", path)
+
+
+# --- the superseded backup ----------------------------------------------------
+
+def clean_superseded_backup(app_dir, running_version: str) -> bool:
+    """Delete the retired tree(s) a completed update left beside the app.
+
+    The backup is a complete runnable copy (~115 MB of program files; its Data
+    rides the live folder), and a stray one is not merely clutter: the
+    updater treats any `.old` as "a previous run failed harder than it
+    recovered" and refuses the next update. One successful boot is the whole
+    rollback window, so after it the backup goes.
+
+    Deliberately narrow - the marker is re-checked (a dev checkout or an
+    installed copy can never delete into), a pending record means a swap is in
+    flight, and a backup whose exe reports THIS version is the live tree's own
+    duplicate and is left alone. The `.old` chain is walked because running a
+    backup by hand produces `.old.old`.
+    """
+    app_dir = Path(app_dir)
+    if not (app_dir / PORTABLE_MARKER_FILE).is_file():
+        return False
+    if (app_dir / PORTABLE_DATA_DIR_NAME / PENDING_UPDATE_FILE).is_file():
+        return False
+    running = normalize_version(running_version)
+    removed = False
+    for backup in _backup_chain(app_dir):
+        version = read_file_version(backup / APP_EXE_NAME)
+        normalized = (normalize_version(".".join(str(part) for part in version))
+                      if version is not None else None)
+        if running is not None and normalized == running:
+            continue
+        if _rmtree_quiet(backup):
+            removed = True
+    return removed
+
+
+def _backup_chain(app_dir: Path) -> List[Path]:
+    """Every `.old` sibling of this folder, shallowest first."""
+    parent, name = app_dir.parent, app_dir.name
+    chain: List[Path] = []
+    suffix = BACKUP_SUFFIX
+    while len(chain) < 8:
+        candidate = parent / f"{name}{suffix}"
+        if not candidate.is_dir():
+            break
+        chain.append(candidate)
+        suffix += BACKUP_SUFFIX
+    return chain
+
+
+def _rmtree_quiet(path: Path) -> bool:
+    """Remove a tree, tolerating the bundle's read-only files (the manifest)."""
+
+    def force(func, target, _exc):
+        try:
+            os.chmod(target, stat.S_IWRITE)
+            func(target)
+        except OSError:
+            pass
+
+    try:
+        shutil.rmtree(path, onexc=force)
         return True
     except OSError:
         return False

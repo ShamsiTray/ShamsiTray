@@ -91,6 +91,63 @@ def test_happy_path_stages_record_copies_updater_and_launches(tree, monkeypatch)
     }
 
 
+def test_staging_notes_the_update_for_the_next_boot(tree, monkeypatch):
+    """The updater is silent on success, so the app leaves a note naming the
+    swap's two ends: only the new build's own boot can prove the target
+    version is what now runs, and that boot turns the note into a notice."""
+    app_dir, zip_path, _temp_copy = tree
+    monkeypatch.setattr(portable_update, "_launch", lambda argv: None)
+
+    portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1",
+                                     pc.sha256_file(zip_path),
+                                     from_version="1.4.3")
+
+    note = json.loads(pc.update_handoff_path(app_dir).read_text(encoding="utf-8"))
+    assert note["from"] == "1.4.3" and note["to"] == "2.0.0.1"
+    assert isinstance(note["at"], (int, float))
+    assert pc.take_update_announcement(app_dir, "2.0.0.1") == "2.0.0.1"
+
+
+def test_a_launch_refusal_removes_the_handoff_note(tree, monkeypatch):
+    """The note must never outlive a refused launch: the next boot would find
+    a swap note for an update that was never staged."""
+    app_dir, zip_path, _temp_copy = tree
+
+    def boom(argv):
+        raise OSError("spawn refused")
+
+    monkeypatch.setattr(portable_update, "_launch", boom)
+
+    with pytest.raises(portable_update.PortableApplyError, match="launch"):
+        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1",
+                                         pc.sha256_file(zip_path),
+                                         from_version="1.4.3")
+
+    assert not pc.update_handoff_path(app_dir).exists()
+
+
+def test_an_unwritable_handoff_note_never_refuses_the_update(tree, monkeypatch):
+    """The confirmation is a nicety; the update is the job. A note that cannot
+    be written costs a silent success, never a refused swap."""
+    app_dir, zip_path, _temp_copy = tree
+    launched = []
+    monkeypatch.setattr(portable_update, "_launch",
+                        lambda argv: launched.append(argv))
+
+    def boom(app_dir, from_version, to_version):
+        raise OSError("read-only data dir")
+
+    monkeypatch.setattr(pc, "record_update_handoff", boom)
+
+    portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1",
+                                     pc.sha256_file(zip_path),
+                                     from_version="1.4.3")
+
+    assert launched
+    assert (app_dir / pc.PORTABLE_DATA_DIR_NAME
+            / pc.PENDING_UPDATE_FILE).is_file()
+
+
 def test_a_read_only_updater_source_stages_a_writable_copy(tree, monkeypatch):
     """copy2 preserves the read-only attribute, and the boot heal probes
     liveness by write-opening the staged copy: a read-only staged copy

@@ -921,6 +921,78 @@ def test_main_stays_quiet_when_there_is_nothing_to_heal(
                    for sw in [kwargs.get("detail") or ""])
 
 
+# --- the portable update's own boot ----------------------------------------------
+
+def test_main_announces_the_update_its_handoff_note_proves(
+        stubbed, monkeypatch, tmp_path):
+    """A boot already running the note's target version announces the swap -
+    that is the proof the update landed - and consumes the note. The wording
+    carries the release version, the success glyph and no danger tone."""
+    app_dir = _portable_app_dir(tmp_path)
+    _stub_portable_flavor(monkeypatch, app_dir)
+    (app_dir / portable_common.PORTABLE_DATA_DIR_NAME).mkdir()
+    monkeypatch.setattr(APP_CONFIG, "APP_VERSION", "9.9.9")
+    portable_common.record_update_handoff(app_dir, "1.4.0", "9.9.9")
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    announced = [(args, kwargs) for args, kwargs in stubbed.notifies
+                 if len(args) > 2 and "بروزرسانی شد" in args[2]]
+    assert len(announced) == 1
+    assert "۹.۹.۹" in announced[0][0][2]
+    assert announced[0][1].get("danger") is None
+    assert announced[0][1].get("glyph") == APP_CONFIG.FAS.FA_SQUARE_CHECK_SOLID
+    assert not portable_common.update_handoff_path(app_dir).exists()
+
+
+def test_main_retires_the_backup_after_a_good_boot(stubbed, monkeypatch,
+                                                   tmp_path):
+    """One good boot is the whole rollback window, so the next start deletes
+    the retired tree - a stray .old otherwise makes the updater refuse the
+    next update."""
+    app_dir = _portable_app_dir(tmp_path)
+    _stub_portable_flavor(monkeypatch, app_dir)
+    (app_dir / portable_common.PORTABLE_DATA_DIR_NAME).mkdir()
+    backup = app_dir.with_name(app_dir.name + ".old")
+    (backup / portable_common.PORTABLE_DATA_DIR_NAME).mkdir(parents=True)
+    (backup / portable_common.APP_EXE_NAME).write_bytes(b"MZ-old")
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    assert not backup.exists()
+    assert app_dir.is_dir()
+
+
+def test_main_keeps_the_backup_while_a_restore_notice_points_at_it(
+        stubbed, monkeypatch, tmp_path):
+    """The restore notice sends the user to the same folder the cleanup
+    would delete, so a boot that had to restore Data keeps it."""
+    app_dir = _portable_app_dir(tmp_path)
+    _stub_portable_flavor(monkeypatch, app_dir)
+    backup = app_dir.with_name(app_dir.name + ".old")
+    backup_data = backup / portable_common.PORTABLE_DATA_DIR_NAME
+    backup_data.mkdir(parents=True)
+    (backup_data / "settings.json").write_text('{"k":1}', encoding="utf-8")
+    (backup_data / portable_common.PENDING_UPDATE_FILE).write_text(
+        json.dumps({
+            "protocol": portable_common.UPDATER_PROTOCOL_VERSION,
+            "state": "staged",
+            "updater_temp_path": str(
+                portable_common.updater_copy_path(app_dir)),
+        }),
+        encoding="utf-8")
+    (backup / portable_common.APP_EXE_NAME).write_bytes(b"MZ-old")
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    assert backup.is_dir()
+    assert (app_dir / portable_common.PORTABLE_DATA_DIR_NAME
+            / "settings.json").is_file()
+
+
 # --- the lock-before-heal order --------------------------------------------------
 
 def test_main_takes_the_single_instance_lock_before_the_heal(
