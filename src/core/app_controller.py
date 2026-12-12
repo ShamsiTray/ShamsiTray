@@ -63,6 +63,7 @@ from core.update_checker import (
     HOLIDAYS_STATE_CURRENT,
     HOLIDAYS_STATE_FAILED,
     HOLIDAYS_STATE_UPDATED,
+    RELEASE_NOTES_MAX_LINES,
     UpdateChecker,
     file_sha256,
     should_notify,
@@ -73,6 +74,7 @@ from utils.date_utils import (ms_until_midnight, ms_until_next_minute,
 from utils.event_io import (
     RECURRENCE_NONE,
     REMINDER_DAILY_FIELD,
+    anchored,
     events_on_date,
     normalize_reminder,
 )
@@ -779,7 +781,8 @@ class SystemTrayIcon(QSystemTrayIcon):
             self._defer("_auto_check_retry_timer", AUTO_CHECK_RETRY_DELAY_MS,
                         self._auto_check_updates)
 
-    def _on_app_update_available(self, version: str, asset_url: str, sha256: str):
+    def _on_app_update_available(self, version: str, asset_url: str, sha256: str,
+                                 notes: str = ""):
         if not self._manual_update_check:
             ignored = self.settings.value(APP_CONFIG.IGNORED_UPDATE_VERSION_SETTING_KEY, None)
             if not should_notify(version, ignored):
@@ -808,7 +811,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         # The payload rides the controller and the slot is its own bound
         # method - the receiver-aware deferral shape
         # (CalendarDayCell._emit_after_menu_close documents the rule).
-        self._popup_payload = (version, asset_url, sha256)
+        self._popup_payload = (version, asset_url, sha256, notes)
         self._popup_timer = QTimer(self)
         self._popup_timer.setSingleShot(True)
         self._popup_timer.timeout.connect(self._show_deferred_update_popup)
@@ -826,11 +829,12 @@ class SystemTrayIcon(QSystemTrayIcon):
         return QApplication.screenAt(geometry.center())
 
     def _show_deferred_update_popup(self):
-        version, asset_url, sha256 = self._popup_payload
+        version, asset_url, sha256, notes = self._popup_payload
         self._popup_payload = None
-        self._show_update_popup(version, asset_url, sha256)
+        self._show_update_popup(version, asset_url, sha256, notes)
 
-    def _show_update_popup(self, version: str, asset_url: str, sha256: str):
+    def _show_update_popup(self, version: str, asset_url: str, sha256: str,
+                           notes: str = ""):
         """Present the release as a tray-owned three-way ask (download /
         ignore / remind later), built by hand so a manual round landing
         mid-popup can raise it instead of stacking a second window.
@@ -852,11 +856,24 @@ class SystemTrayIcon(QSystemTrayIcon):
             # Themed three-way ask (the stock QMessageBox ignored the palette):
             # download = accent, ignore = red (it silences this version),
             # remind later = quiet ghost. Rotate glyph marks it as an update.
+            # The offer carries the release's own notes, which the checker
+            # already reduced to readable lines - the download decision is
+            # informed BEFORE the asset is fetched. The detail box scrolls past
+            # its line budget instead of growing the card off the work area
+            # (the budget is the notes' own plus the two standing lines: the
+            # heading and a manual round's holiday sentence).
+            detail_lines = []
+            if notes:
+                # Release prose is usually Latin in an RTL card: each line is
+                # anchored so its paragraph base (and a trailing full stop) does
+                # not resolve against the card's direction.
+                detail_lines += ["تغییرات این نسخه:", anchored(notes)]
             # Detail line for a manual round that also refreshed the holiday
             # file, so the popup covers the whole round.
-            detail = ("فایل تعطیلات نیز به‌روزرسانی شد."
-                      if self._round_was_manual and self._round_holidays_state == HOLIDAYS_STATE_UPDATED
-                      else "")
+            if (self._round_was_manual
+                    and self._round_holidays_state == HOLIDAYS_STATE_UPDATED):
+                detail_lines.append("فایل تعطیلات نیز به‌روزرسانی شد.")
+            detail = "\n".join(detail_lines)
             # Built directly (not via ConfirmDialog.choose) so the reference is
             # retained and a manual arrival can raise the open popup.
             # Parent AND center anchor are deliberately None: this is a
@@ -869,6 +886,7 @@ class SystemTrayIcon(QSystemTrayIcon):
                 None, "بروزرسانی جدید",
                 f"نسخه جدید {APP_CONFIG.APP_NAME} ({version}) موجود است.",
                 detail=detail, glyph=APP_CONFIG.FAS.FA_ARROWS_ROTATE,
+                detail_max_lines=RELEASE_NOTES_MAX_LINES + 2 if notes else None,
                 # The badge takes the accent: this is an offer, not a warning.
                 # «نادیده گرفتن» stays the one red button on the card.
                 danger=False,
