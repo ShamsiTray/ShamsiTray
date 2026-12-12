@@ -640,12 +640,11 @@ def test_download_update_wires_dialog_and_installer(tray, monkeypatch):
     url, dest, sha, ver = download_calls[0]
     assert ver == "1.4.1"
     assert dest.name == "ShamsiTraySetup-1.4.1.exe"
-    # The Downloads dir is missing in this container; the app falls back to
-    # the (temp) user-data dir rather than failing.
-    from pathlib import Path
-
-    fallback = dest.parent == Path.home() / "Downloads" or dest.parent == APP_CONFIG.USER_DATA_DIR
-    assert fallback
+    # The payload belongs where Windows already sweeps: the machine's temp
+    # dir, never the user's own Downloads.
+    assert dest == controller_module.update_download_path(
+        "http://x/ShamsiTraySetup-1.4.1.exe")
+    assert dest.parent != APP_CONFIG.USER_DATA_DIR
     assert canceled_slots == [tray.update_checker.cancel_download]
     # size-truth first: adjustSize, then centered on the tray's screen, shown last.
     assert tray._download_dialog.geometry_calls == ["adjustSize", "move", "show"]
@@ -687,6 +686,38 @@ def test_update_downloaded_runs_installer_on_confirm(tray, monkeypatch):
     assert len(opened) == 1
     assert opened[0].toString().endswith("ShamsiTraySetup-9.9.9.exe")
     assert tray._download_dialog is None
+
+
+def test_the_installer_is_remembered_for_the_boot_that_proves_it_ran(
+        tray, monkeypatch):
+    """The setup file is written to the record BEFORE the run ask, so the
+    first boot already running that version deletes it - including the case
+    where the user declines now and runs the setup from Explorer later."""
+    monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
+                        staticmethod(lambda *a, **k: False))
+    tray._on_update_downloaded(r"C:\Temp\ShamsiTraySetup-9.9.9.exe", "9.9.9")
+
+    assert tray.settings.value(
+        APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY) == \
+        r"C:\Temp\ShamsiTraySetup-9.9.9.exe"
+    assert tray.settings.value(
+        APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY) == "9.9.9"
+
+
+def test_a_portable_apply_records_no_installer(tray, monkeypatch):
+    """The portable path's payload is the updater's to remove; the installed
+    flavor's record must never be written for it."""
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", r"D:\ShamsiTrayPortable")
+    monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
+                        staticmethod(lambda *a, **k: False))
+    tray._on_update_downloaded(r"C:\Temp\ShamsiTrayPortable-9.9.9.zip",
+                               "9.9.9")
+
+    assert not tray.settings.value(
+        APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
+    assert not tray.settings.value(
+        APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY)
 
 
 def test_update_downloaded_deferred_on_decline(tray, monkeypatch):
@@ -3066,11 +3097,11 @@ def test_download_update_reuses_verified_existing_installer(tray, monkeypatch, t
     """UPD-9: an existing, digest-verified installer skips the download."""
     import hashlib
 
-    # _download_update prefers ~/Downloads when it exists; pin home to the
-    # tmp tree so the destination is deterministic.
-    monkeypatch.setattr(controller_module.Path, "home", staticmethod(lambda: tmp_path))
-    (tmp_path / "Downloads").mkdir()
-    destination = tmp_path / "Downloads" / "ShamsiTraySetup-1.4.1.exe"
+    # Pin the payload's landing spot to the tmp tree so the reuse check is
+    # deterministic (the real one is the machine's temp dir).
+    monkeypatch.setattr(controller_module, "update_download_path",
+                        lambda url: tmp_path / "ShamsiTraySetup-1.4.1.exe")
+    destination = tmp_path / "ShamsiTraySetup-1.4.1.exe"
     payload = b"installer-bytes"
     destination.write_bytes(payload)
     digest = hashlib.sha256(payload).hexdigest()
@@ -3092,9 +3123,9 @@ def test_download_update_reuses_verified_existing_installer(tray, monkeypatch, t
 def test_download_update_redownloads_on_digest_mismatch(tray, monkeypatch, tmp_path):
     import hashlib
 
-    monkeypatch.setattr(controller_module.Path, "home", staticmethod(lambda: tmp_path))
-    (tmp_path / "Downloads").mkdir()
-    destination = tmp_path / "Downloads" / "ShamsiTraySetup-1.4.1.exe"
+    monkeypatch.setattr(controller_module, "update_download_path",
+                        lambda url: tmp_path / "ShamsiTraySetup-1.4.1.exe")
+    destination = tmp_path / "ShamsiTraySetup-1.4.1.exe"
     destination.write_bytes(b"stale bytes")
 
     download_calls = []

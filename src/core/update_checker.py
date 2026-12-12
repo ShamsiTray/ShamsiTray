@@ -24,12 +24,15 @@ import json
 import os
 import re
 import sys
+import tempfile
 import urllib.parse
+from pathlib import Path
 from typing import Optional, Tuple
 
 from PySide6.QtCore import QObject, QTimer, QUrl, Signal
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
+import portable_common as pc
 from config import APP_CONFIG
 from portable_common import normalize_version
 from utils import holiday_io
@@ -226,6 +229,69 @@ def file_sha256(path) -> Optional[str]:
 def should_notify(latest_version: str, ignored_version: Optional[str]) -> bool:
     """Auto checks stay quiet about versions the user chose to ignore."""
     return latest_version != ignored_version
+
+
+def update_download_path(asset_url: str) -> Path:
+    """Where this flavor's release asset lands: its own file name under the
+    machine's temp dir.
+
+    The payload is transient - the apply is its only consumer and the user
+    never needs the file - so it belongs where Windows already sweeps it.
+    Downloads is the user's folder, and an automatic check writing there
+    left a ~100 MB file behind on every update; its one-time fallback (the
+    user-data dir) was worse still, because a portable copy's data dir is
+    the very tree the swap replaces.
+    """
+    return Path(tempfile.gettempdir()) / Path(
+        urllib.parse.urlparse(asset_url).path).name
+
+
+def _same_version(first: str, second: str) -> bool:
+    """Equality on the numeric version parts, trailing zeros padded
+    (``1.4 == 1.4.0``); junk on either side is never equal."""
+    left, right = _version_base_parts(first), _version_base_parts(second)
+    if left is None or right is None:
+        return False
+    width = max(len(left), len(right))
+    return (left + (0,) * (width - len(left))
+            == right + (0,) * (width - len(right)))
+
+
+def clear_applied_installer(settings, running_version: str) -> Optional[Path]:
+    """Remove the setup file a completed install was run from, and forget it.
+
+    The installer relaunches the app (``postinstall`` in SetupScript.iss), so
+    the first boot whose own version equals the recorded target is the
+    install's proof and the file's only consumer is gone. Equality, never
+    «newer»: a later install is not proof THIS file ran, and the next
+    download overwrites the pair anyway. A file Windows already swept is the
+    same verdict - the record goes too.
+
+    The path came out of a settings file, so the deletion is gated on the
+    machine's temp dir (``portable_common.contained_temp_file``); a path
+    outside it is forgotten but never touched. A failed unlink keeps the
+    pair so a later boot retries.
+    """
+    path_value = str(settings.value(
+        APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY, "") or "")
+    target = str(settings.value(
+        APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY, "") or "")
+    if not path_value or not target:
+        return None
+    if not _same_version(running_version, target):
+        return None
+    payload = pc.contained_temp_file(path_value)
+    if payload is not None:
+        try:
+            payload.unlink()
+        except OSError as e:
+            logger.warning("Could not remove the applied installer at %s: %s",
+                           payload, e)
+            return None
+        logger.info("Removed the applied installer payload at %s.", payload)
+    settings.setValue(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY, "")
+    settings.setValue(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY, "")
+    return payload
 
 
 def release_notes_excerpt(body: str) -> str:
@@ -656,7 +722,7 @@ class UpdateChecker(QObject):
         closed device" pattern behind Qt's "QIODevice::read (QSslSocket):
         device not open" noise when the remote (or a middlebox) drops the
         connection right at the end of the transfer. A crash mid-download
-        leaves at worst a harmless stray .part file in Downloads.
+        leaves at worst a harmless stray .part file in the temp dir.
 
         Robustness: exactly one download may run at a time (two would overwrite
         the shared reply/hasher state mid-flight), the readyRead slot catches

@@ -339,6 +339,23 @@ def test_update_consumes_the_own_temp_copy(staged):
     assert not copy.exists()
 
 
+def test_a_successful_swap_removes_the_payload_it_applied(staged, monkeypatch):
+    """The payload's only consumer is the apply, so a completed swap deletes
+    it - its temp-dir home is the app's own choice, not the user's folders."""
+    monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(staged.tmp))
+    assert staged.run() == um.UPDATED_EXIT
+    assert not staged.zip_path.exists()
+
+
+def test_a_payload_outside_the_temp_dir_is_left_alone(staged, monkeypatch):
+    """A download that predates the temp-dir rule sits in the user's own
+    folders, and a record naming one must never be an arbitrary delete."""
+    monkeypatch.setattr(pc.tempfile, "gettempdir",
+                        lambda: str(staged.tmp / "elsewhere"))
+    assert staged.run() == um.UPDATED_EXIT
+    assert staged.zip_path.exists()
+
+
 def test_failure_outcome_writes_the_record_failed(staged):
     staged._popen_error = OSError("no process could be created")
     assert staged.run() == um.FAILED_RESTORED_EXIT

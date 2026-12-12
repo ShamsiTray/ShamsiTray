@@ -980,6 +980,32 @@ def _contained_temp_copy(record: object, app_dir: Path) -> Optional[Path]:
     return temp_path
 
 
+def contained_temp_file(path_value) -> Optional[Path]:
+    """A record- or settings-named file, only when it sits inside the
+    machine's temp dir.
+
+    Both the pending record and the installed flavor's cleanup are paths read
+    back from disk, and "delete whatever path it names" would otherwise be an
+    arbitrary-file-delete primitive: a corrupt or hand-edited record must
+    never name a file outside the one place every writer puts its payload.
+    The comparison runs on resolved paths, because a TEMP env can carry an
+    8.3 spelling (..\\RAYLAP~1\\..\\Temp) and one process's gettempdir()
+    string is another's different spelling of the same dir. A ``Path`` is
+    accepted beside the string form: the pending record's own reader
+    normalizes ``zip_path`` into one before this sees it.
+    """
+    try:
+        candidate = Path(os.fspath(path_value))
+    except TypeError:
+        return None
+    if not str(candidate).strip() or not candidate.is_file():
+        return None
+    if not candidate.resolve().is_relative_to(
+            Path(tempfile.gettempdir()).resolve()):
+        return None
+    return candidate
+
+
 def _live_offer(record_path: Path, app_dir: Path) -> Optional[dict]:
     """The pending record while an updater may still be acting on it.
 
