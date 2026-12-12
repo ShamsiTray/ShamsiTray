@@ -90,7 +90,7 @@ def _clean_staged_copy(path: Path, before) -> None:
 
 
 def stage_and_launch(app_dir, zip_path, target_version: str,
-                     expected_sha256: str) -> None:
+                     expected_sha256: str, from_version: str = "") -> None:
     """Stage the pending-update record and launch the updater on `app_dir`.
 
     The zip must match the release digest the update check offered - the
@@ -100,6 +100,10 @@ def stage_and_launch(app_dir, zip_path, target_version: str,
     updater owns the swap. Raises ``PortableApplyError`` on any refusal, in
     which case the app stays running with no record and no temp copy left
     behind (clean ups ride this call's own exact paths).
+
+    ``from_version`` (this running build) writes the handoff note the next
+    boot turns into a success confirmation; without it the note is skipped and
+    the update simply applies silently.
     """
     app_dir, zip_path = Path(app_dir), Path(zip_path)
     app_root = app_dir.resolve()
@@ -188,11 +192,22 @@ def stage_and_launch(app_dir, zip_path, target_version: str,
             "بروزرسانی آغاز نشد. لطفاً دوباره تلاش کنید.",
             f"could not write the pending-update record at {record_path}: "
             f"{e}")
+    # The next boot's confirmation, best-effort: the updater is silent on
+    # success, and a note that cannot be written must not refuse an update
+    # that is otherwise ready to run.
+    note_path = pc.update_handoff_path(app_dir)
+    if from_version:
+        try:
+            pc.record_update_handoff(app_dir, from_version, target_version)
+        except OSError as e:
+            logger.warning("Could not record the update handoff at %s (%s); "
+                           "the update still applies.", note_path, e)
     try:
         _launch([str(temp_path), str(app_dir)])
     except OSError as e:
         _unlink_quiet(record_path)
         _unlink_quiet(temp_path)
+        _unlink_quiet(note_path)
         raise PortableApplyError(
             "اجرای بروزرسان ممکن نشد. لطفاً دوباره تلاش کنید.",
             f"could not launch the updater: {e}")

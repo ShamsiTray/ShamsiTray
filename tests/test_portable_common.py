@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 import threading
@@ -1599,6 +1600,123 @@ def test_relaunch_app_spawns_the_updated_exe_detached_and_sanitized(
     assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
     assert env["PATH"] == "kept"
     assert kwargs["creationflags"] == pc._LAUNCH_CREATIONFLAGS
+
+
+# --- the update handoff note ----------------------------------------------------
+
+def test_the_handoff_note_announces_a_boot_at_the_target_version(tmp_path):
+    """The app notes the intended update before it quits; the new build's own
+    boot is the proof the swap landed, so only a boot already running the
+    target version is announced. The note is consumed either way."""
+    app = _portable_tree(tmp_path)
+    (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
+
+    pc.record_update_handoff(app, "1.4.3", "1.4.4")
+    assert pc.take_update_announcement(app, "1.4.4") == "1.4.4"
+    assert not pc.update_handoff_path(app).exists()
+
+
+def test_a_boot_at_the_source_version_keeps_a_young_note(tmp_path):
+    """A failed apply relaunches nothing, and the user may restart the old build
+    minutes later: a young note still naming this build's own version is kept -
+    the updater may be staging behind it, and its relaunch is the boot the
+    confirmation belongs to. Past the stale window it is dropped."""
+    app = _portable_tree(tmp_path)
+    (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
+    pc.record_update_handoff(app, "1.4.3", "1.4.4")
+    path = pc.update_handoff_path(app)
+
+    assert pc.take_update_announcement(app, "1.4.3") is None
+    assert path.exists()
+
+    written_at = json.loads(path.read_text(encoding="utf-8"))["at"]
+    assert pc.take_update_announcement(
+        app, "1.4.3", now=written_at + pc.LAST_UPDATE_STALE_S + 1) is None
+    assert not path.exists()
+
+
+def test_a_note_naming_neither_end_is_consumed_silently(tmp_path):
+    """Running a version that is neither the source nor the target means the
+    note is stale (an old failed update, a folder replaced by hand)."""
+    app = _portable_tree(tmp_path)
+    (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
+    pc.record_update_handoff(app, "1.4.3", "1.4.4")
+
+    assert pc.take_update_announcement(app, "1.5.0") is None
+    assert not pc.update_handoff_path(app).exists()
+
+
+def test_a_torn_note_is_consumed_instead_of_lingering(tmp_path):
+    app = _portable_tree(tmp_path)
+    (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
+    path = pc.update_handoff_path(app)
+    path.write_text("{not json", encoding="utf-8")
+
+    assert pc.take_update_announcement(app, "1.4.4") is None
+    assert not path.exists()
+    # A missing note is the ordinary case, never an error.
+    assert pc.take_update_announcement(app, "1.4.4") is None
+
+
+# --- the superseded backup ------------------------------------------------------
+
+def test_the_retired_tree_is_removed_after_a_good_boot(tmp_path):
+    """The `.old` backup is the rollback window for exactly one successful
+    boot; after it the folder is ~115 MB of dead program files, and the
+    updater refuses the next update while one is left. The chain is walked
+    because running a backup by hand produces `.old.old`."""
+    app = _portable_tree(tmp_path)
+    (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
+    backup = tmp_path / "ShamsiTray.old"
+    (backup / pc.PORTABLE_DATA_DIR_NAME).mkdir(parents=True)
+    (backup / pc.PORTABLE_DATA_DIR_NAME / "settings.json").write_text("{}", encoding="utf-8")
+    older = tmp_path / "ShamsiTray.old.old"
+    older.mkdir()
+    # The bundle's manifest rides read-only; the walk forces it.
+    manifest = older / pc.MANIFEST_NAME
+    manifest.write_text("x\n", encoding="utf-8")
+    os.chmod(manifest, stat.S_IREAD)
+
+    assert pc.clean_superseded_backup(app, "1.4.4") is True
+    assert not backup.exists()
+    assert not older.exists()
+
+
+def test_the_backup_survives_without_the_marker_or_during_a_swap(tmp_path):
+    """Two refusals: a dev checkout or installed copy has no marker, and a
+    pending record means a swap is in flight right now."""
+    plain = tmp_path / "Installed"
+    backup = tmp_path / "Installed.old"
+    plain.mkdir()
+    backup.mkdir()
+    assert pc.clean_superseded_backup(plain, "1.4.4") is False
+    assert backup.is_dir()
+
+    portable = _portable_tree(tmp_path)
+    (portable / pc.PORTABLE_DATA_DIR_NAME).mkdir()
+    pending = tmp_path / "ShamsiTray.old"
+    pending.mkdir()
+    (portable / pc.PORTABLE_DATA_DIR_NAME / pc.PENDING_UPDATE_FILE).write_text(
+        "{}", encoding="utf-8")
+    assert pc.clean_superseded_backup(portable, "1.4.4") is False
+    assert pending.is_dir()
+
+
+def test_a_backup_running_this_version_is_left_alone(tmp_path, monkeypatch):
+    """A tree whose exe reports the running version is this build's own copy,
+    not a retired one - deleting it would destroy the user's duplicate."""
+    app = _portable_tree(tmp_path)
+    (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
+    backup = tmp_path / "ShamsiTray.old"
+    backup.mkdir()
+    monkeypatch.setattr(pc, "read_file_version", lambda path: (1, 4, 4, 0))
+
+    assert pc.clean_superseded_backup(app, "1.4.4") is False
+    assert backup.is_dir()
+
+    monkeypatch.setattr(pc, "read_file_version", lambda path: (1, 4, 3, 0))
+    assert pc.clean_superseded_backup(app, "1.4.4") is True
+    assert not backup.exists()
 
 
 def test_the_boot_exit_codes_stay_outside_the_updaters_contract():
