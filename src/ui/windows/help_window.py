@@ -787,6 +787,24 @@ class HelpWindow(BaseFramelessWindow):
             self.section_list.addItem(item)
         self.section_list.currentRowChanged.connect(self._show_section)
         rail_column.addWidget(self.section_list, 1)
+
+        # The version sits at the foot of the rail - the window's own
+        # bottom-right corner - rather than in the tray menu: it is an
+        # occasional question, while the menu's height is paid on every open.
+        # Reading matter only, so it is no Tab stop.
+        self.version_label = QLabel(
+            f"نسخه {to_persian_digits(APP_CONFIG.APP_VERSION)}")
+        self.version_label.setObjectName("HelpVersionLabel")
+        self.version_label.setTextFormat(Qt.TextFormat.PlainText)
+        # The rail's rows inset their own ink by this much inside the column;
+        # the footer reads as the same text column, not as chrome hanging off
+        # the window edge. Symmetric, so the reading edge is right on both
+        # layout directions.
+        self.version_label.setContentsMargins(RAIL_ITEM_PAD_PX, 0,
+                                              RAIL_ITEM_PAD_PX, 0)
+        self.version_label.setAlignment(_TEXT_ALIGN)
+        self.version_label.setAccessibleName("نسخه برنامه")
+        rail_column.addWidget(self.version_label)
         body.addLayout(rail_column)
 
         # A hairline between the rail and the page: two columns of text with
@@ -1460,6 +1478,10 @@ class HelpWindow(BaseFramelessWindow):
         """)
         self.rail_delegate.set_theme(palette, accent_edge, text)
         self.section_list.viewport().update()
+
+        self.version_label.setStyleSheet(
+            f"color: {muted}; background: transparent; font-family: '{font}'; "
+            f"font-size: 11px;")
 
         self.divider.setStyleSheet(
             f"background-color: {border}; border: none;")

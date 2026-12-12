@@ -1487,6 +1487,31 @@ def test_the_help_window_paints_the_current_palette(qtbot):
         APP_CONFIG.current_palette = original
 
 
+def test_the_version_reads_at_the_rail_foot(qtbot):
+    """The build's version is an occasional question, so it rides the rail's
+    foot - the window's bottom-right corner, on the rail's own text column -
+    instead of costing the tray menu a row on every open."""
+    window = HelpWindow()
+    qtbot.addWidget(window)
+    window.show()
+    QApplication.processEvents()
+    label = window.version_label
+    assert label.text() == f"نسخه {to_persian_digits(APP_CONFIG.APP_VERSION)}"
+    assert label.accessibleName() == "نسخه برنامه"
+    assert label.focusPolicy() == Qt.FocusPolicy.NoFocus  # reading matter
+    assert label.objectName() == "HelpVersionLabel"
+
+    rail = window.section_list
+    right = label.mapTo(window, QPoint(label.width(), 0)).x()
+    top = label.mapTo(window, QPoint(0, 0)).y()
+    assert right > window.width() // 2  # the reading-start edge of the window
+    assert top >= rail.mapTo(window, QPoint(0, rail.height())).y()
+
+    palette = APP_CONFIG.get_current_palette()
+    assert muted_ink(palette, palette["BACKGROUND_COLOR"]) in label.styleSheet()
+    assert "font-size: 11px" in label.styleSheet()
+
+
 def test_the_window_starts_on_its_body_not_on_a_control(qtbot):
     """Tab enters at the search field; the window owns the first focus so no
     control opens already ringed."""
