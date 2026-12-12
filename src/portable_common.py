@@ -980,6 +980,59 @@ def _contained_temp_copy(record: object, app_dir: Path) -> Optional[Path]:
     return temp_path
 
 
+def temp_roots() -> tuple:
+    """Every directory Windows may hand out as temp, resolved and de-duped.
+
+    ``gettempdir()`` answers this process's TEMP, but the shell and Explorer
+    do not have to agree with it: a copy launched from inside a zip lands in
+    ``%LOCALAPPDATA%\\Temp`` whatever TMP says. Both are asked, and the
+    comparison keys on the resolved spelling because a TEMP env can carry an
+    8.3 form (..\\RAYLAP~1\\..\\Temp) or a symlink.
+    """
+    candidates = [tempfile.gettempdir()]
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        candidates.append(os.path.join(local_app_data, "Temp"))
+    roots = []
+    seen = set()
+    for raw in candidates:
+        try:
+            resolved = Path(raw).resolve()
+        except (OSError, ValueError):
+            continue
+        key = os.path.normcase(str(resolved))
+        if key in seen:
+            continue
+        seen.add(key)
+        roots.append(resolved)
+    return tuple(roots)
+
+
+def _path_in_temp_roots(path_value) -> Optional[Path]:
+    """A path read back from disk, only when it resolves inside temp.
+
+    The comparison runs on resolved paths, because a TEMP env can carry an
+    8.3 spelling and one process's string is another's different spelling of
+    the same directory.
+    """
+    try:
+        candidate = Path(os.fspath(path_value))
+    except TypeError:
+        return None
+    if not str(candidate).strip():
+        return None
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return None
+    target = os.path.normcase(str(resolved))
+    for root in temp_roots():
+        base = os.path.normcase(str(root))
+        if target == base or target.startswith(base + os.sep):
+            return candidate
+    return None
+
+
 def contained_temp_file(path_value) -> Optional[Path]:
     """A record- or settings-named file, only when it sits inside the
     machine's temp dir.
@@ -988,22 +1041,36 @@ def contained_temp_file(path_value) -> Optional[Path]:
     back from disk, and "delete whatever path it names" would otherwise be an
     arbitrary-file-delete primitive: a corrupt or hand-edited record must
     never name a file outside the one place every writer puts its payload.
-    The comparison runs on resolved paths, because a TEMP env can carry an
-    8.3 spelling (..\\RAYLAP~1\\..\\Temp) and one process's gettempdir()
-    string is another's different spelling of the same dir. A ``Path`` is
-    accepted beside the string form: the pending record's own reader
-    normalizes ``zip_path`` into one before this sees it.
+    A ``Path`` is accepted beside the string form: the pending record's own
+    reader normalizes ``zip_path`` into one before this sees it.
     """
-    try:
-        candidate = Path(os.fspath(path_value))
-    except TypeError:
-        return None
-    if not str(candidate).strip() or not candidate.is_file():
-        return None
-    if not candidate.resolve().is_relative_to(
-            Path(tempfile.gettempdir()).resolve()):
+    candidate = _path_in_temp_roots(path_value)
+    if candidate is None or not candidate.is_file():
         return None
     return candidate
+
+
+def app_folder_in_temp(app_dir) -> bool:
+    """Whether this copy runs from a folder Windows may sweep.
+
+    The portable bundle ships ``portable.flag`` at its top level, so a copy
+    launched straight out of the archive - Explorer extracts to a temp folder
+    and runs the exe there - resolves as portable and keeps its data beside
+    that exe. An update would then swap a throwaway folder: the app reports
+    success, Windows deletes the tree later, and the zip the user still holds
+    was never touched. The caller refuses to offer that apply (the controller
+    owns the wording); this answers the question alone, so it stays testable
+    without a tray.
+    """
+    if not app_dir:
+        return False
+    try:
+        folder = Path(os.fspath(app_dir))
+    except TypeError:
+        return False
+    if not str(folder).strip() or not folder.is_dir():
+        return False
+    return _path_in_temp_roots(folder) is not None
 
 
 def _live_offer(record_path: Path, app_dir: Path) -> Optional[dict]:

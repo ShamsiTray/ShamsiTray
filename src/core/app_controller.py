@@ -26,8 +26,9 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 from config import APP_CONFIG
 from core.event_service import EventService
 from core import portable_update
-from portable_common import (AutostartBusyError, autostart_run_lock,
-                             normalize_version, version_fits_file_resource)
+from portable_common import (AutostartBusyError, app_folder_in_temp,
+                             autostart_run_lock, normalize_version,
+                             version_fits_file_resource)
 from core.reminder_engine import (
     SNOOZE_KINDS,
     allowed_snooze_kinds,
@@ -858,6 +859,14 @@ class SystemTrayIcon(QSystemTrayIcon):
             return
         self._update_dialog_open = True
         try:
+            blocked = self._temp_folder_refusal()
+            if blocked:
+                logger.info(
+                    "Update %s offered to a copy running from the machine's "
+                    "temp dir (%s); no offer presented.",
+                    version, APP_CONFIG.APP_DIR)
+                self._notify_temp_folder_refusal(blocked, UPDATE_CHECK_NOTICE_KEY)
+                return
             ready_payload = self._verified_payload(asset_url, sha256)
             if ready_payload:
                 logger.info(
@@ -939,6 +948,35 @@ class SystemTrayIcon(QSystemTrayIcon):
         if existing_digest is None or existing_digest.lower() != sha256.lower():
             return ""
         return str(destination)
+
+    def _temp_folder_refusal(self) -> str:
+        """The explanation for a copy that must not update itself, or "".
+
+        A portable copy launched from inside the zip runs from the folder
+        Explorer unpacked into temp, and it carries the bundle's own
+        ``portable.flag``, so it resolves as portable and would swap that
+        throwaway tree: the app reports success, Windows deletes the folder
+        later, and the zip the user actually holds was never touched. Asked at
+        the offer (before a download is spent on an update that cannot land)
+        and again at the apply (a payload an earlier round fetched reaches it
+        without passing the offer).
+        """
+        if not APP_CONFIG.IS_PORTABLE_BUILD:
+            return ""
+        if not app_folder_in_temp(APP_CONFIG.APP_DIR):
+            return ""
+        return ("این نسخه از داخل فایل zip اجرا شده و در پوشه موقت ویندوز قرار "
+                "دارد. بروزرسانی روی همین پوشه انجام می‌شود و با پاک شدن آن از "
+                "بین می‌رود. فایل zip را در یک پوشه معمولی استخراج کنید و "
+                "برنامه را از همان جا اجرا کنید.")
+
+    def _notify_temp_folder_refusal(self, detail: str, key: str):
+        ConfirmDialog.notify(
+            None, "بروزرسانی ممکن نیست",
+            "این نسخه از داخل فایل zip اجرا شده است.",
+            detail=detail, danger=False,
+            glyph=APP_CONFIG.FAS.FA_CIRCLE_INFO,
+            key=key, screen=self._tray_screen())
 
     def _download_update(self, version: str, asset_url: str, sha256: str):
         """Start the verified update download for a release, or land on
@@ -1077,6 +1115,14 @@ class SystemTrayIcon(QSystemTrayIcon):
         step four, after the OS accepted the launch - from then on the updater
         owns the swap and this process only dies.
         """
+        blocked = self._temp_folder_refusal()
+        if blocked:
+            logger.warning(
+                "Portable update refused: the app folder (%s) sits in the "
+                "machine's temp dir, so a swap there would be thrown away.",
+                APP_CONFIG.APP_DIR)
+            self._notify_temp_folder_refusal(blocked, PORTABLE_APPLY_NOTICE_KEY)
+            return
         numeric_base = str(version).strip().lstrip("vV ").split("-", 1)[0]
         target_version = normalize_version(numeric_base)
         if target_version is None:

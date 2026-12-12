@@ -24,6 +24,11 @@ from core.update_checker import (APP_STATE_CURRENT, APP_STATE_FAILED,
                                  is_newer_version, is_prerelease_tag,
                                  is_safe_download_url, release_notes_excerpt,
                                  should_notify, update_download_path)
+
+# tmp_path lives under the real %LOCALAPPDATA%\Temp, which is also a temp
+# root, so the "outside the temp dir" fixture below needs it pointed away.
+pytestmark = pytest.mark.usefixtures("isolated_local_temp")
+
 # --- pure helpers (kept from the original suite) ------------------------------
 
 

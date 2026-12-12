@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication
 
 import core.app_controller as controller_module
 import core.event_service as event_service_module
+import portable_common as pc
 import ui.widgets.confirm_card as confirm_card_module
 import ui.widgets.tray_menu as tray_menu_module
 from config import APP_CONFIG
@@ -3237,6 +3238,87 @@ def test_a_tampered_payload_is_not_reused(tray, monkeypatch, tmp_path):
     payload.write_bytes(b"release bytes")
     assert tray._verified_payload(
         "http://x/ShamsiTrayPortable-9.9.9.zip", digest) == str(payload)
+
+
+# --- the copy that runs from a temp folder -----------------------------------------------
+
+
+def test_a_copy_running_from_temp_is_not_offered_an_update(
+        tray, monkeypatch, tmp_path):
+    """The zip-launch case, refused where it costs nothing.
+
+    Explorer unpacks a bundle into temp before running it, and the bundle
+    carries its own portable marker, so that copy resolves as portable and
+    would swap a folder Windows may delete: the app would report success
+    while the zip the user actually holds never changed. The offer is the
+    first seat that can answer that - and it answers before a download is
+    paid for."""
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", str(tmp_path))
+    notices, offered, downloads = [], [], []
+    monkeypatch.setattr(controller_module.ConfirmDialog, "notify",
+                        staticmethod(lambda *a, **k: notices.append((a, k))))
+    monkeypatch.setattr(controller_module.ConfirmDialog, "exec_centered",
+                        lambda *a, **k: offered.append(a) or 0)
+    monkeypatch.setattr(tray, "_download_update",
+                        lambda *a, **k: downloads.append(a))
+
+    tray._show_update_popup("9.9.9", "http://x/ShamsiTrayPortable-9.9.9.zip", "sha")
+
+    assert offered == []        # no three-way offer
+    assert downloads == []      # and no bandwidth spent on it
+    assert len(notices) == 1
+    parent, title, message = notices[0][0]
+    assert parent is None
+    assert title == "بروزرسانی ممکن نیست"
+    assert "zip" in message
+    assert notices[0][1]["key"] == controller_module.UPDATE_CHECK_NOTICE_KEY
+    assert not tray._update_dialog_open          # the guard is released
+
+
+def test_the_temp_copy_apply_refuses_before_anything_is_staged(
+        tray, monkeypatch, tmp_path):
+    """The apply's own gate: a payload an earlier round fetched reaches the
+    apply without passing the offer, and there nothing is written, launched
+    or quit - the ask is not even shown."""
+    payload = tmp_path / "ShamsiTrayPortable-9.9.9.zip"
+    payload.write_bytes(b"release bytes")
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", str(tmp_path))
+    notices = _notify_recorder(monkeypatch)
+    staged, asked = [], []
+    monkeypatch.setattr(controller_module.portable_update, "stage_and_launch",
+                        lambda *a, **k: staged.append(a))
+    monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
+                        staticmethod(lambda *a, **k: asked.append(a) or True))
+
+    tray._offer_portable_apply(str(payload), "9.9.9", downloaded_now=False)
+
+    assert asked == []          # the ask is not reached
+    assert staged == []         # no record, no updater launch
+    assert len(notices) == 1
+    assert notices[0][0][1] == "بروزرسانی ممکن نیست"
+    assert notices[0][1]["key"] == controller_module.PORTABLE_APPLY_NOTICE_KEY
+
+
+def test_an_extracted_copy_keeps_the_ordinary_offer(
+        tray, monkeypatch, tmp_path):
+    """Only a folder under temp is refused - the same tree in a normal folder
+    (and every installed copy) keeps the offer it always had."""
+    fake_temp = tmp_path / "fake-temp"
+    fake_temp.mkdir()
+    monkeypatch.setattr(pc, "temp_roots", lambda: (fake_temp,))
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    extracted = tmp_path / "ShamsiTrayPortable-9.9.9"
+    extracted.mkdir()
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", str(extracted))
+    notices = _notify_recorder(monkeypatch)
+    _answer_update_popup(tray, monkeypatch, None)
+
+    tray._show_update_popup("9.9.9", "http://x/ShamsiTrayPortable-9.9.9.zip", "")
+
+    assert notices == []
+    assert not tray._update_dialog_open
 
 
 # --- event add/remove guards -----------------------------------------------------------

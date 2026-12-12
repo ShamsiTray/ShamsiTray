@@ -21,6 +21,10 @@ from portable_common import (ManifestError, ZipEntryError, banned_runtime_module
 
 SRC_DIR = Path(__file__).resolve().parent.parent / "src"
 
+# tmp_path lives under the real %LOCALAPPDATA%\Temp, which is also a temp
+# root, so the "outside the temp dir" fixtures below need it pointed away.
+pytestmark = pytest.mark.usefixtures("isolated_local_temp")
+
 
 # --- zip entry name validation ----------------------------------------------------
 
@@ -1092,6 +1096,54 @@ def test_contained_temp_file_accepts_only_a_file_under_the_tempdir(
     assert pc.contained_temp_file("") is None
     assert pc.contained_temp_file(None) is None
     assert pc.contained_temp_file(7) is None
+
+
+def test_temp_roots_ask_both_temp_spellings(tmp_path, monkeypatch):
+    """TEMP and %LOCALAPPDATA%\\Temp do not have to agree, and Explorer's
+    zip-launch extraction uses the second one - both are asked, resolved, and
+    de-duplicated when they name the same folder."""
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    local_app_data = tmp_path / "LocalAppData"
+    monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(temp_dir))
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+
+    assert pc.temp_roots() == (temp_dir.resolve(),
+                               (local_app_data / "Temp").resolve())
+
+    # Both spellings naming one folder is one root, not two.
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert pc.temp_roots() == (temp_dir.resolve(),)
+
+
+def test_app_folder_in_temp_answers_only_for_a_folder_under_temp(
+        tmp_path, monkeypatch):
+    """The zip-launch shape and its neighbours.
+
+    A folder under temp is the unpacked bundle; a sibling whose name merely
+    STARTS with the temp root's name is not inside it, a folder that does not
+    exist answers no, and every spelling of the same folder answers the same
+    (the reason the comparison resolves and normcases)."""
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(pc, "temp_roots", lambda: (temp_dir.resolve(),))
+    unpacked = temp_dir / "Temp1_ShamsiTrayPortable-1.4.7.zip"
+    unpacked.mkdir()
+    extracted = tmp_path / "ShamsiTrayPortable-1.4.7"
+    extracted.mkdir()
+    neighbour = tmp_path / "Temp-backup"
+    neighbour.mkdir()
+
+    assert pc.app_folder_in_temp(unpacked) is True
+    assert pc.app_folder_in_temp(str(unpacked)) is True
+    assert pc.app_folder_in_temp(unpacked / ".." / unpacked.name) is True
+    assert pc.app_folder_in_temp(str(unpacked).upper()) is True
+    assert pc.app_folder_in_temp(extracted) is False
+    assert pc.app_folder_in_temp(neighbour) is False
+    assert pc.app_folder_in_temp(tmp_path / "gone") is False
+    assert pc.app_folder_in_temp(None) is False
+    assert pc.app_folder_in_temp("") is False
+    assert pc.app_folder_in_temp(7) is False
 
 
 # --- yielding to a live updater -------------------------------------------------
