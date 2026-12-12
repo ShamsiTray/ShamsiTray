@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication
 
 import core.app_controller as controller_module
 import core.event_service as event_service_module
+import ui.widgets.confirm_card as confirm_card_module
 import ui.widgets.tray_menu as tray_menu_module
 from config import APP_CONFIG
 from core.app_controller import (AUTO_CHECK_MAX_RETRIES, AUTO_CHECK_RETRY_DELAY_MS,
@@ -21,6 +22,7 @@ from core.app_controller import (AUTO_CHECK_MAX_RETRIES, AUTO_CHECK_RETRY_DELAY_
 from ui.widgets.checkbox import IconCheckboxActionWidget
 from ui.widgets.menu_widgets import MenuActionWidget
 from ui.windows.event_manager_window import EventManagerWindow
+from utils.display_text import strip_marks
 from utils.event_io import REMINDER_DAILY_FIELD, REMINDER_FIELD
 
 
@@ -408,7 +410,7 @@ def test_manual_offer_while_popup_open_raises_it(tray):
     tray._manual_update_check = False
 
 
-def _capture_popup_dialog(tray, monkeypatch):
+def _capture_popup_dialog(tray, monkeypatch, notes=""):
     """Build the popup without a modal loop; returns the dialog it constructed.
     The exec call args ride the dialog (_exec_anchor / _exec_screen) so the
     tray-owned geometry pins can assert both."""
@@ -422,7 +424,7 @@ def _capture_popup_dialog(tray, monkeypatch):
         return 0
 
     monkeypatch.setattr(controller_module.ConfirmDialog, "exec_centered", fake_exec_centered)
-    tray._show_update_popup("9.9.9", "http://x", "")
+    tray._show_update_popup("9.9.9", "http://x", "", notes)
     return captured["dialog"]
 
 
@@ -470,6 +472,107 @@ def test_auto_popup_without_holiday_refresh_has_no_extra_line(tray, monkeypatch)
     tray._round_holidays_state = controller_module.HOLIDAYS_STATE_UPDATED
     dialog = _capture_popup_dialog(tray, monkeypatch)
     assert dialog.detail_label.text() == ""
+
+
+def test_update_popup_shows_the_release_notes(tray, monkeypatch):
+    """The offer carries the changelog the checker reduced from the release
+    body, under its own heading - the download decision is informed before the
+    asset is fetched."""
+    dialog = _capture_popup_dialog(tray, monkeypatch,
+                                   notes="Added the portable updater\nFixed a typo")
+    assert strip_marks(dialog.detail_label.text()).split("\n") == [
+        "تغییرات این نسخه:", "Added the portable updater", "Fixed a typo"]
+
+
+def test_update_popup_notes_scroll_instead_of_growing_the_card(tray, monkeypatch):
+    """A release's notes are prose of unknown length: the card keeps its height
+    and the box scrolls past the notes' line budget instead of walking off the
+    work area. The text past the cap stays reachable - the label keeps its full
+    height inside a shorter viewport, which is what makes the rail appear."""
+    notes = "\n".join(f"line {i}" for i in range(14))
+    dialog = _capture_popup_dialog(tray, monkeypatch, notes=notes)
+    assert dialog._detail_line_cap == controller_module.RELEASE_NOTES_MAX_LINES + 2
+    scroll = dialog._event_preview_scroll
+    assert scroll is not None
+    assert dialog.detail_label.height() > scroll.height()
+
+    dialog.show()
+    QApplication.processEvents()
+    bar = scroll.verticalScrollBar()
+    try:
+        assert bar.maximum() > 0
+        assert dialog.height() < 520
+        bar.setValue(bar.maximum())
+        assert bar.value() == bar.maximum()
+    finally:
+        dialog.close()
+
+
+def test_update_popup_notes_box_scrolls_its_text_inside_a_fixed_frame(tray, monkeypatch):
+    """The scrolling box's frame belongs to the HOST, not to the text column.
+
+    A label that carries the border scrolls the border away with its text: the
+    box loses its bottom edge and its rounded corners the moment the notes run
+    past the window, which is the shape that read as "the text is cut off".
+    The visible window is also a whole number of lines, so no scroll position
+    shows a sliced line at the box's edge."""
+    from PySide6.QtGui import QFontMetricsF
+
+    notes = "\n".join(f"line {i}" for i in range(20))
+    dialog = _capture_popup_dialog(tray, monkeypatch, notes=notes)
+    scroll = dialog._event_preview_scroll
+    assert scroll is not None
+    dialog.show()
+    QApplication.processEvents()
+    try:
+        sheet = scroll.styleSheet()
+        assert "border: 1px solid" in sheet and "border-radius: 10px" in sheet
+        label_sheet = dialog.detail_label.styleSheet()
+        assert "border: none" in label_sheet and "transparent" in label_sheet
+        # The window is exactly the line budget: no half line at either edge.
+        pitch = QFontMetricsF(dialog.detail_label.font()).lineSpacing()
+        window = scroll.viewport().height()
+        assert window == round(window / pitch) * pitch
+    finally:
+        dialog.close()
+
+
+def test_update_popup_short_notes_fit_without_a_rail(tray, monkeypatch):
+    """Two lines of notes are not a scroll: the box is exactly as tall as the
+    text, nothing is scrolled, and the rail's reserved band goes quiet - the
+    band is always reserved so the wrapped text never re-flows, but an empty
+    range must not paint a handle that promises movement."""
+    dialog = _capture_popup_dialog(tray, monkeypatch, notes="One change\nAnother")
+    scroll = dialog._event_preview_scroll
+    assert scroll is not None
+    # The host adds only the frame and its two air bands to the text column.
+    assert scroll.height() == (dialog.detail_label.height()
+                               + confirm_card_module.EVENT_PREVIEW_BOX_CHROME_PX)
+
+    dialog.show()
+    QApplication.processEvents()
+    try:
+        bar = scroll.verticalScrollBar()
+        assert bar.maximum() == 0
+        # Transparent sheet: the band is there, the ink is not.
+        assert "background: transparent" in bar.styleSheet()
+    finally:
+        dialog.close()
+
+
+def test_update_popup_notes_and_holiday_line_share_the_box(tray, monkeypatch):
+    """One manual round can bring both: the notes and the holiday refresh."""
+    tray._round_was_manual = True
+    tray._round_holidays_state = controller_module.HOLIDAYS_STATE_UPDATED
+    dialog = _capture_popup_dialog(tray, monkeypatch, notes="Changes")
+    assert strip_marks(dialog.detail_label.text()).split("\n") == [
+        "تغییرات این نسخه:", "Changes", "فایل تعطیلات نیز به‌روزرسانی شد."]
+
+
+def test_popup_without_notes_keeps_the_plain_detail_box(tray, monkeypatch):
+    dialog = _capture_popup_dialog(tray, monkeypatch)
+    assert dialog._event_preview_scroll is None
+    assert dialog._detail_line_cap is None
 
 
 def test_download_update_wires_dialog_and_installer(tray, monkeypatch):

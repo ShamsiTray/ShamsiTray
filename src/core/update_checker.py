@@ -55,6 +55,29 @@ PORTABLE_ZIP_ASSET_PREFIX = "ShamsiTrayPortable"
 PORTABLE_ZIP_ASSET_SUFFIX = ".zip"
 DAY_MS = 24 * 60 * 60 * 1000
 
+# The release's own words, reduced to what the update ask can show: a changelog
+# is prose written for a browser, and the offer card is 340px wide. A release
+# publisher appends the artifact digests AFTER the human notes, so the reader
+# skips that section (and anything pointing at `SHA256SUMS.txt`) rather than
+# printing hashes into a dialog - but resumes at the next heading, because the
+# prose a publisher puts below the digests is still the release's own words.
+RELEASE_NOTES_MAX_LINES = 8
+# One source line's runaway guard, never a display budget: the card wraps its
+# text, so a normal sentence must pass through whole. This bounds a pasted URL
+# or a one-paragraph release, and the cut lands on a word boundary.
+RELEASE_NOTES_LINE_CHARS = 240
+# A list item keeps a visible marker: the offer is read as a list of changes,
+# and stripping the bullet turned it into one wall of prose.
+RELEASE_NOTES_BULLET = "• "
+_RELEASE_NOTES_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+_RELEASE_NOTES_HEADING_RE = re.compile(r"^#{1,6}\s*")
+_RELEASE_NOTES_SHA_HEADING_RE = re.compile(r"^sha-?256\b", re.IGNORECASE)
+# A line that only points at the digest file: machine data about the artifacts,
+# never something the offer's reader needs.
+_RELEASE_NOTES_SUMS_RE = re.compile(r"sha-?256\s*sums", re.IGNORECASE)
+_RELEASE_NOTES_BULLET_RE = re.compile(r"^\s*(?:[-*+•]|\d+[.)])\s+")
+_RULE_CHARS = set("-*_= ")
+
 # Test hook: point the holiday check at a local server (e.g.
 # `python -m http.server` serving a hand-made holidays.json) without touching
 # config.py. Set before launch; read on every check. Development-only: frozen
@@ -205,6 +228,73 @@ def should_notify(latest_version: str, ignored_version: Optional[str]) -> bool:
     return latest_version != ignored_version
 
 
+def release_notes_excerpt(body: str) -> str:
+    """The plain-text gist of a release body, for the update offer.
+
+    Markdown is not the app's to render, so headings lose their marks, links
+    keep their text, emphasis and code ticks go, and fenced blocks (where a
+    publisher's digests live) are dropped whole. A list item keeps a «•» so
+    the changes read as a list. A SHA256 section is machine data about the
+    artifacts and is skipped whole - the heading, its digest list and the
+    line pointing at ``SHA256SUMS.txt`` - but the publisher's prose usually
+    continues BELOW it (the app's own releases end with an «Updating» note),
+    and that prose is still the release's own words, so the walk resumes at
+    the next heading instead of stopping there. A release whose only text
+    was that digest block would otherwise offer an entirely blank notes
+    area. The result is bounded to ``RELEASE_NOTES_MAX_LINES`` lines; the card
+    wraps them, so a line is only cut when it runs away past
+    ``RELEASE_NOTES_LINE_CHARS``, and then at a word boundary. "" means the
+    release carried nothing a reader could use, and the offer then shows no
+    notes at all.
+    """
+    if not body:
+        return ""
+    lines = []
+    in_fence = False
+    skipping_digests = False
+    for raw in str(body).replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw.strip()
+        if line.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if in_fence or not line or line.startswith("<!--"):
+            continue
+        if set(line) <= _RULE_CHARS:
+            continue  # a horizontal rule says nothing
+        line = _RELEASE_NOTES_LINK_RE.sub(r"\1", line)
+        is_heading = bool(_RELEASE_NOTES_HEADING_RE.match(line))
+        line = _RELEASE_NOTES_HEADING_RE.sub("", line)
+        line = re.sub(r"\*\*|__|`", "", line).strip()
+        if is_heading:
+            # Only another heading ends the digest section; its own heading
+            # starts it and is not prose either.
+            skipping_digests = bool(_RELEASE_NOTES_SHA_HEADING_RE.match(line))
+            if skipping_digests:
+                continue
+        if skipping_digests or _RELEASE_NOTES_SUMS_RE.search(line):
+            continue
+        bulleted = bool(_RELEASE_NOTES_BULLET_RE.match(line))
+        line = _RELEASE_NOTES_BULLET_RE.sub("", line).strip()
+        if not line or line.lower().startswith("full changelog"):
+            continue
+        line = _clip_notes_line(line)
+        lines.append(RELEASE_NOTES_BULLET + line if bulleted else line)
+        if len(lines) >= RELEASE_NOTES_MAX_LINES:
+            break
+    return "\n".join(lines)
+
+
+def _clip_notes_line(line: str) -> str:
+    """Bound a runaway line at a word boundary; a normal sentence passes whole."""
+    if len(line) <= RELEASE_NOTES_LINE_CHARS:
+        return line
+    cut = line[:RELEASE_NOTES_LINE_CHARS - 1]
+    space = cut.rfind(" ")
+    if space > RELEASE_NOTES_LINE_CHARS // 2:
+        cut = cut[:space]
+    return cut.rstrip(" \t،,;:.") + "…"
+
+
 def _asset_flavor_shape() -> Tuple[str, str]:
     """(asset name prefix, suffix) the running flavor consumes."""
     if APP_CONFIG.IS_PORTABLE_BUILD:
@@ -264,7 +354,7 @@ def _find_update_asset(payload: dict, prefix: str, suffix: str) -> Optional[dict
 
 
 class UpdateChecker(QObject):
-    app_update_available = Signal(str, str, str)  # version, asset_url, sha256_hex
+    app_update_available = Signal(str, str, str, str)  # version, asset_url, sha256_hex, notes
     holidays_updated = Signal()
     no_updates = Signal()  # app current AND holidays current: nothing changed, nothing failed
     check_failed = Signal(str)
@@ -284,7 +374,7 @@ class UpdateChecker(QObject):
         self._manager = QNetworkAccessManager(self)
         self._pending = 0
         self._round_kind = "full"  # "full" = app + holidays, "holidays" = quiet refresh
-        self._app_found: Optional[Tuple[str, str, str]] = None
+        self._app_found: Optional[Tuple[str, str, str, str]] = None
         self._app_failed = False
         self._app_unavailable = False
         self._holidays_applied = False
@@ -501,7 +591,8 @@ class UpdateChecker(QObject):
                 logger.warning(f"Release {tag} update asset URL is not a trusted GitHub https URL; the app update offer is unavailable.")
                 return
             version = tag.lstrip('vV ')
-            self._app_found = (version, download_url, sha256)
+            notes = release_notes_excerpt(payload.get('body', ''))
+            self._app_found = (version, download_url, sha256, notes)
             logger.info(f"App update available: {version}")
         except Exception as e:
             self._app_failed = True

@@ -17,10 +17,12 @@ from core.update_checker import (APP_STATE_CURRENT, APP_STATE_FAILED,
                                  HOLIDAYS_STATE_CURRENT, HOLIDAYS_STATE_FAILED,
                                  HOLIDAYS_STATE_UPDATED, HOLIDAYS_URL_ENV,
                                  NETWORK_TIMEOUT_MS, PORTABLE_ZIP_ASSET_PREFIX,
-                                 PORTABLE_ZIP_ASSET_SUFFIX, UpdateChecker,
-                                 _find_update_asset, digest_hex,
+                                 PORTABLE_ZIP_ASSET_SUFFIX,
+                                 RELEASE_NOTES_LINE_CHARS, RELEASE_NOTES_MAX_LINES,
+                                 UpdateChecker, _find_update_asset, digest_hex,
                                  is_newer_version, is_prerelease_tag,
-                                 is_safe_download_url, should_notify)
+                                 is_safe_download_url, release_notes_excerpt,
+                                 should_notify)
 
 # --- pure helpers (kept from the original suite) ------------------------------
 
@@ -106,6 +108,92 @@ def test_network_timeout_is_slow_route_safe():
     assert NETWORK_TIMEOUT_MS == 20000  # 15s timed out on slow GitHub routes
 
 
+# --- release notes excerpt (the offer's changelog) ----------------------------
+
+
+def test_release_notes_excerpt_flattens_markdown():
+    body = """## What's Changed
+
+* Add the **release pipeline** by @someone in [#12](https://github.com/x/y/pull/12)
+* Fix `portable` staging
+
+**Full Changelog**: https://github.com/x/y/compare/v1.0.0...v1.1.0
+"""
+    assert release_notes_excerpt(body) == (
+        "What's Changed\n"
+        "• Add the release pipeline by @someone in #12\n"
+        "• Fix portable staging")
+
+
+def test_release_notes_excerpt_skips_the_digest_section_only():
+    """A publisher appends the artifact digests after the human notes; the
+    offer never prints hashes into its card - and the prose below them is
+    still the release's own words, so it survives."""
+    body = ("### Changes\n\n- one thing\n\n### SHA256\n\n```text\n"
+            "abc  ShamsiTraySetup-1.4.1.exe\n```\n\n"
+            "The same list rides this release as `SHA256SUMS.txt`.\n\n"
+            "### Updating\n\n- **Portable copy**: replace the folder")
+    assert release_notes_excerpt(body) == (
+        "Changes\n• one thing\nUpdating\n• Portable copy: replace the folder")
+
+
+def test_release_notes_excerpt_of_the_shipped_release_body():
+    """The body the app's own release workflow publishes.
+
+    GitHub's generated notes are only a changelog link when a tag carries no
+    commits, so the digest block was the body's first real section - and a cut
+    there left the offer with no notes at all, which is what a user sees as a
+    missing notes area."""
+    body = (
+        "**Full Changelog**: https://github.com/x/y/compare/v1.0.0...v1.1.0\n"
+        "\n### SHA256\n\n```text\n"
+        "c3948d0988214684d7a4629c73fd303183793a5aea3763b9d07ec7c4e89b0e61  ShamsiTrayPortable-1.4.7.zip\n"
+        "```\n\nThe same list rides this release as `SHA256SUMS.txt`.\n"
+        "\n### Updating\n"
+        "\n- **Installed copy**: download `ShamsiTraySetup-*.exe` below and run it.\n"
+        "- **Portable copy**: replace the folder with the extracted zip.\n")
+    assert release_notes_excerpt(body) == (
+        "Updating\n"
+        "• Installed copy: download ShamsiTraySetup-*.exe below and run it.\n"
+        "• Portable copy: replace the folder with the extracted zip.")
+
+
+def test_release_notes_excerpt_drops_fences_rules_and_html():
+    body = ("<!-- generated -->\n---\n\n```\nnot prose\n```\n\nReal line")
+    assert release_notes_excerpt(body) == "Real line"
+
+
+def test_release_notes_excerpt_is_bounded():
+    body = "\n".join(f"- line {i}" for i in range(50))
+    notes = release_notes_excerpt(body)
+    assert len(notes.split("\n")) == RELEASE_NOTES_MAX_LINES
+
+    long = release_notes_excerpt("x" * 400)
+    assert len(long) == RELEASE_NOTES_LINE_CHARS
+    assert long.endswith("…")
+
+
+def test_release_notes_excerpt_cuts_a_runaway_line_at_a_word_boundary():
+    """A release written as one long paragraph is wrapped by the card, so a
+    normal sentence passes whole; only a runaway line is bounded, and the cut
+    lands between words so it never severs a word or a URL mid-token."""
+    sentence = " ".join(f"word{i}" for i in range(80))
+    notes = release_notes_excerpt(sentence)
+    assert len(notes) <= RELEASE_NOTES_LINE_CHARS
+    assert notes.endswith("…")
+    cut = notes[:-1]
+    assert sentence.startswith(cut)
+    assert sentence[len(cut)] == " "  # the cut landed on a word boundary
+
+    roomy = "s" * (RELEASE_NOTES_LINE_CHARS - 1)
+    assert release_notes_excerpt(roomy) == roomy
+
+
+def test_release_notes_excerpt_empty_body_is_empty():
+    assert release_notes_excerpt("") == ""
+    assert release_notes_excerpt(None) == ""
+
+
 # --- local HTTP server harness -------------------------------------------------
 
 
@@ -152,8 +240,11 @@ def http_server():
     server.server_close()
 
 
-def _release_payload(tag="v99.0.0", asset=True, prerelease=None, zip_asset=False):
+def _release_payload(tag="v99.0.0", asset=True, prerelease=None, zip_asset=False,
+                     body=None):
     payload = {"tag_name": tag}
+    if body is not None:
+        payload["body"] = body
     if asset or zip_asset:
         payload["assets"] = []
     if asset:
@@ -194,7 +285,8 @@ def checker(qtbot):
 def _collect(checker):
     got = {"app": [], "holidays": 0, "none": 0, "failed": [], "concluded": [],
            "rounds": []}
-    checker.app_update_available.connect(lambda v, u, s: got["app"].append((v, u, s)))
+    checker.app_update_available.connect(
+        lambda v, u, s, n: got["app"].append((v, u, s, n)))
     checker.holidays_updated.connect(lambda: got.__setitem__("holidays", got["holidays"] + 1))
     checker.no_updates.connect(lambda: got.__setitem__("none", got["none"] + 1))
     checker.check_failed.connect(lambda r: got["failed"].append(r))
@@ -218,11 +310,12 @@ def test_check_reports_app_update_and_holiday_update(http_server, checker, qtbot
     qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
 
     assert len(got["app"]) == 1
-    version, url, sha = got["app"][0]
+    version, url, sha, notes = got["app"][0]
     assert version == "99.0.0"
     assert url == ("https://github.com/ShamsiTray/ShamsiTray/releases/download/"
                    "v99.0.0/ShamsiTraySetup-99.0.0.exe")
     assert sha == "ab" * 32
+    assert notes == ""  # this payload carries no release body
     assert got["holidays"] == 1
     assert got["none"] == 0
     assert got["failed"] == []
@@ -230,6 +323,25 @@ def test_check_reports_app_update_and_holiday_update(http_server, checker, qtbot
     assert got["rounds"] == [(APP_STATE_UPDATE_FOUND, HOLIDAYS_STATE_UPDATED)]
     # The store was atomically replaced with the remote data.
     assert APP_CONFIG.HOLIDAYS_STORE_PATH.exists()
+
+
+def test_check_carries_the_release_notes_to_the_offer(
+        http_server, checker, qtbot, monkeypatch, user_data):
+    """The offer's changelog is the release body, reduced by the checker: the
+    download decision is informed before the asset is fetched."""
+    handler, base = http_server
+    body = ("## What's Changed\n\n* Added the **portable updater**\n\n"
+            "### SHA256\n\n```text\nab  ShamsiTraySetup-99.0.0.exe\n```\n")
+    handler.routes["/api"] = (200, {}, _release_payload(body=body))
+    handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
+    monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
+
+    got = _collect(checker)
+    checker.check()
+    qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
+
+    assert got["app"][0][3] == "What's Changed\n• Added the portable updater"
 
 
 def test_check_uses_github_url_without_env_override(http_server, checker, qtbot, monkeypatch, user_data):
@@ -389,7 +501,7 @@ def test_portable_check_offers_the_zip_not_the_installer(http_server, checker, q
     qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
 
     assert len(got["app"]) == 1
-    version, url, sha = got["app"][0]
+    version, url, sha, _notes = got["app"][0]
     assert version == "99.0.0"
     assert url.endswith("ShamsiTrayPortable-99.0.0.zip")
     assert sha == "cd" * 32
