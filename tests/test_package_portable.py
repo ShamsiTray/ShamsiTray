@@ -697,7 +697,7 @@ def test_a_manifest_that_skips_itself_is_refused_by_the_reader(
 # --- the 4-way version gate --------------------------------------------------------
 
 def _gate_tree(tmp, app="1.4.0", iss="1.4.0", details="1.4.0.0",
-               updater="1.4.0.0"):
+               updater="1.4.0.0", details_tuple=None, updater_tuple=None):
     (tmp / "src").mkdir(parents=True)
     (tmp / "build").mkdir()
     (tmp / "src" / "config.py").write_text(f'APP_VERSION = "{app}"\n')
@@ -714,14 +714,33 @@ def _gate_tree(tmp, app="1.4.0", iss="1.4.0", details="1.4.0.0",
                 f"StringStruct('FileVersion', '{version}'),\n"
                 f"StringStruct('ProductVersion', '{version}'),\n])])])\n")
 
-    (tmp / "build" / "details.txt").write_text(resource(details))
-    (tmp / "build" / "updater_details.txt").write_text(resource(updater))
+    (tmp / "build" / "details.txt").write_text(
+        resource(details, details_tuple))
+    (tmp / "build" / "updater_details.txt").write_text(
+        resource(updater, updater_tuple))
     return tmp
 
 
 def test_the_gate_accepts_a_fully_agreeing_tree(tmp_path, monkeypatch):
     monkeypatch.setattr(check_versions, "ROOT", _gate_tree(tmp_path))
     assert check_versions.check_versions() == 0
+
+
+def test_the_gate_fails_a_bumped_string_over_a_stale_binary_tuple(
+        tmp_path, monkeypatch, capsys):
+    """The shape seen in a real rehearsal: the bump rewrote the version
+    STRINGS and left ``filevers``/``prodvers`` behind. PyInstaller stamps the
+    tuple, so the exe landed at the old version and the packaging refused
+    after a full build - the gate that runs first must refuse instead."""
+    monkeypatch.setattr(
+        check_versions, "ROOT",
+        _gate_tree(tmp_path, details="1.4.0.0", details_tuple="1.3.9.0"))
+
+    assert check_versions.check_versions() == 1
+    out = capsys.readouterr().out
+    assert "filevers" in out
+    assert "prodvers" in out
+    assert "1.3.9.0" in out
 
 
 def test_the_gate_fails_a_stale_updater_resource_loudly(tmp_path, monkeypatch,

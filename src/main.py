@@ -48,6 +48,48 @@ def _handoff_failure_notice() -> None:
         pass
 
 
+# The frozen payload's smoke test, run by the release workflow against the
+# installed tree and the extracted portable tree. A probe, not a boot: it
+# verifies the shipped assets and fonts, creates the data dir, reads the
+# settings store, and exits. No lock (a probe must never contend with a
+# running instance), no boot heal (a probe must never repair), no tray - a CI
+# runner has no notification area, and the payload is what this judges. It is
+# also dialog-free on purpose: nothing on a runner could dismiss a modal, so
+# the exit code is the whole report. For a portable copy the created Data dir
+# is the proof the tree resolved as the portable flavor.
+SELF_CHECK_FLAG = "--self-check"
+
+
+def _run_self_check() -> int:
+    """Verify the shipped payload; returns the process exit code."""
+    install_qt_message_handler()
+    # The data dir comes FIRST: the rotating file handler opens lazily on the
+    # first record, so a probe that logged before creating Data wrote a
+    # FileNotFoundError traceback into every packaged run - and the exit code
+    # was still right, which is exactly why it went unnoticed.
+    if not APP_CONFIG.ensure_user_data_dirs():
+        logger.error("Self-check failed: cannot create %s",
+                     APP_CONFIG.USER_DATA_DIR)
+        return 1
+    logger.info("Self-check: %s v%s (%s flavor), app dir %s",
+                APP_CONFIG.APP_NAME, APP_CONFIG.APP_VERSION,
+                "portable" if APP_CONFIG.IS_PORTABLE_BUILD else "installed",
+                APP_CONFIG.APP_DIR)
+    try:
+        verify_assets()
+        load_fonts()
+    except (FileNotFoundError, RuntimeError, OSError) as e:
+        logger.error("Self-check failed: %s", e)
+        return 1
+    # A store that could not be read is a broken install, not a first run.
+    settings = JsonSettings()
+    if settings.read_only or settings.recovery_backup:
+        logger.error("Self-check failed: the settings store is unreadable.")
+        return 1
+    logger.info("Self-check passed.")
+    return 0
+
+
 def _ensure_qapp(app):
     """Build the one QApplication on first need.
 
@@ -137,6 +179,14 @@ def _unverified_backup_notice(app_dir) -> None:
 
 def main():
     """Initialize and run the ShamsiTray application."""
+
+    # The payload probe (see SELF_CHECK_FLAG) runs before the lock and the
+    # boot heal: it must never contend with a running instance, and it must
+    # never repair an interrupted update it did not diagnose. A live
+    # QApplication is built first for the asset/font checks.
+    if SELF_CHECK_FLAG in sys.argv:
+        _ensure_qapp(None)
+        sys.exit(_run_self_check())
 
     # Single-instance guard, acquired BEFORE QApplication construction and
     # any user-state work - including the portable boot self-heal below.
