@@ -326,7 +326,7 @@ def test_update_popup_dismisses_open_round_notice(tray, monkeypatch):
     assert dismissed == [controller_module.UPDATE_CHECK_NOTICE_KEY]
 
 
-
+def test_update_popup_dialog_open_guard(tray, monkeypatch):
     tray._update_dialog_open = True
     chosen = []
     monkeypatch.setattr(controller_module.ConfirmDialog, "choose",
