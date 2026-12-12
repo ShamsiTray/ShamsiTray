@@ -147,6 +147,85 @@ def test_main_happy_path_wires_everything(stubbed):
     # wrong; first run SHOWS it. Checked in the dedicated test below.
 
 
+def _run_self_check_cli(stubbed, monkeypatch, argv=("shamsitray", "--self-check")):
+    """Run main() with the probe flag; returns its exit code."""
+    stubbed.sys.argv = list(argv)
+    with pytest.raises(SystemExit) as exit_info:
+        main_module.main()
+    return exit_info.value.code
+
+
+def test_self_check_probes_the_payload_without_booting(stubbed, monkeypatch):
+    """The release workflow's probe verifies the payload and exits.
+
+    A CI runner has no notification area and nobody to dismiss a dialog, so the
+    probe must never reach the tray, the tutorial or the single-instance lock -
+    it would contend with a running copy and could repair an update it never
+    diagnosed. It does create the data dir: for the portable flavor that dir
+    appearing beside the exe is the verdict the workflow asserts.
+    """
+    locks = []
+    monkeypatch.setattr(main_module, "QLockFile", lambda path: locks.append(path))
+
+    code = _run_self_check_cli(stubbed, monkeypatch)
+
+    assert code == 0
+    assert stubbed.trays == []
+    assert stubbed.tutorials == []
+    assert locks == []
+    assert APP_CONFIG.USER_DATA_DIR.is_dir()
+
+
+def test_self_check_fails_when_the_payload_is_incomplete(stubbed, monkeypatch):
+    def missing_assets():
+        raise FileNotFoundError("assets/images/icons/icon.ico")
+
+    monkeypatch.setattr(main_module, "verify_assets", missing_assets)
+
+    assert _run_self_check_cli(stubbed, monkeypatch) == 1
+    assert stubbed.trays == []
+
+
+def test_self_check_creates_its_data_dir_before_its_first_log_record(
+        stubbed, monkeypatch):
+    """The probe's own first log record must not open the file handler first.
+
+    The rotating handler builds with delay=True and opens at the first record,
+    so a probe that logged ahead of ensuring the data dir wrote a
+    FileNotFoundError traceback into every packaged run while still exiting 0.
+    """
+    order = []
+
+    def ensure():
+        order.append("data")
+        return True
+
+    monkeypatch.setattr(APP_CONFIG, "ensure_user_data_dirs", ensure)
+    monkeypatch.setattr(main_module.logger, "info",
+                        lambda *a, **k: order.append("log"))
+
+    assert _run_self_check_cli(stubbed, monkeypatch) == 0
+    assert order[0] == "data"
+
+
+def test_self_check_fails_when_the_data_dir_cannot_be_created(stubbed, monkeypatch):
+    monkeypatch.setattr(APP_CONFIG, "ensure_user_data_dirs", lambda: False)
+
+    assert _run_self_check_cli(stubbed, monkeypatch) == 1
+
+
+def test_self_check_fails_on_an_unreadable_settings_store(stubbed, monkeypatch):
+    """A store that had to be kept aside is a broken install, not a first run:
+    the probe must not report a green payload over data it cannot write."""
+    class Unreadable:
+        read_only = True
+        recovery_backup = "settings.json"
+
+    monkeypatch.setattr(main_module, "JsonSettings", Unreadable)
+
+    assert _run_self_check_cli(stubbed, monkeypatch) == 1
+
+
 def test_main_installs_the_stylesheet_guard_before_the_tray(stubbed, monkeypatch):
     """The guard precedes every widget the boot builds.
 

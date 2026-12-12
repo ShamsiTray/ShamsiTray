@@ -209,9 +209,18 @@ class Config:
     REMINDERS_SOUND_ENABLED_SETTING_KEY = "Reminders/SoundEnabled"
 
     # --- Update Check Endpoints ---
-    APP_RELEASES_API_URL = "https://api.github.com/repos/ShamsiTray/ShamsiTray/releases/latest"
-    APP_RELEASES_PAGE_URL = "https://github.com/ShamsiTray/ShamsiTray/releases/latest"
-    HOLIDAYS_UPDATE_URL = "https://raw.githubusercontent.com/ShamsiTray/ShamsiTray/main/assets/data/holidays.json"
+    # One owner for the repository every update URL points at. The three
+    # endpoints are derived from this slug so a build can never half-move to
+    # another repo - the needless failure that shape produces is an update
+    # check asking one host for the release and another for the holiday file.
+    # tools/make_update_test_repo.py (the dummy repository used to rehearse updates) rewrites
+    # exactly this line.
+    UPDATE_REPO_SLUG = "ShamsiTray/ShamsiTray"
+    APP_RELEASES_API_URL = (
+        f"https://api.github.com/repos/{UPDATE_REPO_SLUG}/releases/latest")
+    APP_RELEASES_PAGE_URL = f"https://github.com/{UPDATE_REPO_SLUG}/releases/latest"
+    HOLIDAYS_UPDATE_URL = (
+        f"https://raw.githubusercontent.com/{UPDATE_REPO_SLUG}/main/assets/data/holidays.json")
 
     # --- Font Families ---
     FONT_FAMILY = "Vazirmatn"
