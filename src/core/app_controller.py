@@ -16,7 +16,6 @@ import datetime
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional
-from urllib.parse import urlparse
 
 import jdatetime
 from PySide6.QtCore import (QCoreApplication, QEvent, QEventLoop, QRect, QTimer,
@@ -67,6 +66,7 @@ from core.update_checker import (
     UpdateChecker,
     file_sha256,
     should_notify,
+    update_download_path,
 )
 from utils.date_utils import (ms_until_midnight, ms_until_next_minute,
                               persian_month_name, persian_weekday_name,
@@ -909,16 +909,17 @@ class SystemTrayIcon(QSystemTrayIcon):
             logger.info(f"Update to {version} will no longer be announced automatically.")
 
     def _download_update(self, version: str, asset_url: str, sha256: str):
-        """Start the verified update download for a release, or land on an
-        existing copy of it.
+        """Start the verified update download for a release, or land on
+        an existing copy of it.
 
         A request arriving while another download runs is refused before any
         dialog is built: the live card owns the real progress and a second
-        one would sit frozen. A previous asset in Downloads whose digest
-        still matches the release is reused as-is; otherwise the progress
-        card (narrowed and centered from one screen decision on the tray's
-        screen) opens and the download streams to Downloads - falling back to
-        the app data dir when Downloads is absent.
+        one would sit frozen. A previous copy under the asset's own name in
+        the temp dir whose digest still matches the release is reused as-is;
+        otherwise the progress card (narrowed and centered from one screen
+        decision on the tray's screen) opens and the download streams to the
+        temp dir - the payload's only consumer is the apply, so it never
+        lands in the user's own folders.
         """
         # A download request arriving while ANOTHER download runs must not build
         # a second progress card: the live dialog owns the real progress, and a
@@ -927,13 +928,10 @@ class SystemTrayIcon(QSystemTrayIcon):
         if self.update_checker.is_downloading():
             logger.warning("Download request ignored: a download is already in progress.")
             return
-        # The download lands under the asset's own release name (the shape the
-        # offer URL already carries), so a reused copy is the file GitHub
-        # shipped - same name, verified digest - never a renamed stand-in.
-        downloads_dir = Path.home() / 'Downloads'
-        destination = (downloads_dir if downloads_dir.exists()
-                       else APP_CONFIG.USER_DATA_DIR) / Path(
-                       urlparse(asset_url).path).name
+        # The asset lands under its own release name - the name the offer URL
+        # already carries - so a reused copy is the file GitHub shipped, never
+        # a renamed stand-in.
+        destination = update_download_path(asset_url)
         # Reuse an already-downloaded asset when its digest matches the
         # release. Without a digest there is nothing to verify against, so the
         # safe path is a fresh download.
@@ -1004,6 +1002,12 @@ class SystemTrayIcon(QSystemTrayIcon):
         if APP_CONFIG.IS_PORTABLE_BUILD:
             self._offer_portable_apply(path, version, expected_sha256)
             return
+        # Remember what this file is FOR before asking: the first boot
+        # already running that version is the install's proof and deletes
+        # it, including the case where the user declines now and runs the
+        # setup from Explorer later.
+        self.settings.setValue(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY, path)
+        self.settings.setValue(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY, version)
         # The installer is never run unless the user asks for it here.
         run_requested = ConfirmDialog.ask(
             None, "دانلود کامل شد", "نصب‌کننده اجرا شود؟",

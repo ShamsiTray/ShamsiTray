@@ -790,6 +790,13 @@ def _finish_success(app_dir: Path, record: dict) -> Tuple[int, str]:
     temp_copy = pc._contained_temp_copy(record, app_dir)
     if temp_copy is not None:
         _unlink_best_effort(temp_copy)
+    # The payload did its job. Its temp-dir home is the app's own choice
+    # (update_checker.update_download_path), and the gate keeps a corrupted
+    # record from naming an arbitrary file; a download that predates the
+    # temp-dir rule sits in the user's Downloads and is theirs to keep.
+    payload = pc.contained_temp_file(record.get("zip_path"))
+    if payload is not None:
+        _unlink_best_effort(payload)
     _log(f"updated; previous version kept at "
          f"{_paths_for(app_dir)[1]} for manual rollback")
     return UPDATED_EXIT, ""

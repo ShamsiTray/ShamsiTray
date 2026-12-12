@@ -19,11 +19,11 @@ from core.update_checker import (APP_STATE_CURRENT, APP_STATE_FAILED,
                                  NETWORK_TIMEOUT_MS, PORTABLE_ZIP_ASSET_PREFIX,
                                  PORTABLE_ZIP_ASSET_SUFFIX,
                                  RELEASE_NOTES_LINE_CHARS, RELEASE_NOTES_MAX_LINES,
-                                 UpdateChecker, _find_update_asset, digest_hex,
+                                 UpdateChecker, _find_update_asset,
+                                 clear_applied_installer, digest_hex,
                                  is_newer_version, is_prerelease_tag,
                                  is_safe_download_url, release_notes_excerpt,
-                                 should_notify)
-
+                                 should_notify, update_download_path)
 # --- pure helpers (kept from the original suite) ------------------------------
 
 
@@ -670,6 +670,148 @@ def test_file_sha256_matches_hashlib(tmp_path):
     p.write_bytes(b"some installer bytes")
     assert file_sha256(p) == hashlib.sha256(b"some installer bytes").hexdigest()
     assert file_sha256(tmp_path / "missing.bin") is None
+
+
+def test_the_update_payload_lands_in_the_temp_dir(tmp_path, monkeypatch):
+    """The payload's only consumer is the apply, so it lands where Windows
+    already sweeps it - under the release's own asset name, which is what a
+    reused copy must still answer to."""
+    import core.update_checker as update_checker_module
+
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(update_checker_module.tempfile, "gettempdir",
+                        lambda: str(temp))
+
+    path = update_download_path(
+        "https://github.com/o/r/releases/download/v1.4.5/"
+        "ShamsiTrayPortable-1.4.5.zip")
+
+    assert path == temp / "ShamsiTrayPortable-1.4.5.zip"
+
+
+# --- the installed flavor's payload cleanup ------------------------------------
+
+class _DictSettings:
+    """The value()/setValue() shape the cleanup reads, over a plain dict."""
+
+    def __init__(self, values=None):
+        self.values = dict(values or {})
+
+    def value(self, key, default=None):
+        if key in self.values:
+            return self.values[key]
+        return default
+
+    def setValue(self, key, value):
+        self.values[key] = value
+
+
+def _recorded_installer(tmp_path, monkeypatch, target="1.4.5"):
+    import core.update_checker as update_checker_module
+
+    temp = tmp_path / "Temp"
+    temp.mkdir()
+    monkeypatch.setattr(update_checker_module.tempfile, "gettempdir",
+                        lambda: str(temp))
+    payload = temp / "ShamsiTraySetup-1.4.5.exe"
+    payload.write_bytes(b"MZ-setup")
+    settings = _DictSettings({
+        APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY: str(payload),
+        APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY: target,
+    })
+    return settings, payload
+
+
+def test_a_boot_at_the_recorded_version_removes_the_installer(
+        tmp_path, monkeypatch):
+    """The installer relaunches the app, so the first boot already running
+    the recorded target version is the install's proof and the file's only
+    consumer is gone."""
+    settings, payload = _recorded_installer(tmp_path, monkeypatch)
+
+    assert clear_applied_installer(settings, "1.4.5") == payload
+    assert not payload.exists()
+    assert not settings.value(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
+    assert not settings.value(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY)
+
+
+def test_the_cleanup_pads_versions_like_every_other_comparison(
+        tmp_path, monkeypatch):
+    """``1.4 == 1.4.0``: the release tag and the version resource need not
+    spell the same number of parts."""
+    settings, payload = _recorded_installer(tmp_path, monkeypatch,
+                                            target="1.4")
+
+    assert clear_applied_installer(settings, "1.4.0") == payload
+    assert not payload.exists()
+
+
+def test_a_boot_at_another_version_keeps_the_installer(
+        tmp_path, monkeypatch):
+    """Equality, never «newer»: a later install is not proof THIS file ran."""
+    settings, payload = _recorded_installer(tmp_path, monkeypatch)
+
+    assert clear_applied_installer(settings, "1.4.4") is None
+    assert payload.is_file()
+    assert settings.value(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
+
+
+def test_a_payload_windows_already_swept_only_clears_the_record(
+        tmp_path, monkeypatch):
+    settings, payload = _recorded_installer(tmp_path, monkeypatch)
+    payload.unlink()
+
+    assert clear_applied_installer(settings, "1.4.5") is None
+    assert not settings.value(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
+    assert not settings.value(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY)
+
+
+def test_an_installer_outside_the_temp_dir_is_forgotten_not_deleted(
+        tmp_path, monkeypatch):
+    """The path came out of a settings file: a hand-edited one must never
+    make the app an arbitrary-file-delete primitive."""
+    import core.update_checker as update_checker_module
+
+    temp = tmp_path / "Temp"
+    temp.mkdir()
+    monkeypatch.setattr(update_checker_module.tempfile, "gettempdir",
+                        lambda: str(temp))
+    outside = tmp_path / "elsewhere" / "ShamsiTraySetup-1.4.5.exe"
+    outside.parent.mkdir()
+    outside.write_bytes(b"MZ-setup")
+    settings = _DictSettings({
+        APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY: str(outside),
+        APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY: "1.4.5",
+    })
+
+    assert clear_applied_installer(settings, "1.4.5") is None
+    assert outside.is_file()
+    assert not settings.value(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
+
+
+def test_a_failed_unlink_keeps_the_record_for_a_later_boot(
+        tmp_path, monkeypatch):
+    settings, payload = _recorded_installer(tmp_path, monkeypatch)
+    real_unlink = type(payload).unlink
+
+    def refusing_unlink(self, *args, **kwargs):
+        if self.name == payload.name:
+            raise PermissionError("still running")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(payload), "unlink", refusing_unlink)
+
+    assert clear_applied_installer(settings, "1.4.5") is None
+    assert settings.value(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
+    assert settings.value(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY)
+
+
+def test_an_unrecorded_boot_reads_nothing(tmp_path, monkeypatch):
+    settings = _DictSettings()
+
+    assert clear_applied_installer(settings, "1.4.5") is None
+    assert settings.values == {}
 
 
 # --- update download ----------------------------------------------------------

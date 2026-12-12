@@ -185,6 +185,12 @@ class Config:
     UPDATE_CHECK_ENABLED_SETTING_KEY = "Updates/CheckEnabled"
     LAST_UPDATE_CHECK_SETTING_KEY = "Updates/LastCheckMs"
     IGNORED_UPDATE_VERSION_SETTING_KEY = "Updates/IgnoredVersion"
+    # The setup file an installed copy downloaded and the version it installs:
+    # the first boot already running that version is the install's proof, and
+    # deletes the file. Written before the run ask, so a declined-then-run-later
+    # installer is still cleaned up; both keys clear together.
+    PENDING_INSTALLER_PATH_SETTING_KEY = "Updates/PendingInstallerPath"
+    PENDING_INSTALLER_TARGET_SETTING_KEY = "Updates/PendingInstallerTarget"
     # Dismissed reminder occurrences, a list of the engine's ack-id strings.
     # Read through value() with no type, like the favorites precedent - the
     # caller cleans the list, JsonSettings only stores it.

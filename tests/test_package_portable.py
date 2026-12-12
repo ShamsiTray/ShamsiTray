@@ -700,10 +700,16 @@ def test_the_packaged_bundle_passes_the_updaters_full_swap(
         tmp_path, monkeypatch):
     """The round trip: a real fake install stages the PACKAGED zip + its
     digest as a pending update, and the updater runs its whole
-    verify/stage/swap/postcondition/launch round on it."""
+    verify/stage/swap/postcondition/launch round on it. The bundle's own
+    contents are read first: a successful swap deletes the payload it
+    applied, and pytest's tmp tree sits under the machine's temp dir."""
     from test_portable_updater import Harness
 
     zip_path, digest = package(tmp_path)
+    with zipfile.ZipFile(zip_path) as zf:
+        expected = {name: zf.read(name) for name in zf.namelist()
+                    if not name.endswith("/") and not pc.zip_entry_is_swap_owned(name)}
+
     harness = Harness(tmp_path, monkeypatch)
     harness.record["zip_path"] = str(zip_path)
     harness.record["zip_sha256"] = digest
@@ -711,13 +717,12 @@ def test_the_packaged_bundle_passes_the_updaters_full_swap(
 
     assert harness.run() == um.UPDATED_EXIT
     assert harness.boxes == []
-    with zipfile.ZipFile(zip_path) as zf:
-        for name in zf.namelist():
-            if name.endswith("/") or pc.zip_entry_is_swap_owned(name):
-                continue
-            assert (harness.app_dir / name).read_bytes() == zf.read(name)
+    for name, payload in expected.items():
+        assert (harness.app_dir / name).read_bytes() == payload
     # The staged tree's manifest judged the swap; the live tree keeps it.
     assert (harness.app_dir / pc.MANIFEST_NAME).is_file()
+    # And the payload did its job, so the temp copy is gone.
+    assert not zip_path.exists()
 
 
 def test_a_manifest_that_skips_itself_is_refused_by_the_reader(

@@ -993,6 +993,37 @@ def test_main_keeps_the_backup_while_a_restore_notice_points_at_it(
             / "settings.json").is_file()
 
 
+def test_main_removes_the_installer_the_boot_proves_it_ran(
+        stubbed, monkeypatch, tmp_path):
+    """The installed flavor's setup file is deleted by the first boot already
+    running the version it installed: the installer relaunches the app, so
+    that boot is the proof, and the file's one consumer is gone."""
+    import core.update_checker as update_checker_module
+
+    temp = tmp_path / "Temp"
+    temp.mkdir()
+    monkeypatch.setattr(update_checker_module.tempfile, "gettempdir",
+                        lambda: str(temp))
+    payload = temp / "ShamsiTraySetup-9.9.9.exe"
+    payload.write_bytes(b"MZ-setup")
+    monkeypatch.setattr(APP_CONFIG, "APP_VERSION", "9.9.9")
+
+    from utils.json_settings import JsonSettings
+
+    settings = JsonSettings(APP_CONFIG.SETTINGS_FILE_PATH)
+    settings.setValue(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY,
+                      str(payload))
+    settings.setValue(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY, "9.9.9")
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    assert not payload.exists()
+    settings = JsonSettings(APP_CONFIG.SETTINGS_FILE_PATH)
+    assert not settings.value(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
+    assert not settings.value(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY)
+
+
 # --- the lock-before-heal order --------------------------------------------------
 
 def test_main_takes_the_single_instance_lock_before_the_heal(

@@ -30,6 +30,7 @@ from utils.logger import install_qt_message_handler, setup_logging
 from utils.settings_migration import migrate_from_registry
 from utils.stylesheet_guard import install_stylesheet_guard
 from core.app_controller import SystemTrayIcon
+from core.update_checker import clear_applied_installer
 from ui.widgets.confirm_dialog import ConfirmDialog
 from ui.windows.tutorial_window import TutorialWindow
 
@@ -546,6 +547,12 @@ def main():
             if clean_superseded_backup(APP_CONFIG.APP_DIR,
                                        APP_CONFIG.APP_VERSION):
                 logger.info("portable boot: removed the retired backup tree.")
+
+    # Either flavor's payload goes the same way: a portable zip is removed by
+    # the updater the moment the swap lands, and an installed copy's setup
+    # file by the first boot already running the version it installed. A boot
+    # with nothing recorded is the ordinary case and reads nothing.
+    clear_applied_installer(settings, APP_CONFIG.APP_VERSION)
 
     if not settings.value(APP_CONFIG.TUTORIAL_SHOWN_SETTING_KEY, False, type=bool):
         logger.info("First run detected: Showing tutorial window")

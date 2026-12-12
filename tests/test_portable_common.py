@@ -1071,6 +1071,29 @@ def test_heal_temp_seatbelt_deletes_across_temp_spellings(
     assert not temp_copy.exists()
 
 
+def test_contained_temp_file_accepts_only_a_file_under_the_tempdir(
+        tmp_path, monkeypatch):
+    """The one containment rule both cleanup paths share: a live file under
+    the machine's temp dir, named by a string or by a Path, and nothing
+    else - not a directory, not a missing file, not a path outside."""
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(temp_dir))
+    inside = temp_dir / "ShamsiTraySetup-1.4.5.exe"
+    inside.write_bytes(b"MZ")
+    outside = tmp_path / "elsewhere.exe"
+    outside.write_bytes(b"MZ")
+
+    assert pc.contained_temp_file(str(inside)) == inside
+    assert pc.contained_temp_file(inside) == inside      # the record's Path
+    assert pc.contained_temp_file(outside) is None
+    assert pc.contained_temp_file(temp_dir) is None      # a dir, not a file
+    assert pc.contained_temp_file(str(temp_dir / "gone.exe")) is None
+    assert pc.contained_temp_file("") is None
+    assert pc.contained_temp_file(None) is None
+    assert pc.contained_temp_file(7) is None
+
+
 # --- yielding to a live updater -------------------------------------------------
 
 def _live_record_tree(tmp_path, monkeypatch, state="applying", target=None):
