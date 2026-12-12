@@ -228,6 +228,19 @@ def redirect_shared_log_handlers(tmp_path, monkeypatch):
 
 
 @pytest.fixture
+def isolated_local_temp(tmp_path, monkeypatch):
+    """Point the second temp root at a folder this test owns.
+
+    pytest's ``tmp_path`` sits under the real ``%LOCALAPPDATA%\\Temp``, and
+    ``portable_common.temp_roots()`` also asks that folder (the shell's
+    zip-launch extraction lands there). Left real, a fixture path meant to be
+    "outside the temp dir" would still read as contained, so the portable
+    suites below opt in through ``pytest.mark.usefixtures``.
+    """
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "LocalAppData"))
+
+
+@pytest.fixture
 def user_data(tmp_path, monkeypatch):
     """Redirect every per-user data path to a fresh temp directory."""
     data_dir = tmp_path / "appdata"

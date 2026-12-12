@@ -21,6 +21,10 @@ import pytest
 import portable_common as pc
 import updater_main as um
 
+# tmp_path lives under the real %LOCALAPPDATA%\Temp, which is also a temp
+# root, so the "outside the temp dir" fixtures below need it pointed away.
+pytestmark = pytest.mark.usefixtures("isolated_local_temp")
+
 TARGET = "2.0.0.1"
 NEW_EXE = b"new-exe-bytes"
 OLD_EXE = b"old-exe-bytes"
