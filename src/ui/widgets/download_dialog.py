@@ -21,8 +21,8 @@ Design notes:
   the close path go through ``reject`` so they cancel the download too.
 - Draggable from blank surfaces, like every other frameless card.
 """
-from PySide6.QtCore import QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter
+from PySide6.QtCore import QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import (QColor, QFont, QIcon, QPainter, QPainterPath, QPen)
 from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QProgressBar,
                              QVBoxLayout)
 
@@ -41,26 +41,159 @@ def _mb_str(value: int) -> str:
 
 
 class DownloadProgressBar(QProgressBar):
-    """Paint the percentage over both sides of the right-to-left fill."""
+    """One capsule in both states, filled edge to edge and never squared.
+
+    The stylesheet route painted two different objects: the determinate
+    ``::chunk`` honoured its radius only once it was wider than it was tall,
+    so the first percent was a square sliver, and Qt's busy chunk ignored the
+    radius outright - a full-height square sliding across the bar, which is
+    what a download looks like in the second before the first byte arrives.
+    Both states are painted here instead, out of one geometry: the fill spans
+    the groove's whole inner height, folds into a pill once it is narrower
+    than that height, and is clipped to the groove so its ends follow the
+    bar's rounded edge. The busy state is the same pill, sliding.
+    """
+
+    # The groove's corner radius, shared with the stylesheet below.
+    GROOVE_RADIUS_PX = 7
+    # The radius of the groove's inner shape: the fill is clipped to it, so its
+    # ends follow the bar's own rounded edge instead of poking past a corner.
+    FILL_RADIUS_PX = 6
+    # The busy pill's width, as a share of the groove, and how far it travels
+    # per tick: one sweep takes about 3.5 s.
+    BUSY_FRACTION = 0.34
+    BUSY_STEP_MS = 30
+    BUSY_PHASE_STEP = 0.0085
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._busy_phase = 0.0
+        self._busy_timer = QTimer(self)
+        self._busy_timer.setInterval(self.BUSY_STEP_MS)
+        self._busy_timer.timeout.connect(self._advance_busy)
+
+    # --- the busy sweep ---------------------------------------------------------
+
+    def _advance_busy(self):
+        self._busy_phase = (self._busy_phase + self.BUSY_PHASE_STEP) % 1.0
+        self.update()
+
+    def _sync_busy(self):
+        """Run the sweep only while it can be seen: a busy, visible bar."""
+        busy = self.maximum() == 0 and self.isVisible()
+        if busy and not self._busy_timer.isActive():
+            self._busy_timer.start()
+        elif not busy and self._busy_timer.isActive():
+            self._busy_timer.stop()
+
+    def setRange(self, minimum, maximum):  # noqa: N802 - Qt's own name
+        super().setRange(minimum, maximum)
+        self._busy_phase = 0.0
+        self._sync_busy()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_busy()
+
+    def hideEvent(self, event):
+        self._busy_timer.stop()
+        super().hideEvent(event)
+
+    # --- painting ---------------------------------------------------------------
+
+    def _fill_path(self, track, left, width, *, anchored_left=False,
+                   anchored_right=False):
+        """The fill shape: rounded where it is free, squared where it is not.
+
+        A stadium drawn at the groove's edge rounded off a few pixels early,
+        leaving a crescent of empty groove above and below the fill's own edge
+        - the sliver visible at the right end of every determinate fill. So an
+        end that stands ON the groove's edge is extended past the track and
+        squared, leaving the groove clip to round it; the free end keeps the
+        pill radius, which is what turns one percent into a dot. A fill that
+        covers the whole track is the track.
+        """
+        if anchored_left and anchored_right:
+            path = QPainterPath()
+            path.addRect(track)
+            return path
+        radius = min(track.height() / 2, width / 2)
+        start, end = left, left + width
+        if anchored_left:
+            start -= radius
+        if anchored_right:
+            end += radius
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(start, track.top(), end - start,
+                                   track.height()),
+                            radius, radius)
+        return path
+
+    def _draw_fill(self, painter, track, left, width, *, anchored_left,
+                   anchored_right):
+        """Paint one fill through ``_fill_path`` (the brush is already set)."""
+        painter.drawPath(self._fill_path(track, left, width,
+                                        anchored_left=anchored_left,
+                                        anchored_right=anchored_right))
 
     def paintEvent(self, event):
-        super().paintEvent(event)
-        if self.maximum() == 0:
-            return
         palette = APP_CONFIG.get_current_palette()
         ground = palette["INPUT_BG_COLOR"]
         fill = palette["ACCENT_COLOR"]
         empty_ink = legible_on(palette["TEXT_COLOR"], ground, 4.5)
         filled_ink = max(("#000000", "#ffffff"),
                          key=lambda color: contrast_ratio(QColor(color), QColor(fill)))
+
         painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        outer = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        painter.setPen(QPen(QColor(palette["CALENDAR_BORDER_COLOR"]), 1))
+        painter.setBrush(QColor(ground))
+        painter.drawRoundedRect(outer, self.GROOVE_RADIUS_PX,
+                                self.GROOVE_RADIUS_PX)
+
+        # The fill's own ground: the groove inside its border, clipped to the
+        # groove's rounded shape so a sliding pill never paints a corner.
+        track = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        split = self.width()
+        if track.width() > 0 and track.height() > 0:
+            clip = QPainterPath()
+            clip.addRoundedRect(track, self.FILL_RADIUS_PX, self.FILL_RADIUS_PX)
+            painter.setClipPath(clip)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(fill))
+            if self.maximum() == 0:
+                # Busy: the pill sweeps in from the right (RTL) and out of the
+                # left edge, its ends clipped by the groove.
+                width = max(track.height(), track.width() * self.BUSY_FRACTION)
+                travel = track.width() + width
+                left = track.right() - self._busy_phase * travel
+                self._draw_fill(
+                    painter, track, left, width,
+                    anchored_left=left <= track.left(),
+                    anchored_right=left + width >= track.right())
+            else:
+                value = max(0, min(self.maximum(), self.value()))
+                fraction = value / self.maximum()
+                if fraction > 0:
+                    # A tiny percentage keeps one full bar height as its width,
+                    # so the first percent is a round dot, never a sliver.
+                    width = max(track.height(), track.width() * fraction)
+                    left = track.right() - width
+                    self._draw_fill(painter, track, left, width,
+                                    anchored_left=fraction >= 1.0,
+                                    anchored_right=True)
+                    split = left
+            painter.setClipping(False)
+
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         font = QFont(APP_CONFIG.FONT_FAMILY)
         font.setPixelSize(13)
         font.setBold(True)
         painter.setFont(font)
-        text = f"{to_persian_digits(self.value())}٪"
-        split = self.width() * (1 - self.value() / 100)
+        if self.maximum() == 0:
+            return
+        text = f"{to_persian_digits(max(0, min(self.maximum(), self.value())))}٪"
         painter.setClipRect(QRectF(0, 0, split, self.height()))
         painter.setPen(QColor(empty_ink))
         painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, text)
@@ -229,10 +362,13 @@ class DownloadUpdateDialog(HoverDriverMixin, FramelessDragMixin, QDialog):
         self.message_label.setStyleSheet(
             f"color: {palette['TEXT_COLOR']}; font-family: '{APP_CONFIG.FONT_FAMILY}'; "
             f"font-size: 13px; background: transparent; border: none;")
+        # Only the frame comes from the sheet: the groove and the fill are both
+        # painted in `DownloadProgressBar.paintEvent`, because a `::chunk` rule
+        # squares off at the small widths and Qt's busy chunk ignores it.
         self.progress.setStyleSheet(
             f"QProgressBar {{ background-color: {palette['INPUT_BG_COLOR']};"
-            f" border: 1px solid {palette['CALENDAR_BORDER_COLOR']}; border-radius: 7px; }}"
-            f"QProgressBar::chunk {{ background-color: {palette['ACCENT_COLOR']}; border-radius: 6px; }}")
+            f" border: 1px solid {palette['CALENDAR_BORDER_COLOR']};"
+            f" border-radius: {DownloadProgressBar.GROOVE_RADIUS_PX}px; }}")
         self.status_label.setStyleSheet(
             f"color: {palette['ACCENT_COLOR']}; font-family: '{APP_CONFIG.FONT_FAMILY}'; "
             f"font-size: 12px; font-weight: bold; background: transparent; border: none;")

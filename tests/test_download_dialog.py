@@ -1,6 +1,7 @@
 """Tests for ui.widgets.download_dialog: the themed installer-download card."""
 import pytest
 from PySide6.QtCore import QRect, Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QApplication
 
 from config import APP_CONFIG
@@ -177,6 +178,164 @@ def test_reject_path_emits_canceled(qtbot):
     assert canceled == [1]
 
 
+def _accent_box(image, colour: QColor, tolerance: int = 12):
+    """The bounding box of ``colour``'s pixels, in device pixels, or None.
+
+    ``QRect``'s right/bottom are inclusive, so the size is computed from the
+    extremes rather than read off the rect."""
+    xs: list = []
+    ys: list = []
+    for y in range(image.height()):
+        for x in range(image.width()):
+            pixel = image.pixelColor(x, y)
+            if (abs(pixel.red() - colour.red()) <= tolerance
+                    and abs(pixel.green() - colour.green()) <= tolerance
+                    and abs(pixel.blue() - colour.blue()) <= tolerance):
+                xs.append(x)
+                ys.append(y)
+    if not xs:
+        return None
+    return QRect(min(xs), min(ys), max(xs) - min(xs) + 1, max(ys) - min(ys) + 1)
+
+
+def test_the_fill_spans_the_bar_and_rounds_at_every_percentage(qtbot):
+    """One shape from the first percent to the last.
+
+    The fill covers the groove's whole inner height - the look the stock
+    ``::chunk`` had - and folds into a dot while it is narrower than that
+    height, so 1% is never the square sliver the chunk rule painted. Nothing
+    is filled at 0%, and the groove's border still shows through."""
+    dialog = DownloadUpdateDialog("1.4.0")
+    qtbot.addWidget(dialog)
+    dialog.show()
+    QApplication.processEvents()
+    bar = dialog.progress
+    palette = APP_CONFIG.get_current_palette()
+    accent = QColor(palette["ACCENT_COLOR"])
+    border = QColor(palette["CALENDAR_BORDER_COLOR"])
+    inner_height = bar.height() - 2
+
+    dialog.set_progress(0, 100)
+    QApplication.processEvents()
+    image = bar.grab().toImage()
+    scale = image.devicePixelRatio()
+    assert _accent_box(image, accent) is None
+    assert image.pixelColor(image.width() // 2, 0) == border
+
+    dialog.set_progress(1, 100)
+    QApplication.processEvents()
+    image = bar.grab().toImage()
+    box = _accent_box(image, accent)
+    # Full height, and a dot as wide as the track is tall.
+    assert abs(box.height() / scale - inner_height) <= 2
+    assert abs(box.width() / scale - inner_height) <= 3
+    # Rounded: the dot's top-left corner is outside it.
+    assert image.pixelColor(box.left() + 1, box.top() + 1) != accent
+
+    dialog.set_progress(50, 100)
+    QApplication.processEvents()
+    image = bar.grab().toImage()
+    box = _accent_box(image, accent)
+    assert abs(box.height() / scale - inner_height) <= 2
+    # Still the full height, and filling from the right edge (RTL).
+    assert box.right() >= image.width() - 3
+
+
+def _is_colour(pixel, colour: QColor, tolerance: int = 12) -> bool:
+    return (abs(pixel.red() - colour.red()) <= tolerance
+            and abs(pixel.green() - colour.green()) <= tolerance
+            and abs(pixel.blue() - colour.blue()) <= tolerance)
+
+
+def _column_span(image, x, colour: QColor) -> int:
+    """The accent pixels in one column, as a contiguous height estimate."""
+    ys = [y for y in range(image.height())
+          if _is_colour(image.pixelColor(x, y), colour)]
+    return max(ys) - min(ys) + 1 if ys else 0
+
+
+def test_the_fill_meets_the_groove_edge_without_a_crescent(qtbot):
+    """The anchored end of the determinate fill reaches the groove's own edge.
+
+    The fill used to be a stadium at both ends, so its right end rounded off
+    roughly five pixels early and left a crescent of empty groove above and
+    below - the sliver a download showed at the right edge of every
+    percentage. The anchored end is now squared, extended past the track and
+    clipped by the groove, so only the groove's own corner rounding remains."""
+    dialog = DownloadUpdateDialog("1.4.0")
+    qtbot.addWidget(dialog)
+    dialog.show()
+    QApplication.processEvents()
+    bar = dialog.progress
+    accent = QColor(APP_CONFIG.get_current_palette()["ACCENT_COLOR"])
+    inner_height = bar.height() - 2
+
+    dialog.set_progress(50, 100)
+    QApplication.processEvents()
+    image = bar.grab().toImage()
+    scale = image.devicePixelRatio()
+    box = _accent_box(image, accent)
+    assert box is not None
+    assert box.right() >= image.width() - round(3 * scale)
+    # A stadium here left ~18% of the inner height in its last column; the
+    # groove clip leaves over half of it.
+    assert _column_span(image, box.right(), accent) / scale >= 0.4 * inner_height
+
+    # A whole track is the track: both ends ride the groove's clip.
+    dialog.set_progress(100, 100)
+    QApplication.processEvents()
+    full = bar.grab().toImage()
+    full_box = _accent_box(full, accent)
+    assert _column_span(full, full_box.right(), accent) / scale >= 0.4 * inner_height
+    assert _column_span(full, full_box.left(), accent) / scale >= 0.4 * inner_height
+
+
+def test_the_busy_bar_is_the_same_pill_and_never_a_square(qtbot):
+    """The second before the first byte lands.
+
+    Qt's own busy chunk ignored the sheet's radius and painted a full-height
+    square sliding across the bar; the sweep is the determinate fill's own pill
+    so the shape never changes between the two states."""
+    dialog = DownloadUpdateDialog("1.4.0")
+    qtbot.addWidget(dialog)
+    dialog.show()
+    QApplication.processEvents()
+    bar = dialog.progress
+    bar._busy_timer.stop()
+    accent = QColor(APP_CONFIG.get_current_palette()["ACCENT_COLOR"])
+    inner_height = bar.height() - 2
+
+    lefts = []
+    for phase in (0.25, 0.6):
+        bar._busy_phase = phase
+        image = bar.grab().toImage()
+        scale = image.devicePixelRatio()
+        box = _accent_box(image, accent)
+        assert box is not None
+        assert abs(box.height() / scale - inner_height) <= 2
+        assert image.pixelColor(box.left() + 1, box.top() + 1) != accent
+        lefts.append(box.left())
+    # It sweeps right to left, the direction the fill grows.
+    assert lefts[0] > lefts[1]
+
+
+def test_the_busy_sweep_runs_only_while_it_can_be_seen(qtbot):
+    """A hidden bar has nothing to animate, and a determinate one has no
+    sweep at all - one timer, started and stopped by the states that need it."""
+    dialog = DownloadUpdateDialog("1.4.0")
+    qtbot.addWidget(dialog)
+    assert not dialog.progress._busy_timer.isActive()
+    dialog.show()
+    QApplication.processEvents()
+    assert dialog.progress._busy_timer.isActive()
+    dialog.set_progress(1, 100)
+    assert not dialog.progress._busy_timer.isActive()
+    dialog.set_progress(1, -1)  # unknown total: busy again
+    assert dialog.progress._busy_timer.isActive()
+    dialog.hide()
+    assert not dialog.progress._busy_timer.isActive()
+
+
 def test_update_styles_and_paint(qtbot):
     dialog = DownloadUpdateDialog("1.4.0")
     qtbot.addWidget(dialog)
@@ -184,7 +343,10 @@ def test_update_styles_and_paint(qtbot):
     palette = APP_CONFIG.get_current_palette()
     dialog.update_styles()
     assert palette["ACCENT_COLOR"] in dialog.status_label.styleSheet()
-    assert palette["ACCENT_COLOR"] in dialog.progress.styleSheet()
+    # The bar's sheet carries the groove only; the fill is painted (its accent
+    # is pinned by the pixel tests above).
+    assert palette["INPUT_BG_COLOR"] in dialog.progress.styleSheet()
+    assert palette["CALENDAR_BORDER_COLOR"] in dialog.progress.styleSheet()
     assert dialog.cancel_button.styleSheet()
     pixmap = dialog.grab()  # exercises paintEvent's rounded card
     assert not pixmap.isNull()
