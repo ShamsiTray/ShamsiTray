@@ -32,6 +32,7 @@ from ui.windows.event_manager_window import (AUTO_DELETE_MARKER,
                                              SEARCH_DEBOUNCE_MS,
                                              _event_date_label)
 from utils.event_io import recurrence_of_key as _event_recurrence
+from utils.display_text import PDI, RLI
 from ui.widgets.checkbox import CustomCheckbox
 from ui.widgets.event_input import (EventInputWidget,
                                     REMINDER_PAST_HINT, _ElidingLabel)
@@ -4027,6 +4028,32 @@ def test_confirm_dialog_choose_returns_clicked_action(qtbot):
     QTest.mouseClick(ghost.buttons[2], Qt.MouseButton.LeftButton)
     assert ghost.choice == "فردا دوباره بپرس"
     assert ghost.result() == int(QDialog.DialogCode.Rejected)
+
+
+def test_a_mixed_script_caption_paints_in_rtl_and_answers_in_its_own_wording(qtbot):
+    """A styled button lays its caption out left to right whatever the app's
+    direction says, so «صفحه Releases» painted with the Persian at the left
+    edge. The display form is one RTL isolate around the caption, and the words
+    a caller reads back stay the ones it passed - which is what the update
+    flow's ``choice == "صفحه Releases"`` branch compares against."""
+    dialog = ConfirmDialog(None, "بروزرسانی جدید", "متن",
+                           actions=[("صفحه Releases", "ghost"), ("باشه", "accent")])
+    qtbot.addWidget(dialog)
+    button = dialog.buttons[0]
+    assert button.text() == f"{RLI}صفحه Releases{PDI}"
+    assert button.accessibleName() == "صفحه Releases"
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    assert dialog.choice == "صفحه Releases"
+
+
+def test_a_replaced_notice_re_words_its_caption_the_same_way(qtbot):
+    """`apply_notice` reads the caption it is re-wording from the button itself,
+    so the re-word has to pass through the same display form."""
+    dialog = ConfirmDialog(None, "قدیمی", "متن", actions=[("باشه", "accent")])
+    qtbot.addWidget(dialog)
+    dialog.apply_notice("جدید", "متن تازه", button_text="صفحه Releases")
+    assert dialog.buttons[0].text() == f"{RLI}صفحه Releases{PDI}"
+    assert dialog.buttons[0].accessibleName() == "صفحه Releases"
 
 
 def test_confirm_dialog_choose_returns_none_when_dismissed(qtbot, monkeypatch):
