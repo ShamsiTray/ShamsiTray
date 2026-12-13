@@ -23,7 +23,6 @@ from core.app_controller import (AUTO_CHECK_MAX_RETRIES, AUTO_CHECK_RETRY_DELAY_
 from ui.widgets.checkbox import IconCheckboxActionWidget
 from ui.widgets.menu_widgets import MenuActionWidget
 from ui.windows.event_manager_window import EventManagerWindow
-from utils.display_text import strip_marks
 from utils.event_io import REMINDER_DAILY_FIELD, REMINDER_FIELD
 
 
@@ -481,11 +480,15 @@ def test_auto_popup_without_holiday_refresh_has_no_extra_line(tray, monkeypatch)
 
 def test_update_popup_shows_the_release_notes(tray, monkeypatch):
     """The offer carries the changelog the checker reduced from the release
-    body - the download decision is informed before the asset is fetched."""
+    body - the download decision is informed before the asset is fetched - and
+    the card renders it as its own block rather than printing the excerpt's
+    structure marks."""
     dialog = _capture_popup_dialog(tray, monkeypatch,
                                    notes="Added the portable updater\nFixed a typo")
-    assert strip_marks(dialog.detail_label.text()).split("\n") == [
-        "Added the portable updater", "Fixed a typo"]
+    text = dialog.detail_label.text()
+    assert "Added the portable updater" in text and "Fixed a typo" in text
+    assert "# " not in text and "- " not in text
+    assert dialog.detail_label.textFormat().name == "RichText"
 
 
 def test_the_release_notes_box_reads_left_to_right(tray, monkeypatch):
@@ -503,12 +506,13 @@ def test_the_release_notes_box_reads_left_to_right(tray, monkeypatch):
 
 def test_update_popup_notes_scroll_instead_of_growing_the_card(tray, monkeypatch):
     """A release's notes are prose of unknown length: the card keeps its height
-    and the box scrolls past the notes' line budget instead of walking off the
-    work area. The text past the cap stays reachable - the label keeps its full
-    height inside a shorter viewport, which is what makes the rail appear."""
-    notes = "\n".join(f"line {i}" for i in range(14))
+    and the box scrolls past the notes' visible window instead of walking off
+    the work area. The text past the window stays reachable - the label keeps
+    its full height inside a shorter viewport, which is what makes the rail
+    appear - and the window is the VIEW budget, not the content's bound."""
+    notes = "\n".join(f"line {i}" for i in range(40))
     dialog = _capture_popup_dialog(tray, monkeypatch, notes=notes)
-    assert dialog._detail_line_cap == controller_module.RELEASE_NOTES_MAX_LINES
+    assert dialog._detail_line_cap == controller_module.RELEASE_NOTES_VIEW_LINES
     scroll = dialog._event_preview_scroll
     assert scroll is not None
     assert dialog.detail_label.height() > scroll.height()
@@ -583,7 +587,7 @@ def test_update_popup_notes_and_holiday_line_share_the_round(tray, monkeypatch):
     tray._round_was_manual = True
     tray._round_holidays_state = controller_module.HOLIDAYS_STATE_UPDATED
     dialog = _capture_popup_dialog(tray, monkeypatch, notes="Changes")
-    assert strip_marks(dialog.detail_label.text()) == "Changes"
+    assert "Changes" in dialog.detail_label.text()
     assert "فایل تعطیلات هم به‌روزرسانی شد." in dialog.message_label.text()
 
 
@@ -1119,7 +1123,8 @@ def _drive_round(tray, app_state, holidays_state, manual=True):
     tray._manual_update_check = manual
     tray._on_round_finished(app_state, holidays_state)
     tray._on_check_concluded(app_state in (controller_module.APP_STATE_FAILED,
-                                           controller_module.APP_STATE_UNAVAILABLE))
+                                           controller_module.APP_STATE_UNAVAILABLE,
+                                           controller_module.APP_STATE_LIMITED))
 
 
 def test_manual_round_current_updated_notifies_holiday_refresh(tray, monkeypatch):
@@ -1165,12 +1170,107 @@ def test_manual_round_failed_updated_reports_both_halves(tray, monkeypatch):
     assert "فایل تعطیلات به‌روزرسانی شد، اما بررسی برنامه ناموفق بود." in _notice(notified)
 
 
-def test_manual_round_failed_failed_keeps_the_offline_dialog(tray, monkeypatch):
+def test_manual_round_failed_failed_names_no_internet_it_does_not_know(tray, monkeypatch):
+    """A round with no recorded cause gets the bare sentence: the old text told
+    every failure to «اتصال اینترنت را بررسی کنید», which is a claim the app can
+    only make when the transport actually reports it."""
     notified = _notify_recorder(monkeypatch)
+    monkeypatch.setattr(tray.update_checker, "app_failure_reason", lambda: "")
     _drive_round(tray, controller_module.APP_STATE_FAILED,
                  controller_module.HOLIDAYS_STATE_FAILED)
     assert len(notified) == 1
-    assert "اینترنت را بررسی کنید" in _notice(notified)
+    assert "بررسی بروزرسانی ناموفق بود." in _notice(notified)
+    assert "اینترنت" not in _notice(notified)
+
+
+@pytest.mark.parametrize("cause, wording", [
+    (controller_module.FAILURE_UNREACHABLE, "اتصال به GitHub برقرار نشد."),
+    (controller_module.FAILURE_SLOW, "GitHub در زمان مقرر پاسخ نداد."),
+    (controller_module.FAILURE_SERVER, "پاسخ GitHub قابل استفاده نبود."),
+])
+def test_each_failure_cause_keeps_its_own_wording(tray, monkeypatch, cause, wording):
+    """Three different facts, three sentences: a slow answer and a refused
+    payload have nothing to do with the user's connection."""
+    notified = _notify_recorder(monkeypatch)
+    monkeypatch.setattr(tray.update_checker, "app_failure_reason", lambda: cause)
+    _drive_round(tray, controller_module.APP_STATE_FAILED,
+                 controller_module.HOLIDAYS_STATE_FAILED)
+    assert len(notified) == 1
+    assert wording in _notice(notified)
+
+
+def test_a_limited_round_reports_the_pause_not_a_failure(tray, monkeypatch):
+    """The user's own report: repeated presses ended in «اتصال اینترنت را بررسی
+    کنید». A refusal is neither a failure nor a broken connection, and the wait
+    the server named is the useful part of the answer."""
+    notified = _notify_recorder(monkeypatch)
+    monkeypatch.setattr(tray.update_checker, "limit_wait_seconds", lambda: 300)
+    _drive_round(tray, controller_module.APP_STATE_LIMITED,
+                 controller_module.HOLIDAYS_STATE_CURRENT)
+    assert len(notified) == 1
+    message = _notice(notified)
+    assert "محدود کرده است" in message
+    assert "۵ دقیقه دیگر" in message
+    assert "ناموفق" not in message
+    assert notified[0][1].get("danger") in (None, False)
+
+
+def test_a_limited_round_still_reports_a_holiday_refresh(tray, monkeypatch):
+    notified = _notify_recorder(monkeypatch)
+    monkeypatch.setattr(tray.update_checker, "limit_wait_seconds", lambda: 30)
+    _drive_round(tray, controller_module.APP_STATE_LIMITED,
+                 controller_module.HOLIDAYS_STATE_UPDATED)
+    message = _notice(notified)
+    assert "به‌زودی" in message          # under a minute: no invented deadline
+    assert "فایل تعطیلات به‌روزرسانی شد." in message
+
+
+def test_the_limited_notice_never_stacks_over_the_update_popup(tray, monkeypatch):
+    notified = _notify_recorder(monkeypatch)
+    monkeypatch.setattr(tray.update_checker, "limit_wait_seconds", lambda: 300)
+    tray._update_popup_pending = True
+    _drive_round(tray, controller_module.APP_STATE_LIMITED,
+                 controller_module.HOLIDAYS_STATE_CURRENT)
+    assert notified == []
+
+
+def test_a_press_during_a_pause_reports_the_wait_without_asking_github(tray, monkeypatch):
+    """A second press is refused by the checker's own gate - and says why,
+    instead of failing silently or blaming the connection."""
+    notified = _notify_recorder(monkeypatch)
+    monkeypatch.setattr(tray.update_checker, "is_rate_limited", lambda: True)
+    monkeypatch.setattr(tray.update_checker, "limit_wait_seconds", lambda: 120)
+    tray._manual_update_check = False
+    tray._check_for_updates(manual=True)
+    assert tray._manual_update_check is False   # no round was started
+    assert "۲ دقیقه دیگر" in _notice(notified)
+
+
+def test_a_limited_round_backs_off_to_the_servers_own_reset(tray, monkeypatch):
+    """Retrying sooner than the server allows is what turns a pause into a ban:
+    the retry is armed at the reset, not at the ordinary ten minutes."""
+    tray._manual_update_check = False
+    tray._auto_check_retries = 0
+    monkeypatch.setattr(tray.update_checker, "is_rate_limited", lambda: True)
+    monkeypatch.setattr(tray.update_checker, "limit_wait_seconds", lambda: 1200)
+    tray._on_round_finished(controller_module.APP_STATE_LIMITED,
+                            controller_module.HOLIDAYS_STATE_CURRENT)
+    tray._on_check_concluded(True)
+    assert tray._auto_check_retries == 1
+    assert tray._auto_check_retry_timer.interval() == 20 * 60 * 1000
+
+
+def test_a_long_pause_is_clamped_to_the_sessions_own_horizon(tray, monkeypatch):
+    """A reset an hour and a half away is real, but a session should not sit on
+    it that long: the wait is clamped to the hourly re-arm."""
+    tray._manual_update_check = False
+    tray._auto_check_retries = 0
+    monkeypatch.setattr(tray.update_checker, "is_rate_limited", lambda: True)
+    monkeypatch.setattr(tray.update_checker, "limit_wait_seconds", lambda: 5400)
+    tray._on_round_finished(controller_module.APP_STATE_LIMITED,
+                            controller_module.HOLIDAYS_STATE_CURRENT)
+    tray._on_check_concluded(True)
+    assert tray._auto_check_retry_timer.interval() == controller_module.AUTO_CHECK_REARM_INTERVAL_MS
 
 
 def test_automatic_round_is_silent_whatever_happens(tray, monkeypatch):

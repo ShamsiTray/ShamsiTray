@@ -56,14 +56,18 @@ from ui.widgets.download_dialog import DownloadUpdateDialog
 from core.update_checker import (
     APP_STATE_CURRENT,
     APP_STATE_FAILED,
+    APP_STATE_LIMITED,
     APP_STATE_SKIPPED,
     APP_STATE_UNAVAILABLE,
     APP_STATE_UPDATE_FOUND,
     DAY_MS,
+    FAILURE_SERVER,
+    FAILURE_SLOW,
+    FAILURE_UNREACHABLE,
     HOLIDAYS_STATE_CURRENT,
     HOLIDAYS_STATE_FAILED,
     HOLIDAYS_STATE_UPDATED,
-    RELEASE_NOTES_MAX_LINES,
+    RELEASE_NOTES_VIEW_LINES,
     UpdateChecker,
     file_sha256,
     should_notify,
@@ -750,7 +754,17 @@ class SystemTrayIcon(QSystemTrayIcon):
         if started:
             self._manual_update_check = manual
             logger.info(f"Checking for updates ({'manual' if manual else 'automatic'}).")
-        elif manual:
+            return
+        if self.update_checker.is_rate_limited():
+            # GitHub refused the last round and named when it will accept
+            # again. A press before then is not a failure and must not be
+            # worded as one (or retried into a longer ban).
+            wait_s = self.update_checker.limit_wait_seconds()
+            logger.info("Update check not started: GitHub asked for a %ss pause.", wait_s)
+            if manual:
+                self._notify_update_limited(wait_s)
+            return
+        if manual:
             # A manual press during a running round marks that round as manual,
             # so it reports to the user when it concludes - UNLESS the busy
             # round is the quiet holidays-only refresh, which must never
@@ -777,13 +791,24 @@ class SystemTrayIcon(QSystemTrayIcon):
         # _on_round_finished has already consumed _manual_update_check into
         # _round_was_manual by the time this runs, so the live flag is always
         # False here.
-        if not self._round_was_manual and self._auto_check_retries < AUTO_CHECK_MAX_RETRIES:
-            self._auto_check_retries += 1
-            logger.warning(
-                f"Automatic update check failed; retry "
-                f"{self._auto_check_retries}/{AUTO_CHECK_MAX_RETRIES} in {AUTO_CHECK_RETRY_DELAY_MS // 60000} minutes.")
-            self._defer("_auto_check_retry_timer", AUTO_CHECK_RETRY_DELAY_MS,
-                        self._auto_check_updates)
+        if self._round_was_manual or self._auto_check_retries >= AUTO_CHECK_MAX_RETRIES:
+            return
+        self._auto_check_retries += 1
+        delay_ms = AUTO_CHECK_RETRY_DELAY_MS
+        if self.update_checker.is_rate_limited():
+            # Retrying a refusal sooner than the server allows is what escalates
+            # a rate limit into a ban. The wait the reset names IS the retry
+            # delay (within the session's own bounds), so the round resumes the
+            # moment it can actually succeed.
+            wait_ms = self.update_checker.limit_wait_seconds() * 1000
+            delay_ms = max(AUTO_CHECK_RETRY_DELAY_MS,
+                           min(wait_ms, AUTO_CHECK_REARM_INTERVAL_MS))
+        logger.warning(
+            f"Automatic update check failed; retry "
+            f"{self._auto_check_retries}/{AUTO_CHECK_MAX_RETRIES} in "
+            f"{max(1, delay_ms // 60000)} minutes.")
+        self._defer("_auto_check_retry_timer", delay_ms,
+                    self._auto_check_updates)
 
     def _on_app_update_available(self, version: str, asset_url: str, sha256: str,
                                  notes: str = ""):
@@ -928,9 +953,10 @@ class SystemTrayIcon(QSystemTrayIcon):
             # download = accent, ignore = red (it silences this version),
             # remind later = quiet ghost. Rotate glyph marks it as an update.
             # The offer carries the release's own notes, which the checker
-            # already reduced to readable lines - the download decision is
-            # informed BEFORE the asset is fetched. The notes box scrolls past
-            # its line budget instead of growing the card off the work area.
+            # already shaped into sections and rows - the download decision is
+            # informed BEFORE the asset is fetched. The box is a WINDOW on the
+            # whole changelog (a fixed number of lines, scrolling past it), so
+            # nothing a release says is silently dropped to fit the card.
             # Changelogs are written in English, so the box is rendered as an
             # English block: its own reading direction (bullets, punctuation
             # and the mixed-in Persian names keep their order) with the rail on
@@ -950,9 +976,9 @@ class SystemTrayIcon(QSystemTrayIcon):
             # monitor presents there too.
             dialog = ConfirmDialog(
                 None, "بروزرسانی جدید", message,
-                detail=notes, detail_ltr=True,
+                detail=notes, detail_ltr=True, detail_rich=bool(notes),
                 glyph=APP_CONFIG.FAS.FA_ARROWS_ROTATE,
-                detail_max_lines=RELEASE_NOTES_MAX_LINES if notes else None,
+                detail_max_lines=RELEASE_NOTES_VIEW_LINES if notes else None,
                 # The badge takes the accent: this is an offer, not a warning.
                 # «نادیده گرفتن» stays the one red button on the card.
                 danger=False,
@@ -1279,8 +1305,9 @@ class SystemTrayIcon(QSystemTrayIcon):
         | current      | current  | both up to date                                |
         | current      | failed   | app current, holiday check failed              |
         | unavailable  | any      | newer release exists, safe download impossible |
+        | limited      | any      | GitHub asked for a pause; names when it resumes |
         | failed       | updated  | holidays refreshed, app check failed           |
-        | failed       | other    | existing offline dialog                        |
+        | failed       | other    | app check failed, worded by its own cause      |
         | update found | any      | the update popup (+ line if holidays new)      |
 
         A failed holiday fetch also arms the quiet holidays-only retry for
@@ -1360,7 +1387,25 @@ class SystemTrayIcon(QSystemTrayIcon):
                     glyph=APP_CONFIG.FAS.FA_ARROWS_ROTATE,
                     key=UPDATE_CHECK_NOTICE_KEY,
                     screen=self._tray_screen())
+        elif app_state == APP_STATE_LIMITED:
+            # GitHub refused the round and said when it will accept again. That
+            # is not a failure and not the user's network: saying so is the
+            # whole point, and the wait it names is what the message must carry.
+            self._notify_update_limited(self.update_checker.limit_wait_seconds(),
+                                        holidays_state)
         elif app_state == APP_STATE_FAILED:
+            # Each failure cause keeps its own wording: a slow answer or a
+            # refused payload has nothing to do with the user's connection, and
+            # blaming it there is what made an ordinary slow round read as
+            # "no internet".
+            cause = self.update_checker.app_failure_reason()
+            reason = {
+                FAILURE_UNREACHABLE: "اتصال به GitHub برقرار نشد.",
+                FAILURE_SLOW: "GitHub در زمان مقرر پاسخ نداد.",
+                FAILURE_SERVER: "پاسخ GitHub قابل استفاده نبود.",
+            }.get(cause, "")
+            detail_line = (f"بررسی بروزرسانی ناموفق بود؛ {reason}"
+                           if reason else "بررسی بروزرسانی ناموفق بود.")
             if holidays_state == HOLIDAYS_STATE_UPDATED:
                 ConfirmDialog.notify(
                     None, "بررسی بروزرسانی",
@@ -1370,11 +1415,40 @@ class SystemTrayIcon(QSystemTrayIcon):
                     screen=self._tray_screen())
             else:
                 ConfirmDialog.notify(
-                    None, "بررسی بروزرسانی",
-                    "بررسی بروزرسانی ناموفق بود. اتصال اینترنت را بررسی کنید.",
-                    danger=True, glyph=APP_CONFIG.FAS.FA_WIFI,
+                    None, "بررسی بروزرسانی", detail_line,
+                    danger=True,
+                    glyph=(APP_CONFIG.FAS.FA_WIFI
+                           if cause == FAILURE_UNREACHABLE
+                           else APP_CONFIG.FAS.FA_CIRCLE_EXCLAMATION),
                     key=UPDATE_CHECK_NOTICE_KEY,
                     screen=self._tray_screen())
+
+    def _notify_update_limited(self, wait_s: int, holidays_state: str = ""):
+        """Report GitHub's own pause, with the wait it named.
+
+        A refusal is not a failure: the round simply could not ask yet, and the
+        truth is both calmer and more useful than «بررسی ناموفق بود». The wait
+        is rounded up to whole minutes (a 40-second pause reads worse as «۴۰
+        ثانیه»), with a short form for anything under a minute.
+        """
+        # Same ruler as every other round notice: the update popup outranks it,
+        # so a press that lands while the popup is up must not stack a notice.
+        if self._update_dialog_open or self._update_popup_pending:
+            return
+        if wait_s < 60:
+            when = "به‌زودی"
+        else:
+            minutes = max(1, (wait_s + 59) // 60)
+            when = f"تا {to_persian_digits(str(minutes))} دقیقه دیگر"
+        message = ("GitHub فعلاً درخواست‌های بررسی بروزرسانی را محدود کرده است؛ "
+                   f"بررسی بعدی {when} انجام می‌شود.")
+        if holidays_state == HOLIDAYS_STATE_UPDATED:
+            message += "\nفایل تعطیلات به‌روزرسانی شد."
+        ConfirmDialog.notify(
+            None, "بررسی بروزرسانی", message,
+            glyph=APP_CONFIG.FAS.FA_CLOCK,
+            key=UPDATE_CHECK_NOTICE_KEY,
+            screen=self._tray_screen())
 
     def _handle_holidays_round_bookkeeping(self, holidays_state: str):
         """Retry bookkeeping for the quiet holiday fetch.

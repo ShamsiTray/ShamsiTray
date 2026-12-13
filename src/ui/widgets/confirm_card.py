@@ -44,6 +44,7 @@ from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton,
 
 from config import APP_CONFIG
 from ui.widgets.arrow_navigation import ArrowRow, install_arrow_rows
+from ui.widgets.release_notes import release_notes_html
 from utils.ui_helpers import (FocusRingButton, accent_button_stylesheet, danger_button_stylesheet,
                               ghost_button_stylesheet, on_accent_text_color,
                               paint_rounded_card, scrollbar_stylesheet)
@@ -130,6 +131,7 @@ class ConfirmCard:
 
     def __init__(self, parent, title: str, message: str, *, detail: str = "",
                  detail_max_lines: Optional[int] = None, detail_ltr: bool = False,
+                 detail_rich: bool = False,
                  confirm_text: str = "تأیید", cancel_text: str = "انصراف",
                  danger: bool = True, width: int = 340,
                  glyph: Optional[str] = None,
@@ -193,6 +195,15 @@ class ConfirmCard:
         self.detail_label = QLabel(detail)
         self.detail_label.setWordWrap(True)
         self.detail_label.setTextFormat(Qt.TextFormat.PlainText)
+        # A rich detail is the release notes: its source stays plain (the
+        # checker's structured excerpt) and the block is rendered from the live
+        # palette, so a theme change can re-dress it without the caller holding
+        # any markup. Every other detail stays PlainText - markup in an event
+        # preview must be shown as characters, not interpreted.
+        self._detail_source = detail
+        self._detail_rich = bool(detail_rich) and bool(detail)
+        if self._detail_rich:
+            self.detail_label.setTextFormat(Qt.TextFormat.RichText)
         # Reading matter: the text starts at the reading edge and its first
         # line sits on the box's top padding. Centering it (which Qt reads as
         # vertical centering too) floated a pinned label's text into the middle
@@ -353,10 +364,14 @@ class ConfirmCard:
         The pin is a ``setFixedHeight``; clearing it to 0 before re-measuring
         keeps the previous wording's height from surviving into the new one,
         the same rule ``set_message`` applies to its own pin. A detail that
-        arrived with a line cap loses it: a re-worded notice keeps the plain
-        box shape unless its new text asks for the scrolling one.
+        arrived with a line cap loses it - and a rich one loses its rendering
+        with it: a re-worded notice is plain text in the plain box shape unless
+        its new text asks otherwise.
         """
         self._detail_line_cap = None
+        self._detail_rich = False
+        self._detail_source = text
+        self.detail_label.setTextFormat(Qt.TextFormat.PlainText)
         self._drop_event_preview_scroll()
         self.detail_label.setFixedHeight(0)
         self.detail_label.setText(text)
@@ -601,11 +616,26 @@ class ConfirmCard:
         self.message_label.setStyleSheet(
             f"color: {palette['TEXT_COLOR']}; font-family: '{APP_CONFIG.FONT_FAMILY}'; "
             f"font-size: 13px; background: transparent; border: none;")
+        self._render_detail()
         self._style_detail_label()
         self._style_detail_scroll()
         for button, (_text, kind) in zip(self.buttons, self._actions):
             button.setStyleSheet(BUTTON_KINDS[kind](palette))
         self.update()
+
+    def _render_detail(self) -> None:
+        """Fill the detail label from its source, in the shape it asked for.
+
+        A rich detail (the release notes) is rebuilt from the live palette, so
+        the card's ink follows an applied theme; a plain one is already its own
+        text and needs nothing. The height pins below read whatever text this
+        leaves, which is why ``update_styles`` renders before it styles.
+        """
+        if not self._detail_rich:
+            return
+        self.detail_label.setText(
+            release_notes_html(self._detail_source,
+                               APP_CONFIG.get_current_palette()))
 
     def _style_detail_label(self) -> None:
         """Dress the detail text: a framed box on its own, a bare column inside.
