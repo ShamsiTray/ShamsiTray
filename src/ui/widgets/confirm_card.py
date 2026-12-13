@@ -26,7 +26,10 @@ Design notes for the card's message and detail lines:
   sentence that explains what is about to happen and must never read as
   de-emphasised grey; only secondary metadata stays muted.
 - The optional ``detail`` text is shown in its own rounded quote box,
-  separating "what happens" from "to what".
+  separating "what happens" from "to what". Its text reads from the surface's
+  reading edge; ``detail_ltr`` renders the box as an English (left-to-right)
+  block instead - the release notes' own direction - with its scroll rail on
+  the right.
 - The card is draggable on the dialog host only, from its blank surfaces, with
   the same screen clamping the frameless windows use.
 - The width argument is a floor, not a law: the card grows wide enough that the
@@ -126,7 +129,7 @@ class ConfirmCard:
     """
 
     def __init__(self, parent, title: str, message: str, *, detail: str = "",
-                 detail_max_lines: Optional[int] = None,
+                 detail_max_lines: Optional[int] = None, detail_ltr: bool = False,
                  confirm_text: str = "تأیید", cancel_text: str = "انصراف",
                  danger: bool = True, width: int = 340,
                  glyph: Optional[str] = None,
@@ -194,9 +197,23 @@ class ConfirmCard:
         # line sits on the box's top padding. Centering it (which Qt reads as
         # vertical centering too) floated a pinned label's text into the middle
         # of its box, leaving a dead band above the first line and below the
-        # last.
-        self.detail_label.setAlignment(Qt.AlignmentFlag.AlignRight
-                                       | Qt.AlignmentFlag.AlignTop)
+        # last. ``AlignAbsolute`` is what actually pins that edge: Qt mirrors
+        # a bare AlignLeft/AlignRight through the widget's direction, so an
+        # AlignRight label inside the RTL card aligned its text at the LEFT
+        # edge - the whole card read as if it were laid out LTR.
+        self._detail_ltr = bool(detail_ltr)
+        if self._detail_ltr:
+            # Release notes are published in English: their own reading
+            # direction, so the sentences and their bullets keep their order
+            # and the rail rides the right-hand edge (see below).
+            self.detail_label.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
+            self.detail_label.setAlignment(Qt.AlignmentFlag.AlignLeft
+                                           | Qt.AlignmentFlag.AlignAbsolute
+                                           | Qt.AlignmentFlag.AlignTop)
+        else:
+            self.detail_label.setAlignment(Qt.AlignmentFlag.AlignRight
+                                           | Qt.AlignmentFlag.AlignAbsolute
+                                           | Qt.AlignmentFlag.AlignTop)
         main_layout.addWidget(self.detail_label)
         self.detail_label.setVisible(bool(detail))
         if detail and detail_max_lines:
@@ -411,6 +428,12 @@ class ConfirmCard:
             # of lines. The rail is always on (its width is reserved in the
             # measurement, so text laid out once never re-wraps under it).
             scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+            # The rail rides the reading edge: the box follows the detail
+            # text's own direction, so an English notes block scrolls with its
+            # bar on the right and an RTL preview keeps it on the left.
+            scroll.setLayoutDirection(
+                Qt.LayoutDirection.LeftToRight if self._detail_ltr
+                else Qt.LayoutDirection.RightToLeft)
             scroll.setViewportMargins(0, EVENT_PREVIEW_AIR_PX,
                                       0, EVENT_PREVIEW_AIR_PX)
             scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")

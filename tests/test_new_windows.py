@@ -1810,6 +1810,27 @@ def test_apply_notice_regrows_the_fixed_width_for_a_longer_caption(qtbot):
     assert dialog.width() >= before
 
 
+def test_the_detail_box_reads_from_its_own_reading_edge(qtbot):
+    """A bare ``AlignRight`` is mirrored by Qt inside an RTL card, so the
+    detail text landed on the LEFT edge and the whole card then read as if it
+    were laid out left to right. The absolute bit opts out of that mirroring;
+    the notes box additionally takes its own LTR direction."""
+    rtl = ConfirmDialog(None, "عنوان", "پیام", detail="یک متن")
+    qtbot.addWidget(rtl)
+    alignment = rtl.detail_label.alignment()
+    assert alignment & Qt.AlignmentFlag.AlignRight
+    assert alignment & Qt.AlignmentFlag.AlignAbsolute
+    assert rtl.detail_label.layoutDirection() == Qt.LayoutDirection.RightToLeft
+
+    ltr = ConfirmDialog(None, "عنوان", "پیام", detail="Release notes",
+                        detail_ltr=True)
+    qtbot.addWidget(ltr)
+    alignment = ltr.detail_label.alignment()
+    assert alignment & Qt.AlignmentFlag.AlignLeft
+    assert alignment & Qt.AlignmentFlag.AlignAbsolute
+    assert ltr.detail_label.layoutDirection() == Qt.LayoutDirection.LeftToRight
+
+
 def test_confirm_dialog_still_paints_translucent_corners(qtbot):
     """WA_TranslucentBackground moved into the shared card; without it the rounded
     card gets square corners (invisible on a dialog, wrong over the calendar)."""

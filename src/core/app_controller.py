@@ -75,7 +75,6 @@ from utils.date_utils import (ms_until_midnight, ms_until_next_minute,
 from utils.event_io import (
     RECURRENCE_NONE,
     REMINDER_DAILY_FIELD,
-    anchored,
     events_on_date,
     normalize_reminder,
 )
@@ -119,10 +118,8 @@ HOLIDAY_RETRY_MAX_ATTEMPTS = 3
 # The update popup outranks these notices and dismisses only this key's notice.
 UPDATE_CHECK_NOTICE_KEY = "update-check"
 
-# Failure notices get the same single-instance treatment: a second failed
-# download (or a second refused apply) re-words the notice already on screen
-# rather than stacking another window.
-DOWNLOAD_FAILED_NOTICE_KEY = "download-failed"
+# A refused portable apply re-words the notice already on screen rather than
+# stacking another window.
 PORTABLE_APPLY_NOTICE_KEY = "portable-apply"
 
 # Windows broadcasts WM_TIMECHANGE to every top-level window, and the time
@@ -668,6 +665,12 @@ class SystemTrayIcon(QSystemTrayIcon):
         # The deferred popup's payload, parked here by the scheduling path and
         # consumed by _show_deferred_update_popup.
         self._popup_payload = None
+        # An automatic offer an open first-run tutorial held back; presented by
+        # release_deferred_update_offer the moment that window closes.
+        self._deferred_update_offer = None
+        # The release a running (or just failed) download belongs to, so the
+        # failure card's retry needs no second lookup.
+        self._update_download_request = None
         self._download_dialog = None
         self._auto_check_retries = 0
         # Quiet holiday-refetch retries; reset whenever a holiday fetch succeeds.
@@ -834,6 +837,43 @@ class SystemTrayIcon(QSystemTrayIcon):
         self._popup_payload = None
         self._show_update_popup(version, asset_url, sha256, notes)
 
+    def _tutorial_is_up(self) -> bool:
+        tutorial = self.tutorial_window
+        return tutorial is not None and tutorial.isVisible()
+
+    def _hold_offer_for_tutorial(self, version: str) -> bool:
+        """Whether this round's offer must wait until the tutorial closes.
+
+        A fresh install runs its first automatic check half a minute after
+        launch, and the tutorial is what the user is reading then - an update
+        ask on top of it would be the first thing the app ever says. Only an
+        automatic round waits: a manual press is the user's own doing.
+        """
+        if self._round_was_manual or not self._tutorial_is_up():
+            return False
+        logger.info("Update offer for %s held back: the tutorial window is open.",
+                    version)
+        return True
+
+    def release_deferred_update_offer(self):
+        """Present the offer an open tutorial held back, once it closes.
+
+        Deferred one turn out of the tutorial's own hide: that event is where
+        the window finishes closing, and a modal card opened inside it would
+        stack on a window still tearing down.
+        """
+        if not self._deferred_update_offer or self._tutorial_is_up():
+            return
+        self._defer("_deferred_offer_timer", 0,
+                    self._present_deferred_update_offer)
+
+    def _present_deferred_update_offer(self):
+        offer = self._deferred_update_offer
+        self._deferred_update_offer = None
+        if not offer or self._tutorial_is_up():
+            return
+        self._show_update_popup(*offer)
+
     def _show_update_popup(self, version: str, asset_url: str, sha256: str,
                            notes: str = ""):
         """Present the release as a tray-owned three-way ask (download /
@@ -843,15 +883,24 @@ class SystemTrayIcon(QSystemTrayIcon):
         A payload an earlier round already downloaded and verified skips both
         halves of that story: asking for a download that would immediately
         answer "already here" is a click that buys nothing, so that round
-        presents the apply decision alone, in its own words.
+        presents the apply decision alone.
 
         The popup outranks the round notices: an open update-check notice is
         dismissed before the ask appears, and the re-entrancy guard answers
         any second arrival while one is up. The chosen download begins the
         verified asset download; the chose-ignore persists the version so
-        automatic checks stop announcing it; remind-later only closes.
+        automatic checks stop announcing it; remind-later only closes. An
+        automatic round's offer waits while the first-run tutorial is open -
+        see ``_hold_offer_for_tutorial``.
         """
         self._update_popup_pending = False
+        if self._hold_offer_for_tutorial(version):
+            self._deferred_update_offer = (version, asset_url, sha256, notes)
+            return
+        # Presenting supersedes anything still parked: a manual press while
+        # the tutorial was up has just answered this same release, and the
+        # held copy must not ask again when the window closes.
+        self._deferred_update_offer = None
         # The popup outranks the round notices: any open update-check notice is
         # answered by the popup now, so it must not sit underneath it.
         ConfirmDialog.dismiss_active_notice(UPDATE_CHECK_NOTICE_KEY)
@@ -872,7 +921,7 @@ class SystemTrayIcon(QSystemTrayIcon):
                 logger.info(
                     f"Update {version} is already downloaded and verified; "
                     f"offering the apply alone.")
-                self._offer_apply(ready_payload, version, downloaded_now=False,
+                self._offer_apply(ready_payload, version,
                           expected_sha256=sha256)
                 return
             # Themed three-way ask (the stock QMessageBox ignored the palette):
@@ -880,22 +929,17 @@ class SystemTrayIcon(QSystemTrayIcon):
             # remind later = quiet ghost. Rotate glyph marks it as an update.
             # The offer carries the release's own notes, which the checker
             # already reduced to readable lines - the download decision is
-            # informed BEFORE the asset is fetched. The detail box scrolls past
-            # its line budget instead of growing the card off the work area
-            # (the budget is the notes' own plus the two standing lines: the
-            # heading and a manual round's holiday sentence).
-            detail_lines = []
-            if notes:
-                # Release prose is usually Latin in an RTL card: each line is
-                # anchored so its paragraph base (and a trailing full stop) does
-                # not resolve against the card's direction.
-                detail_lines += ["تغییرات این نسخه:", anchored(notes)]
-            # Detail line for a manual round that also refreshed the holiday
-            # file, so the popup covers the whole round.
+            # informed BEFORE the asset is fetched. The notes box scrolls past
+            # its line budget instead of growing the card off the work area.
+            # Changelogs are written in English, so the box is rendered as an
+            # English block: its own reading direction (bullets, punctuation
+            # and the mixed-in Persian names keep their order) with the rail on
+            # the right. A manual round's holiday sentence is the card's own
+            # Persian wording, so it rides the message line instead.
+            message = f"نسخه جدید {APP_CONFIG.APP_NAME} ({version}) موجود است."
             if (self._round_was_manual
                     and self._round_holidays_state == HOLIDAYS_STATE_UPDATED):
-                detail_lines.append("فایل تعطیلات نیز به‌روزرسانی شد.")
-            detail = "\n".join(detail_lines)
+                message += "\nفایل تعطیلات هم به‌روزرسانی شد."
             # Built directly (not via ConfirmDialog.choose) so the reference is
             # retained and a manual arrival can raise the open popup.
             # Parent AND center anchor are deliberately None: this is a
@@ -905,10 +949,10 @@ class SystemTrayIcon(QSystemTrayIcon):
             # The work area is the tray icon's screen, so a tray on a secondary
             # monitor presents there too.
             dialog = ConfirmDialog(
-                None, "بروزرسانی جدید",
-                f"نسخه جدید {APP_CONFIG.APP_NAME} ({version}) موجود است.",
-                detail=detail, glyph=APP_CONFIG.FAS.FA_ARROWS_ROTATE,
-                detail_max_lines=RELEASE_NOTES_MAX_LINES + 2 if notes else None,
+                None, "بروزرسانی جدید", message,
+                detail=notes, detail_ltr=True,
+                glyph=APP_CONFIG.FAS.FA_ARROWS_ROTATE,
+                detail_max_lines=RELEASE_NOTES_MAX_LINES if notes else None,
                 # The badge takes the accent: this is an offer, not a warning.
                 # «نادیده گرفتن» stays the one red button on the card.
                 danger=False,
@@ -965,10 +1009,8 @@ class SystemTrayIcon(QSystemTrayIcon):
             return ""
         if not app_folder_in_temp(APP_CONFIG.APP_DIR):
             return ""
-        return ("این نسخه از داخل فایل zip اجرا شده و در پوشه موقت ویندوز قرار "
-                "دارد. بروزرسانی روی همین پوشه انجام می‌شود و با پاک شدن آن از "
-                "بین می‌رود. فایل zip را در یک پوشه معمولی استخراج کنید و "
-                "برنامه را از همان جا اجرا کنید.")
+        return ("فایل zip را در یک پوشه معمولی استخراج کنید و برنامه را از "
+                "همان‌جا اجرا کنید؛ بروزرسانی روی پوشه موقت از بین می‌رود.")
 
     def _notify_temp_folder_refusal(self, detail: str, key: str):
         ConfirmDialog.notify(
@@ -1007,6 +1049,9 @@ class SystemTrayIcon(QSystemTrayIcon):
             logger.info(f"Update for {version} already downloaded and verified: {reused}")
             self._on_update_downloaded(reused, version, sha256)
             return
+        # Parked for the failure card's retry: the same release, its URL and
+        # digest, so a retry asks no question the round has already answered.
+        self._update_download_request = (version, asset_url, sha256)
         # Same ruler as the popup above: no owner window, so the progress card
         # decides its own geometry - centered on the tray's screen, never
         # inside the active popup. The card also narrows itself to that screen
@@ -1065,19 +1110,20 @@ class SystemTrayIcon(QSystemTrayIcon):
         against the trusted offer digest rather than trusting the file.
         """
         self._close_download_dialog()
-        self._offer_apply(path, version, downloaded_now=True,
+        self._offer_apply(path, version,
                           expected_sha256=expected_sha256)
 
-    def _offer_apply(self, path: str, version: str, downloaded_now: bool,
+    def _offer_apply(self, path: str, version: str,
                      expected_sha256: str = ""):
         """The flavor's apply ask, and the act it guards.
 
-        ``downloaded_now`` only words the card: a payload an earlier round
-        fetched is already the verified file, so its ask says it is here
-        rather than announcing a download that just finished.
+        One wording for both arrivals: the card names the version and asks
+        whether to apply it. Whether the payload was fetched a second ago or
+        an earlier round already had it changes nothing the user needs to
+        read - it is the same verified file either way.
         """
         if APP_CONFIG.IS_PORTABLE_BUILD:
-            self._offer_portable_apply(path, version, expected_sha256, downloaded_now)
+            self._offer_portable_apply(path, version, expected_sha256)
             return
         # Remember what this file is FOR before asking: the first boot
         # already running that version is the install's proof and deletes
@@ -1085,12 +1131,10 @@ class SystemTrayIcon(QSystemTrayIcon):
         # setup from Explorer later.
         self.settings.setValue(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY, path)
         self.settings.setValue(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY, version)
-        title = "دانلود کامل شد" if downloaded_now else "بروزرسانی آماده است"
-        question = ("نصب‌کننده اجرا شود؟" if downloaded_now
-                    else f"نسخه {version} از قبل دریافت شده است. نصب‌کننده اجرا شود؟")
         # The installer is never run unless the user asks for it here.
         run_requested = ConfirmDialog.ask(
-            None, title, question,
+            None, "بروزرسانی آماده است",
+            f"نصب‌کننده نسخه {version} اجرا شود؟",
             glyph=APP_CONFIG.FAS.FA_ARROWS_ROTATE, danger=False,
             confirm_text="اجرا", cancel_text="بعداً",
             screen=self._tray_screen())
@@ -1101,7 +1145,7 @@ class SystemTrayIcon(QSystemTrayIcon):
             logger.info(f"Installer saved to {path}")
 
     def _offer_portable_apply(self, zip_path: str, version: str,
-                              expected_sha256: str = "", downloaded_now: bool = True):
+                              expected_sha256: str = ""):
         """The portable half of a verified payload: user ask, stage, launch,
         quit - in that order, and only that far.
 
@@ -1144,11 +1188,9 @@ class SystemTrayIcon(QSystemTrayIcon):
                 danger=True, glyph=APP_CONFIG.FAS.FA_CIRCLE_EXCLAMATION,
                 screen=self._tray_screen())
             return
-        title = "دانلود کامل شد" if downloaded_now else "بروزرسانی آماده است"
-        question = (f"بروزرسانی به نسخه {version} اعمال شود؟" if downloaded_now
-                    else f"بروزرسانی به نسخه {version} از قبل دریافت شده است. اعمال شود؟")
         apply_requested = ConfirmDialog.ask(
-            None, title, question,
+            None, "بروزرسانی آماده است",
+            f"بروزرسانی به نسخه {version} اعمال شود؟",
             glyph=APP_CONFIG.FAS.FA_ARROWS_ROTATE, danger=False,
             confirm_text="اعمال", cancel_text="بعداً",
             screen=self._tray_screen())
@@ -1175,26 +1217,33 @@ class SystemTrayIcon(QSystemTrayIcon):
 
     def _on_download_failed(self, reason: str):
         """Close the progress card and report a failed download - silently
-        for a user cancel, as a themed notice otherwise.
+        for a user cancel, as a themed card otherwise.
 
-        The checksum-failure case deliberately gets no automatic redirect to
-        the releases page: a tampered download deserves the user's attention,
-        not a browser window quietly opening.
+        The card carries the two things a failed transfer actually needs: a
+        retry of the same release and a way to the releases page. Nothing
+        opens on its own - a checksum mismatch deserves the user's attention,
+        not a browser window quietly opening - and the retry is their press,
+        never the app's.
         """
         self._close_download_dialog()
         if reason == "canceled":
             logger.info("Update download canceled.")
             return
         logger.error(f"Update download failed: {reason}")
-        # No automatic redirect: a checksum failure deserves the user's attention
-        # instead of a browser window quietly opening on the releases page.
-        ConfirmDialog.notify(
-            None, "دانلود بروزرسانی",
-            "دانلود بروزرسانی ناموفق بود.",
-            detail="می‌توانید فایل بروزرسانی را به‌صورت دستی از صفحه Releases دریافت کنید.",
+        choice = ConfirmDialog.choose(
+            None, "دانلود بروزرسانی", "دانلود بروزرسانی ناموفق بود.",
+            detail="اتصال را بررسی کنید و دوباره تلاش کنید، یا فایل را دستی از "
+                   "صفحه Releases بگیرید.",
             danger=True, glyph=APP_CONFIG.FAS.FA_CIRCLE_EXCLAMATION,
-            key=DOWNLOAD_FAILED_NOTICE_KEY,
+            actions=[("دوباره تلاش کن", "accent"),
+                     ("صفحه Releases", "ghost"),
+                     ("باشه", "ghost")],
             screen=self._tray_screen())
+        if choice == "دوباره تلاش کن" and self._update_download_request:
+            logger.info("Retrying the failed update download.")
+            self._download_update(*self._update_download_request)
+        elif choice == "صفحه Releases":
+            QDesktopServices.openUrl(QUrl(APP_CONFIG.APP_RELEASES_PAGE_URL))
 
     def _on_holidays_updated(self):
         logger.info("Holiday data updated; refreshing calendar and tray icon.")

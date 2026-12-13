@@ -60,10 +60,24 @@ class FakeTray:
         self.launched_by_updater = launched_by_updater
         self.shown = False
         self.tutorial_window = None
+        self.released_offers = 0
         FakeTray.instances.append(self)
 
     def show(self):
         self.shown = True
+
+    def release_deferred_update_offer(self):
+        self.released_offers += 1
+
+
+class FakeSignal:
+    """Just enough of Qt's signal for the boot's one connection."""
+
+    def __init__(self):
+        self.slots = []
+
+    def connect(self, slot):
+        self.slots.append(slot)
 
 
 class FakeTutorial:
@@ -74,6 +88,7 @@ class FakeTutorial:
         self.shown = False
         self.palette = None
         self.pos = None
+        self.closed = FakeSignal()
         FakeTutorial.instances.append(self)
 
     def rect(self):
@@ -261,6 +276,9 @@ def test_main_first_run_shows_tutorial(stubbed):
     assert tutorial.palette == "PALETTE"
     tray = stubbed.trays[0]
     assert tray.tutorial_window is tutorial  # kept alive by the controller
+    # The tutorial's close is what releases an update offer an automatic round
+    # held back while it was up.
+    assert tutorial.closed.slots == [tray.release_deferred_update_offer]
     # Marked as shown for the next launch.
     from utils.json_settings import JsonSettings
 
@@ -1022,6 +1040,11 @@ def test_main_removes_the_installer_the_boot_proves_it_ran(
     settings = JsonSettings(APP_CONFIG.SETTINGS_FILE_PATH)
     assert not settings.value(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
     assert not settings.value(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY)
+    # That same proof is the one moment an installed copy can say the update
+    # landed - the portable flavor's confirmation has its own note, this one
+    # has nothing else.
+    messages = [args[2] for args, _kwargs in stubbed.notifies]
+    assert "برنامه با موفقیت به نسخه ۹.۹.۹ بروزرسانی شد." in messages
 
 
 # --- the lock-before-heal order --------------------------------------------------

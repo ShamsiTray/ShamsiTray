@@ -461,11 +461,14 @@ def test_update_popup_centers_on_the_tray_screen(tray, monkeypatch):
 
 def test_manual_popup_with_holiday_refresh_carries_extra_line(tray, monkeypatch):
     """The popup gains one extra line when the same manual round refreshed
-    the holiday file - the report covers the whole round."""
+    the holiday file - the report covers the whole round. It is the card's own
+    Persian sentence, so it rides the message; the detail box is the English
+    notes block and stays theirs alone."""
     tray._round_was_manual = True
     tray._round_holidays_state = controller_module.HOLIDAYS_STATE_UPDATED
     dialog = _capture_popup_dialog(tray, monkeypatch)
-    assert dialog.detail_label.text() == "فایل تعطیلات نیز به‌روزرسانی شد."
+    assert "فایل تعطیلات هم به‌روزرسانی شد." in dialog.message_label.text()
+    assert dialog.detail_label.text() == ""
 
 
 def test_auto_popup_without_holiday_refresh_has_no_extra_line(tray, monkeypatch):
@@ -473,16 +476,29 @@ def test_auto_popup_without_holiday_refresh_has_no_extra_line(tray, monkeypatch)
     tray._round_holidays_state = controller_module.HOLIDAYS_STATE_UPDATED
     dialog = _capture_popup_dialog(tray, monkeypatch)
     assert dialog.detail_label.text() == ""
+    assert "تعطیلات" not in dialog.message_label.text()
 
 
 def test_update_popup_shows_the_release_notes(tray, monkeypatch):
     """The offer carries the changelog the checker reduced from the release
-    body, under its own heading - the download decision is informed before the
-    asset is fetched."""
+    body - the download decision is informed before the asset is fetched."""
     dialog = _capture_popup_dialog(tray, monkeypatch,
                                    notes="Added the portable updater\nFixed a typo")
     assert strip_marks(dialog.detail_label.text()).split("\n") == [
-        "تغییرات این نسخه:", "Added the portable updater", "Fixed a typo"]
+        "Added the portable updater", "Fixed a typo"]
+
+
+def test_the_release_notes_box_reads_left_to_right(tray, monkeypatch):
+    """Changelogs are published in English inside an RTL card: the notes box
+    takes its own reading direction, so a bullet stays at the start of its line
+    and mixed runs keep their order, and its rail rides the right edge."""
+    dialog = _capture_popup_dialog(
+        tray, monkeypatch,
+        notes="\n".join(f"line {i}" for i in range(14)))
+    assert dialog.detail_label.layoutDirection() == Qt.LayoutDirection.LeftToRight
+    scroll = dialog._event_preview_scroll
+    assert scroll is not None
+    assert scroll.layoutDirection() == Qt.LayoutDirection.LeftToRight
 
 
 def test_update_popup_notes_scroll_instead_of_growing_the_card(tray, monkeypatch):
@@ -492,7 +508,7 @@ def test_update_popup_notes_scroll_instead_of_growing_the_card(tray, monkeypatch
     height inside a shorter viewport, which is what makes the rail appear."""
     notes = "\n".join(f"line {i}" for i in range(14))
     dialog = _capture_popup_dialog(tray, monkeypatch, notes=notes)
-    assert dialog._detail_line_cap == controller_module.RELEASE_NOTES_MAX_LINES + 2
+    assert dialog._detail_line_cap == controller_module.RELEASE_NOTES_MAX_LINES
     scroll = dialog._event_preview_scroll
     assert scroll is not None
     assert dialog.detail_label.height() > scroll.height()
@@ -561,19 +577,80 @@ def test_update_popup_short_notes_fit_without_a_rail(tray, monkeypatch):
         dialog.close()
 
 
-def test_update_popup_notes_and_holiday_line_share_the_box(tray, monkeypatch):
-    """One manual round can bring both: the notes and the holiday refresh."""
+def test_update_popup_notes_and_holiday_line_share_the_round(tray, monkeypatch):
+    """One manual round can bring both: the English notes in their own box and
+    the holiday refresh on the card's own Persian message line."""
     tray._round_was_manual = True
     tray._round_holidays_state = controller_module.HOLIDAYS_STATE_UPDATED
     dialog = _capture_popup_dialog(tray, monkeypatch, notes="Changes")
-    assert strip_marks(dialog.detail_label.text()).split("\n") == [
-        "تغییرات این نسخه:", "Changes", "فایل تعطیلات نیز به‌روزرسانی شد."]
+    assert strip_marks(dialog.detail_label.text()) == "Changes"
+    assert "فایل تعطیلات هم به‌روزرسانی شد." in dialog.message_label.text()
 
 
 def test_popup_without_notes_keeps_the_plain_detail_box(tray, monkeypatch):
     dialog = _capture_popup_dialog(tray, monkeypatch)
     assert dialog._event_preview_scroll is None
     assert dialog._detail_line_cap is None
+
+
+# --- the first-run tutorial outranks an automatic offer ---------------------------
+
+
+class _VisibleTutorial:
+    def __init__(self):
+        self.visible = True
+
+    def isVisible(self):
+        return self.visible
+
+
+def test_an_automatic_offer_waits_for_the_first_run_tutorial(tray, monkeypatch):
+    """A fresh install opens the tutorial, and its first automatic check lands
+    half a minute later: that offer must not be the first thing the app says.
+    It is parked, and presented once the window closes."""
+    tray._round_was_manual = False
+    tray.tutorial_window = _VisibleTutorial()
+    execs = []
+    monkeypatch.setattr(controller_module.ConfirmDialog, "exec_centered",
+                        lambda *a, **k: execs.append(a) or 0)
+
+    tray._show_update_popup("9.9.9", "http://x", "")
+
+    assert execs == []
+    assert tray._deferred_update_offer == ("9.9.9", "http://x", "", "")
+    assert not tray._update_popup_pending  # the guard is released for the later run
+
+
+def test_closing_the_tutorial_presents_the_held_offer(tray, monkeypatch, qtbot):
+    tray._round_was_manual = False
+    tutorial = _VisibleTutorial()
+    tray.tutorial_window = tutorial
+    presented = []
+    monkeypatch.setattr(controller_module.ConfirmDialog, "exec_centered",
+                        lambda self, *a, **k: presented.append(self) or 0)
+
+    tray._show_update_popup("9.9.9", "http://x", "")
+    tutorial.visible = False
+    tray.release_deferred_update_offer()
+
+    qtbot.waitUntil(lambda: len(presented) == 1, timeout=2000)
+    assert "نسخه جدید" in presented[0].message_label.text()
+    assert tray._deferred_update_offer is None
+
+
+def test_a_manual_round_is_not_held_by_the_tutorial(tray, monkeypatch):
+    """The user pressed «بررسی بروزرسانی» themselves; that answer is theirs to
+    see at once, tutorial or not."""
+    tray._round_was_manual = True
+    tray.tutorial_window = _VisibleTutorial()
+    presented = []
+    monkeypatch.setattr(controller_module.ConfirmDialog, "exec_centered",
+                        lambda self, *a, **k: presented.append(self) or 0)
+
+    tray._show_update_popup("9.9.9", "http://x", "")
+
+    assert len(presented) == 1
+    assert tray._deferred_update_offer is None
 
 
 def test_download_update_wires_dialog_and_installer(tray, monkeypatch):
@@ -938,17 +1015,55 @@ def test_download_failed_canceled_is_quiet(tray, monkeypatch):
     assert opened == []
 
 
-def test_download_failed_shows_error_without_opening_releases(tray, monkeypatch):
-    """UPD-8: the failure notice is themed and informative; no browser opens."""
-    notified = []
-    monkeypatch.setattr(controller_module.ConfirmDialog, "notify",
-                        staticmethod(lambda *a, **k: notified.append(a)))
+def test_download_failed_offers_a_retry_and_the_releases_page(tray, monkeypatch):
+    """UPD-8: the failure card offers what the transfer actually needs.
+
+    Retrying the same release and reaching the releases page are the user's
+    presses; nothing opens on its own - a checksum mismatch deserves their
+    attention, not a browser window quietly opening."""
+    chosen = []
+    monkeypatch.setattr(controller_module.ConfirmDialog, "choose",
+                        staticmethod(lambda *a, **k: chosen.append((a, k))))
     opened = []
     monkeypatch.setattr(controller_module.QDesktopServices, "openUrl",
                         staticmethod(lambda url: opened.append(url)))
     tray._on_download_failed("network exploded")
-    assert len(notified) == 1
-    assert opened == []  # the release page is no longer auto-opened
+
+    assert len(chosen) == 1
+    _args, kwargs = chosen[0]
+    captions = [caption for caption, _kind in kwargs["actions"]]
+    assert captions[:2] == ["دوباره تلاش کن", "صفحه Releases"]
+    assert opened == []  # the release page is never auto-opened
+
+
+def test_the_failure_card_retry_reruns_the_same_release(tray, monkeypatch):
+    """The retry asks no question the round already answered: the parked
+    request is the version, URL and digest the failed attempt carried."""
+    digest = "a" * 64
+    monkeypatch.setattr(controller_module.ConfirmDialog, "choose",
+                        staticmethod(lambda *a, **k: "دوباره تلاش کن"))
+    monkeypatch.setattr(controller_module.ConfirmDialog, "exec_centered",
+                        lambda *a, **k: 0)
+    retried = []
+    monkeypatch.setattr(tray, "_download_update",
+                        lambda *a: retried.append(a))
+    tray._update_download_request = ("9.9.9", "http://x/asset.zip", digest)
+
+    tray._on_download_failed("timeout")
+
+    assert retried == [("9.9.9", "http://x/asset.zip", digest)]
+
+
+def test_the_failure_card_can_open_the_releases_page(tray, monkeypatch):
+    monkeypatch.setattr(controller_module.ConfirmDialog, "choose",
+                        staticmethod(lambda *a, **k: "صفحه Releases"))
+    opened = []
+    monkeypatch.setattr(controller_module.QDesktopServices, "openUrl",
+                        staticmethod(lambda url: opened.append(url)))
+
+    tray._on_download_failed("timeout")
+
+    assert [url.toString() for url in opened] == [APP_CONFIG.APP_RELEASES_PAGE_URL]
 
 
 def test_holidays_updated_refreshes_calendar_and_tray(tray, monkeypatch):
@@ -3176,8 +3291,7 @@ def test_a_downloaded_payload_offers_the_apply_alone(tray, monkeypatch, tmp_path
     assert len(asked) == 1                   # one card, not the offer + apply
     title, message = asked[0][1], asked[0][2]
     assert title == "بروزرسانی آماده است"
-    assert "از قبل دریافت شده است" in message
-    assert "۹.۹.۹" in message or "9.9.9" in message
+    assert message == "بروزرسانی به نسخه 9.9.9 اعمال شود؟"
     assert not tray._update_dialog_open      # the guard is released
 
 
@@ -3206,8 +3320,8 @@ def test_the_ready_card_applies_the_stored_payload(tray, monkeypatch, tmp_path):
 
 def test_the_ready_card_words_the_installer_ask_for_a_stored_setup(
         tray, monkeypatch, tmp_path):
-    """An installed copy's stored setup is offered as a stored setup too, and
-    the run record is still written before the ask."""
+    """An installed copy's stored setup takes the one apply ask, and the run
+    record is still written before it."""
     payload, digest = _seed_payload(monkeypatch, tmp_path,
                                     "ShamsiTraySetup-9.9.9.exe")
     monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", False)
@@ -3219,7 +3333,7 @@ def test_the_ready_card_words_the_installer_ask_for_a_stored_setup(
 
     assert len(asked) == 1
     assert asked[0][1] == "بروزرسانی آماده است"
-    assert "از قبل دریافت شده است" in asked[0][2]
+    assert asked[0][2] == "نصب‌کننده نسخه 9.9.9 اجرا شود؟"
     assert tray.settings.value(
         APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY) == str(payload)
     assert tray.settings.value(
@@ -3292,7 +3406,7 @@ def test_the_temp_copy_apply_refuses_before_anything_is_staged(
     monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
                         staticmethod(lambda *a, **k: asked.append(a) or True))
 
-    tray._offer_portable_apply(str(payload), "9.9.9", downloaded_now=False)
+    tray._offer_portable_apply(str(payload), "9.9.9")
 
     assert asked == []          # the ask is not reached
     assert staged == []         # no record, no updater launch

@@ -551,14 +551,27 @@ def main():
     # Either flavor's payload goes the same way: a portable zip is removed by
     # the updater the moment the swap lands, and an installed copy's setup
     # file by the first boot already running the version it installed. A boot
-    # with nothing recorded is the ordinary case and reads nothing.
-    clear_applied_installer(settings, APP_CONFIG.APP_VERSION)
+    # with nothing recorded is the ordinary case and reads nothing. The
+    # installed flavor's confirmation rides the same proof: that boot already
+    # running the recorded target IS the install, and it is the only moment
+    # an installed copy can honestly say the update landed.
+    applied_version = clear_applied_installer(settings, APP_CONFIG.APP_VERSION)
+    if applied_version:
+        logger.info("installed boot: the update to %s is live.", applied_version)
+        ConfirmDialog.notify(
+            None, "بروزرسانی",
+            f"برنامه با موفقیت به نسخه {to_persian_digits(applied_version)} بروزرسانی شد.",
+            glyph=APP_CONFIG.FAS.FA_SQUARE_CHECK_SOLID)
 
     if not settings.value(APP_CONFIG.TUTORIAL_SHOWN_SETTING_KEY, False, type=bool):
         logger.info("First run detected: Showing tutorial window")
 
         tutorial = TutorialWindow()
         tray_icon.tutorial_window = tutorial
+        # An update offer an automatic round produced while this window was up
+        # is presented when it closes, not on top of the first thing the app
+        # ever says.
+        tutorial.closed.connect(tray_icon.release_deferred_update_offer)
         tutorial.setPalette(app.palette())
         tutorial.update_styles()
         tutorial.show()
