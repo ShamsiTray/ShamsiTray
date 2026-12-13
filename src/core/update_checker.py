@@ -257,7 +257,7 @@ def _same_version(first: str, second: str) -> bool:
             == right + (0,) * (width - len(right)))
 
 
-def clear_applied_installer(settings, running_version: str) -> Optional[Path]:
+def clear_applied_installer(settings, running_version: str) -> str:
     """Remove the setup file a completed install was run from, and forget it.
 
     The installer relaunches the app (``postinstall`` in SetupScript.iss), so
@@ -271,27 +271,34 @@ def clear_applied_installer(settings, running_version: str) -> Optional[Path]:
     machine's temp dir (``portable_common.contained_temp_file``); a path
     outside it is forgotten but never touched. A failed unlink keeps the
     pair so a later boot retries.
+
+    Answers the confirmed target version (``""`` when this boot proves no
+    install). The caller needs the version, not the path: the same proof is
+    what lets the boot announce the completed update, which is something an
+    installed copy never says otherwise.
     """
     path_value = str(settings.value(
         APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY, "") or "")
     target = str(settings.value(
         APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY, "") or "")
     if not path_value or not target:
-        return None
+        return ""
     if not _same_version(running_version, target):
-        return None
+        return ""
     payload = pc.contained_temp_file(path_value)
     if payload is not None:
         try:
             payload.unlink()
         except OSError as e:
+            # Keep the pair so a later boot retries; the confirmation waits
+            # for the boot that actually finishes this cleanup.
             logger.warning("Could not remove the applied installer at %s: %s",
                            payload, e)
-            return None
+            return ""
         logger.info("Removed the applied installer payload at %s.", payload)
     settings.setValue(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY, "")
     settings.setValue(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY, "")
-    return payload
+    return target
 
 
 def release_notes_excerpt(body: str) -> str:

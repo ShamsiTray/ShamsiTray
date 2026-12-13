@@ -9,7 +9,7 @@ how to pin the application to the taskbar for easy access.
 import os
 from typing import Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont, QMovie
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
@@ -24,6 +24,10 @@ logger = setup_logging(__name__)
 
 class TutorialWindow(BaseFramelessWindow):
     """A window to display a first-time tutorial for the app."""
+
+    # Every close path funnels through hideEvent (the button, Esc/Enter,
+    # Alt+F4), so the controller hears about it once, whoever closed it.
+    closed = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -110,6 +114,7 @@ class TutorialWindow(BaseFramelessWindow):
             self.movie.deleteLater()
             self.movie = None
         super().hideEvent(event)
+        self.closed.emit()
 
     def _close_tutorial(self):
         self.close()  # hideEvent performs the movie teardown

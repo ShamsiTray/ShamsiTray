@@ -146,21 +146,22 @@ def test_the_ghost_choice_says_what_it_does(tray, monkeypatch):
 # --- one notice per fact ---------------------------------------------------------
 
 
-def test_a_second_download_failure_rewords_the_open_notice(tray, monkeypatch):
-    """Two failures in one session must leave ONE window, re-worded in place."""
-    created = []
-
-    def fake_exec_centered(self, parent=None, screen=None):
-        created.append(self)
-        if len(created) == 1:
-            tray._on_download_failed("checksum mismatch")
-            assert controller_module.ConfirmDialog._active_notice is self
-        return 0
-
-    monkeypatch.setattr(controller_module.ConfirmDialog, "exec_centered",
-                        fake_exec_centered)
+def test_the_download_failure_card_is_one_short_sentence(tray, monkeypatch):
+    """The failed-download card says the cause once and offers the two ways
+    out - a retry and the releases page - instead of a paragraph to read."""
+    chosen = []
+    monkeypatch.setattr(controller_module.ConfirmDialog, "choose",
+                        staticmethod(lambda *a, **k: chosen.append((a, k))))
     tray._on_download_failed("timeout")
-    assert len(created) == 1
+
+    assert len(chosen) == 1
+    _args, kwargs = chosen[0]
+    assert "\n" not in kwargs["detail"]
+    assert len(kwargs["detail"]) <= 90
+    captions = [caption for caption, _kind in kwargs["actions"]]
+    assert captions[0] == "دوباره تلاش کن"
+    assert "صفحه Releases" in captions
+    assert [kind for _c, kind in kwargs["actions"]].count("accent") == 1
 
 
 def test_a_portable_refusal_is_persian_and_carries_no_paths(tray, monkeypatch, tmp_path):

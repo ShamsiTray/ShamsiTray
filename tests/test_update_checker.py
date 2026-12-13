@@ -735,7 +735,7 @@ def test_a_boot_at_the_recorded_version_removes_the_installer(
     consumer is gone."""
     settings, payload = _recorded_installer(tmp_path, monkeypatch)
 
-    assert clear_applied_installer(settings, "1.4.5") == payload
+    assert clear_applied_installer(settings, "1.4.5") == "1.4.5"
     assert not payload.exists()
     assert not settings.value(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
     assert not settings.value(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY)
@@ -748,7 +748,7 @@ def test_the_cleanup_pads_versions_like_every_other_comparison(
     settings, payload = _recorded_installer(tmp_path, monkeypatch,
                                             target="1.4")
 
-    assert clear_applied_installer(settings, "1.4.0") == payload
+    assert clear_applied_installer(settings, "1.4.0") == "1.4"
     assert not payload.exists()
 
 
@@ -757,7 +757,7 @@ def test_a_boot_at_another_version_keeps_the_installer(
     """Equality, never «newer»: a later install is not proof THIS file ran."""
     settings, payload = _recorded_installer(tmp_path, monkeypatch)
 
-    assert clear_applied_installer(settings, "1.4.4") is None
+    assert clear_applied_installer(settings, "1.4.4") == ""
     assert payload.is_file()
     assert settings.value(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
 
@@ -767,7 +767,7 @@ def test_a_payload_windows_already_swept_only_clears_the_record(
     settings, payload = _recorded_installer(tmp_path, monkeypatch)
     payload.unlink()
 
-    assert clear_applied_installer(settings, "1.4.5") is None
+    assert clear_applied_installer(settings, "1.4.5") == "1.4.5"
     assert not settings.value(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
     assert not settings.value(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY)
 
@@ -790,7 +790,7 @@ def test_an_installer_outside_the_temp_dir_is_forgotten_not_deleted(
         APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY: "1.4.5",
     })
 
-    assert clear_applied_installer(settings, "1.4.5") is None
+    assert clear_applied_installer(settings, "1.4.5") == "1.4.5"
     assert outside.is_file()
     assert not settings.value(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
 
@@ -807,7 +807,7 @@ def test_a_failed_unlink_keeps_the_record_for_a_later_boot(
 
     monkeypatch.setattr(type(payload), "unlink", refusing_unlink)
 
-    assert clear_applied_installer(settings, "1.4.5") is None
+    assert clear_applied_installer(settings, "1.4.5") == ""
     assert settings.value(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
     assert settings.value(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY)
 
@@ -815,7 +815,7 @@ def test_a_failed_unlink_keeps_the_record_for_a_later_boot(
 def test_an_unrecorded_boot_reads_nothing(tmp_path, monkeypatch):
     settings = _DictSettings()
 
-    assert clear_applied_installer(settings, "1.4.5") is None
+    assert clear_applied_installer(settings, "1.4.5") == ""
     assert settings.values == {}
 
 

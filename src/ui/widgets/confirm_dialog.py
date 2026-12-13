@@ -90,7 +90,7 @@ class ConfirmDialog(HoverDriverMixin, FramelessDragMixin, ConfirmCard, QDialog):
     _active_notice_key: Optional[str] = None
 
     def __init__(self, parent, title: str, message: str, *, detail: str = "",
-                 detail_max_lines: Optional[int] = None,
+                 detail_max_lines: Optional[int] = None, detail_ltr: bool = False,
                  confirm_text: str = "تأیید", cancel_text: str = "انصراف",
                  danger: bool = True, width: int = 340,
                  glyph: Optional[str] = None,
@@ -107,7 +107,7 @@ class ConfirmDialog(HoverDriverMixin, FramelessDragMixin, ConfirmCard, QDialog):
         # the window flags below are what make it a dialog, and re-asserting
         # them after is harmless because Qt only evaluates native flags on show.
         super().__init__(parent, title, message, detail=detail,
-                         detail_max_lines=detail_max_lines,
+                         detail_max_lines=detail_max_lines, detail_ltr=detail_ltr,
                          confirm_text=confirm_text, cancel_text=cancel_text,
                          danger=danger, glyph=glyph, width=width, actions=actions)
         self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
