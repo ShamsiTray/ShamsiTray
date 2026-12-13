@@ -12,18 +12,21 @@ from PySide6.QtNetwork import QNetworkReply
 
 from config import APP_CONFIG
 from core.update_checker import (APP_STATE_CURRENT, APP_STATE_FAILED,
-                                 APP_STATE_SKIPPED, APP_STATE_UNAVAILABLE,
-                                 APP_STATE_UPDATE_FOUND,
+                                 APP_STATE_LIMITED, APP_STATE_SKIPPED,
+                                 APP_STATE_UNAVAILABLE, APP_STATE_UPDATE_FOUND,
+                                 FAILURE_SERVER, FAILURE_SLOW, FAILURE_UNREACHABLE,
                                  HOLIDAYS_STATE_CURRENT, HOLIDAYS_STATE_FAILED,
                                  HOLIDAYS_STATE_UPDATED, HOLIDAYS_URL_ENV,
                                  NETWORK_TIMEOUT_MS, PORTABLE_ZIP_ASSET_PREFIX,
-                                 PORTABLE_ZIP_ASSET_SUFFIX,
+                                 PORTABLE_ZIP_ASSET_SUFFIX, RATE_LIMIT_FALLBACK_S,
                                  RELEASE_NOTES_LINE_CHARS, RELEASE_NOTES_MAX_LINES,
-                                 UpdateChecker, _find_update_asset,
+                                 RELEASE_NOTES_VIEW_LINES, UpdateChecker,
+                                 _find_update_asset, classify_network_failure,
                                  clear_applied_installer, digest_hex,
                                  is_newer_version, is_prerelease_tag,
-                                 is_safe_download_url, release_notes_excerpt,
-                                 should_notify, update_download_path)
+                                 is_safe_download_url, rate_limit_wait,
+                                 release_notes_excerpt, should_notify,
+                                 update_download_path)
 
 # tmp_path lives under the real %LOCALAPPDATA%\Temp, which is also a temp
 # root, so the "outside the temp dir" fixture below needs it pointed away.
@@ -113,10 +116,87 @@ def test_network_timeout_is_slow_route_safe():
     assert NETWORK_TIMEOUT_MS == 20000  # 15s timed out on slow GitHub routes
 
 
+# --- rate limits and failure causes -------------------------------------------
+#
+# GitHub answers an unauthenticated client 60 requests an hour, and its
+# secondary limits answer 403/429. Pressing "check" through that is what turns a
+# pause into a longer ban, so the checker honours the wait the server names - and
+# a refusal must never read as the user's own connection being down.
+
+
+def _stamp(now, seconds):
+    """An RFC 9110 HTTP date ``seconds`` after a NAIVE LOCAL ``now``."""
+    import datetime
+    moment = (now + datetime.timedelta(seconds=seconds)).astimezone(
+        datetime.timezone.utc)
+    return moment.strftime("%a, %d %b %Y %H:%M:%S GMT")
+
+
+def test_rate_limit_wait_reads_retry_after_seconds():
+    import datetime
+    now = datetime.datetime(2026, 5, 1, 12, 0, 0)
+    limit = rate_limit_wait(429, {"Retry-After": "120"}, "", now)
+    assert limit.wait_s == 120
+    assert limit.until == now + datetime.timedelta(seconds=120)
+
+
+def test_rate_limit_wait_reads_an_http_date_retry_after():
+    """RFC 9110 allows ``retry-after`` as an HTTP date, which is the shape a
+    proxy or a secondary-limit response may use."""
+    import datetime
+    now = datetime.datetime(2026, 5, 1, 12, 0, 0)
+    limit = rate_limit_wait(429, {"retry-after": _stamp(now, 90)}, "", now)
+    assert 85 <= limit.wait_s <= 95
+
+
+def test_rate_limit_wait_reads_the_primary_limits_reset_stamp():
+    """The primary limit reports no ``retry-after``: it only says when the
+    window RESETS, as an epoch stamp."""
+    import datetime
+    now = datetime.datetime(2026, 5, 1, 12, 0, 0)
+    headers = {"X-RateLimit-Remaining": "0",
+               "X-RateLimit-Reset": str(int(now.timestamp()) + 600)}
+    limit = rate_limit_wait(403, headers, '{"message": "API rate limit exceeded"}', now)
+    assert limit.wait_s == 600
+
+
+def test_rate_limit_wait_falls_back_when_the_response_names_no_wait():
+    import datetime
+    now = datetime.datetime(2026, 5, 1, 12, 0, 0)
+    limit = rate_limit_wait(429, {}, "", now)
+    assert limit.wait_s == RATE_LIMIT_FALLBACK_S
+
+
+def test_rate_limit_wait_demands_proof_for_a_403():
+    """A bare 403 is a permission problem, not "too many requests": telling the
+    user to wait for a limit that is not there would be its own wrong answer."""
+    import datetime
+    now = datetime.datetime(2026, 5, 1, 12, 0, 0)
+    assert rate_limit_wait(403, {}, "", now) is None
+    assert rate_limit_wait(403, {"X-RateLimit-Remaining": "0"}, "", now) is not None
+    assert rate_limit_wait(403, {}, '{"message": "API rate limit exceeded"}', now) is not None
+    # 429 needs no proof; anything else is not a rate limit at all.
+    assert rate_limit_wait(429, {}, "", now) is not None
+    assert rate_limit_wait(500, {"Retry-After": "30"}, "", now) is None
+    assert rate_limit_wait(200, {}, "", now) is None
+
+
+def test_classify_network_failure_keeps_causes_apart():
+    assert classify_network_failure("HostNotFoundError") == FAILURE_UNREACHABLE
+    assert classify_network_failure("ConnectionRefusedError") == FAILURE_UNREACHABLE
+    assert classify_network_failure("TimeoutError") == FAILURE_SLOW
+    assert classify_network_failure("OperationCanceledError") == FAILURE_SLOW
+    assert classify_network_failure("ProtocolInvalidOperationError") == FAILURE_SERVER
+    assert classify_network_failure("") == FAILURE_SERVER
+
+
 # --- release notes excerpt (the offer's changelog) ----------------------------
 
 
-def test_release_notes_excerpt_flattens_markdown():
+def test_release_notes_excerpt_keeps_the_outline():
+    """Markdown decoration goes, the STRUCTURE stays: a heading is marked
+    ``# `` and a list item ``- ``, which is what lets the offer lay the
+    changelog out as sections instead of one flat wall of sentences."""
     body = """## What's Changed
 
 * Add the **release pipeline** by @someone in [#12](https://github.com/x/y/pull/12)
@@ -125,9 +205,9 @@ def test_release_notes_excerpt_flattens_markdown():
 **Full Changelog**: https://github.com/x/y/compare/v1.0.0...v1.1.0
 """
     assert release_notes_excerpt(body) == (
-        "What's Changed\n"
-        "• Add the release pipeline by @someone in #12\n"
-        "• Fix portable staging")
+        "# What's Changed\n"
+        "- Add the release pipeline by @someone in #12\n"
+        "- Fix portable staging")
 
 
 def test_release_notes_excerpt_skips_the_digest_section_only():
@@ -139,7 +219,7 @@ def test_release_notes_excerpt_skips_the_digest_section_only():
             "The same list rides this release as `SHA256SUMS.txt`.\n\n"
             "### Updating\n\n- **Portable copy**: replace the folder")
     assert release_notes_excerpt(body) == (
-        "Changes\n• one thing\nUpdating\n• Portable copy: replace the folder")
+        "# Changes\n- one thing\n# Updating\n- Portable copy: replace the folder")
 
 
 def test_release_notes_excerpt_of_the_shipped_release_body():
@@ -158,9 +238,9 @@ def test_release_notes_excerpt_of_the_shipped_release_body():
         "\n- **Installed copy**: download `ShamsiTraySetup-*.exe` below and run it.\n"
         "- **Portable copy**: replace the folder with the extracted zip.\n")
     assert release_notes_excerpt(body) == (
-        "Updating\n"
-        "• Installed copy: download ShamsiTraySetup-*.exe below and run it.\n"
-        "• Portable copy: replace the folder with the extracted zip.")
+        "# Updating\n"
+        "- Installed copy: download ShamsiTraySetup-*.exe below and run it.\n"
+        "- Portable copy: replace the folder with the extracted zip.")
 
 
 def test_release_notes_excerpt_drops_fences_rules_and_html():
@@ -168,21 +248,40 @@ def test_release_notes_excerpt_drops_fences_rules_and_html():
     assert release_notes_excerpt(body) == "Real line"
 
 
-def test_release_notes_excerpt_is_bounded():
-    body = "\n".join(f"- line {i}" for i in range(50))
-    notes = release_notes_excerpt(body)
-    assert len(notes.split("\n")) == RELEASE_NOTES_MAX_LINES
+def test_release_notes_excerpt_is_not_a_display_budget():
+    """The card SCROLLS, so the excerpt carries the whole changelog: a release
+    as long as the app's own 1.4.9 body (32 rows) arrives intact, and the line
+    bound only catches what no card could read.
 
-    long = release_notes_excerpt("x" * 400)
-    assert len(long) == RELEASE_NOTES_LINE_CHARS
-    assert long.endswith("…")
+    This is the regression the reader reported as "cuts off most of the text":
+    the old bound was the card's own visible line count, so two thirds of a
+    real changelog was dropped before the card ever saw it."""
+    body = "\n".join(f"- change {i}" for i in range(32))
+    lines = release_notes_excerpt(body).split("\n")
+    assert len(lines) == 32
+    assert lines[0] == "- change 0" and lines[-1] == "- change 31"
+
+
+def test_release_notes_excerpt_stops_at_its_sanity_ceiling():
+    body = "\n".join(f"- change {i}" for i in range(RELEASE_NOTES_MAX_LINES + 20))
+    lines = release_notes_excerpt(body).split("\n")
+    assert len(lines) == RELEASE_NOTES_MAX_LINES + 1
+    assert lines[-1] == "…"
+    assert all(line.startswith("- ") for line in lines[:-1])
+
+
+def test_the_notes_window_is_smaller_than_the_content_bound():
+    """Two different numbers doing two different jobs: the card shows a WINDOW
+    of RELEASE_NOTES_VIEW_LINES rows and scrolls, while the excerpt is bounded
+    by a ceiling no real changelog reaches."""
+    assert RELEASE_NOTES_VIEW_LINES < RELEASE_NOTES_MAX_LINES
 
 
 def test_release_notes_excerpt_cuts_a_runaway_line_at_a_word_boundary():
     """A release written as one long paragraph is wrapped by the card, so a
     normal sentence passes whole; only a runaway line is bounded, and the cut
     lands between words so it never severs a word or a URL mid-token."""
-    sentence = " ".join(f"word{i}" for i in range(80))
+    sentence = " ".join(f"word{i}" for i in range(200))
     notes = release_notes_excerpt(sentence)
     assert len(notes) <= RELEASE_NOTES_LINE_CHARS
     assert notes.endswith("…")
@@ -346,7 +445,7 @@ def test_check_carries_the_release_notes_to_the_offer(
     checker.check()
     qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
 
-    assert got["app"][0][3] == "What's Changed\n• Added the portable updater"
+    assert got["app"][0][3] == "# What's Changed\n- Added the portable updater"
 
 
 def test_check_uses_github_url_without_env_override(http_server, checker, qtbot, monkeypatch, user_data):
@@ -450,7 +549,8 @@ def test_check_connection_refused_reports_failure(checker, qtbot, monkeypatch, u
     got = _collect(checker)
     checker.check()
     qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
-    assert got["failed"] == ["network"]
+    assert got["failed"] == [FAILURE_UNREACHABLE]
+    assert checker.app_failure_reason() == FAILURE_UNREACHABLE
     assert got["concluded"] == [True]
     assert got["none"] == 0
 
@@ -465,9 +565,10 @@ def test_check_bad_json_counts_as_failed(http_server, checker, qtbot, monkeypatc
     got = _collect(checker)
     checker.check()
     qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
-    assert got["failed"] == ["network"]
+    # An unreadable body is GitHub answering with something unusable: the
+    # user's connection had nothing to do with it.
+    assert got["failed"] == [FAILURE_SERVER]
     assert got["concluded"] == [True]
-
 
 def test_check_release_without_a_flavor_asset_is_unavailable(http_server, checker, qtbot, monkeypatch, user_data):
     """A newer release with no update asset for the running flavor is
@@ -658,7 +759,7 @@ def test_check_returns_true_only_when_a_round_starts(checker, monkeypatch):
     """
     urls = []
 
-    def fake_get(url, handler):
+    def fake_get(url, handler, extra_headers=None):
         urls.append(url)
         checker._pending += 1
 
@@ -1103,7 +1204,7 @@ def test_round_matrix_app_failed_holidays_failed(http_server, checker, qtbot, mo
     checker.check()
     qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
     assert got["rounds"] == [(APP_STATE_FAILED, HOLIDAYS_STATE_FAILED)]
-    assert got["failed"] == ["network"]
+    assert got["failed"] == [FAILURE_SERVER]
 
 
 def test_round_matrix_holiday_only_update_current_app(http_server, checker, qtbot, monkeypatch, user_data):
@@ -1134,6 +1235,140 @@ def test_round_matrix_update_found_holidays_current(http_server, checker, qtbot,
     stale_checker.check()
     qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
     assert got["rounds"] == [(APP_STATE_UPDATE_FOUND, HOLIDAYS_STATE_CURRENT)]
+
+
+# --- rate-limited rounds, driven through real rounds ------------------------
+
+
+def test_a_403_with_an_exhausted_allowance_is_a_limited_round_not_a_failure(
+        http_server, checker, qtbot, monkeypatch, user_data):
+    """The shape the user hit: GitHub's hourly allowance runs out, answers 403,
+    and the app called it «اتصال اینترنت را بررسی کنید». A refusal is its own
+    verdict, and the wait it names is what the round reports."""
+    handler, base = http_server
+    handler.routes["/api"] = (403, {
+        "Content-Type": "application/json",
+        "X-RateLimit-Remaining": "0",
+        "X-RateLimit-Reset": "9999999999",
+        "retry-after": "240",
+    }, b'{"message": "API rate limit exceeded"}')
+    handler.routes["/holidays.json"] = (200, {}, _holidays_payload(5))
+    monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
+
+    got = _collect(checker)
+    checker.check()
+    qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
+
+    assert got["rounds"] == [(APP_STATE_LIMITED, HOLIDAYS_STATE_UPDATED)]
+    assert got["failed"] == []            # a refusal is not a failure
+    assert got["none"] == 0
+    assert got["concluded"] == [True]     # no clean stamp; retried at the reset
+    assert checker.is_rate_limited()
+    assert checker.app_failure_reason() == "limited"
+    assert 230 <= checker.limit_wait_seconds() <= 240
+
+
+def test_a_14_hour_reset_is_clamped_by_the_caller_not_shortened_here(
+        http_server, checker, qtbot, monkeypatch, user_data):
+    """The checker reports the truth the server named; the controller decides
+    how long a session is willing to sit on it."""
+    handler, base = http_server
+    handler.routes["/api"] = (403, {"X-RateLimit-Remaining": "0",
+                                   "X-RateLimit-Reset": "9999999999"},
+                              b'{"message": "API rate limit exceeded"}')
+    handler.routes["/holidays.json"] = (200, {}, _holidays_payload(0))
+    monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
+
+    got = _collect(checker)
+    checker.check()
+    qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
+    assert checker.is_rate_limited()
+    assert checker.limit_wait_seconds() > 3600
+
+
+def test_a_limited_checker_refuses_to_start_another_round(
+        http_server, checker, qtbot, monkeypatch, user_data):
+    """Pressing «بررسی بروزرسانی» again before the reset asks GitHub to escalate
+    the pause. The round is refused without a request, which the controller
+    reports - the honest answer instead of a second silent failure."""
+    handler, base = http_server
+    handler.routes["/api"] = (429, {"retry-after": "120"}, b"")
+    handler.routes["/holidays.json"] = (200, {}, _holidays_payload(0))
+    monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
+
+    got = _collect(checker)
+    checker.check()
+    qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
+    assert handler.hits["/api"] == 1
+
+    assert checker.check() is False       # refused before any request
+    assert handler.hits["/api"] == 1      # nothing was sent
+    assert checker.is_rate_limited()
+
+
+def test_the_wait_expires_and_the_next_round_asks_again(
+        http_server, checker, qtbot, monkeypatch, user_data):
+    """Once the named moment passes the gate opens by itself - no reset call,
+    no restart, and no permanent "you are blocked" state."""
+    import datetime
+    handler, base = http_server
+    handler.routes["/api"] = (429, {"retry-after": "60"}, b"")
+    handler.routes["/holidays.json"] = (200, {}, _holidays_payload(0))
+    monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
+
+    got = _collect(checker)
+    checker.check()
+    qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
+    assert checker.is_rate_limited()
+
+    clock = [datetime.datetime.now() + datetime.timedelta(seconds=120)]
+    monkeypatch.setattr("core.update_checker._now", lambda: clock[0])
+    assert not checker.is_rate_limited()
+    assert checker.limit_wait_seconds() == 0
+
+
+def test_a_304_reuses_the_cached_release_answer(
+        http_server, checker, qtbot, monkeypatch, user_data):
+    """A repeat press inside one session re-reads the same answer: the request
+    carries ``If-None-Match`` and GitHub's 304 costs nothing against the hourly
+    allowance. The round still ends with the same offer."""
+    handler, base = http_server
+    seen = []
+
+    original = _RouteHandler.do_GET
+
+    def do_GET(self):
+        if self.path == "/api":
+            seen.append(self.headers.get("If-None-Match"))
+        if self.path == "/api" and self.headers.get("If-None-Match") == '"v1"':
+            self.send_response(304)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        original(self)
+
+    handler.do_GET = do_GET
+    handler.routes["/api"] = (200, {"ETag": '"v1"'}, _release_payload())
+    handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
+    monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
+
+    got = _collect(checker)
+    checker.check()
+    qtbot.waitUntil(lambda: len(got["rounds"]) == 1, timeout=10000)
+    assert seen == [None]
+    assert len(got["app"]) == 1
+
+    checker.check()
+    qtbot.waitUntil(lambda: len(got["rounds"]) == 2, timeout=10000)
+    assert seen == [None, '"v1"']         # the second request was conditional
+    assert len(got["app"]) == 2           # and the cached answer came back
+    assert got["rounds"][1][0] == got["rounds"][0][0]  # same app verdict
+    assert got["app"][1][:3] == got["app"][0][:3]      # same version/url/digest
 
 
 # --- quiet holidays-only rounds --------------------------------------------------------------------

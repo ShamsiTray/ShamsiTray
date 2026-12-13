@@ -19,6 +19,7 @@ The asset download additionally streams to disk in readyRead chunks:
 nothing is buffered whole in RAM and the reply is never read after finished
 beyond whatever bytes are still demonstrably available.
 """
+import datetime
 import hashlib
 import json
 import os
@@ -26,6 +27,8 @@ import re
 import sys
 import tempfile
 import urllib.parse
+from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -58,20 +61,33 @@ PORTABLE_ZIP_ASSET_PREFIX = "ShamsiTrayPortable"
 PORTABLE_ZIP_ASSET_SUFFIX = ".zip"
 DAY_MS = 24 * 60 * 60 * 1000
 
-# The release's own words, reduced to what the update ask can show: a changelog
-# is prose written for a browser, and the offer card is 340px wide. A release
-# publisher appends the artifact digests AFTER the human notes, so the reader
-# skips that section (and anything pointing at `SHA256SUMS.txt`) rather than
-# printing hashes into a dialog - but resumes at the next heading, because the
-# prose a publisher puts below the digests is still the release's own words.
-RELEASE_NOTES_MAX_LINES = 8
-# One source line's runaway guard, never a display budget: the card wraps its
-# text, so a normal sentence must pass through whole. This bounds a pasted URL
-# or a one-paragraph release, and the cut lands on a word boundary.
-RELEASE_NOTES_LINE_CHARS = 240
-# A list item keeps a visible marker: the offer is read as a list of changes,
-# and stripping the bullet turned it into one wall of prose.
-RELEASE_NOTES_BULLET = "• "
+# How many lines of a changelog the offer's notes box shows AT ONCE. A view cap,
+# never a budget on the release's own words: the box scrolls past it, so a long
+# changelog is reachable in full instead of being cut down to its first few
+# lines (the shape a reader reported as "it cuts off most of the text").
+RELEASE_NOTES_VIEW_LINES = 10
+# A sanity bound on the excerpt itself, sized so no real changelog meets it (the
+# app's own releases run about thirty lines) while a runaway body cannot build a
+# label thousands of lines tall. Reaching it appends its own ellipsis line.
+RELEASE_NOTES_MAX_LINES = 120
+# One source line's runaway guard, never a display budget: the card wraps a
+# normal sentence, so the guard has to sit far above real prose (the app's own
+# changelog runs to ~250-character bullets) and only catch what is genuinely
+# unreadable in a 340px card - a pasted URL, a whole paragraph on one line. The
+# cut lands on a word boundary.
+RELEASE_NOTES_LINE_CHARS = 600
+# The two line kinds the excerpt keeps apart, because the offer renders them as
+# a LIST rather than a wall: a section heading and a bullet. The markers are the
+# app's own single-character ones (not the publisher's markdown level) so the
+# plain form still reads as an outline, and the card can tell the rows apart.
+NOTES_HEADING_MARK = "# "
+NOTES_BULLET_MARK = "- "
+# The commit prefix the app's own release notes lead with («fix(update): …»):
+# rendering it as its own badge is what makes a wall of same-looking rows
+# scannable at a glance.
+RELEASE_NOTE_PREFIX_RE = re.compile(
+    r"^(?P<kind>feat|fix|perf|refactor|docs|test|style|build|ci|chore|revert)"
+    r"(?P<scope>\([^)]*\))?!?:\s*(?P<text>.+)$", re.IGNORECASE)
 _RELEASE_NOTES_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 _RELEASE_NOTES_HEADING_RE = re.compile(r"^#{1,6}\s*")
 _RELEASE_NOTES_SHA_HEADING_RE = re.compile(r"^sha-?256\b", re.IGNORECASE)
@@ -81,6 +97,118 @@ _RELEASE_NOTES_SUMS_RE = re.compile(r"sha-?256\s*sums", re.IGNORECASE)
 _RELEASE_NOTES_BULLET_RE = re.compile(r"^\s*(?:[-*+•]|\d+[.)])\s+")
 _RULE_CHARS = set("-*_= ")
 
+# A rate-limited check is a REFUSAL, not a failure, and the two must never share
+# a wording: GitHub answers 403/429 and says when it will accept again, while
+# "your internet is down" is a different diagnosis entirely. Pressing on before
+# the reset is exactly what GitHub's docs warn can escalate to a ban, so the
+# wait is honoured instead of retried.
+RATE_LIMIT_FALLBACK_S = 60
+_RATE_LIMIT_BODY_RE = re.compile(r"rate limit", re.IGNORECASE)
+_RATE_LIMIT_STATUSES = (403, 429)
+
+# Why a round produced no answer. The controller words each one differently,
+# because they are different facts about the user's network and GitHub's own
+# behaviour - collapsing them into one "check your internet connection" line is
+# what made a rate-limited or slow round look like a broken connection.
+FAILURE_UNREACHABLE = "unreachable"  # no route to GitHub at all
+FAILURE_SLOW = "slow"                # reachable, but no answer in time
+FAILURE_SERVER = "server"            # GitHub answered with something unusable
+_UNREACHABLE_ERRORS = frozenset((
+    "HostNotFoundError", "ConnectionRefusedError", "NetworkSessionFailedError",
+    "TemporaryNetworkFailureError", "UnknownNetworkError",
+    "ProxyConnectionRefusedError", "ProxyNotFoundError",
+    "ProxyTimeoutError", "ProxyAuthenticationRequiredError",
+))
+_SLOW_ERRORS = frozenset((
+    "TimeoutError", "OperationCanceledError", "BackgroundRequestNotAllowedError",
+))
+
+
+@dataclass(frozen=True)
+class RateLimit:
+    """How long the server asked this client to wait before asking again."""
+
+    wait_s: int
+    until: "datetime.datetime"
+
+
+def _header(headers: dict, name: str) -> str:
+    """One response header, case-insensitively, stripped ("" when absent)."""
+    lowered = str(name).lower()
+    for key, value in headers.items():
+        if str(key).lower() == lowered:
+            return str(value).strip()
+    return ""
+
+
+def _retry_after_seconds(headers: dict, now: "datetime.datetime") -> Optional[int]:
+    """The wait a rate-limit response asked for, from any of its own headers.
+
+    ``retry-after`` is either a delta in seconds or an HTTP date (RFC 9110
+    allows both), and GitHub's secondary limits use it. The primary limit only
+    says when the window RESETS, as an epoch stamp in ``x-ratelimit-reset``.
+    Neither being present is the fallback the module documents.
+    """
+    raw = _header(headers, "retry-after")
+    if raw:
+        try:
+            seconds = int(float(raw))
+        except ValueError:
+            seconds = 0
+            try:
+                moment = parsedate_to_datetime(raw)
+                if moment.tzinfo is not None:
+                    moment = moment.astimezone().replace(tzinfo=None)
+                seconds = int((moment - now).total_seconds())
+            except (TypeError, ValueError, IndexError, OverflowError):
+                seconds = 0
+        if seconds > 0:
+            return seconds
+    reset = _header(headers, "x-ratelimit-reset")
+    if reset:
+        try:
+            seconds = int(float(reset) - now.timestamp())
+        except ValueError:
+            seconds = 0
+        if seconds > 0:
+            return seconds
+    return None
+
+
+def rate_limit_wait(status_code: int, headers: dict, body_text: str,
+                    now: "datetime.datetime") -> Optional[RateLimit]:
+    """The wait this response imposes, or None when it is not a refusal.
+
+    429 is always a rate limit. 403 only counts as one when GitHub's own
+    signals say so (``x-ratelimit-remaining: 0``, or the documented body
+    message) - a bare 403 is a permission problem, and reporting that as "too
+    many requests" would send the user off to wait for nothing.
+    """
+    if status_code not in _RATE_LIMIT_STATUSES:
+        return None
+    exhausted = _header(headers, "x-ratelimit-remaining") == "0"
+    if status_code == 403 and not exhausted and not _RATE_LIMIT_BODY_RE.search(body_text or ""):
+        return None
+    wait = _retry_after_seconds(headers, now) or RATE_LIMIT_FALLBACK_S
+    wait = max(1, int(wait))
+    return RateLimit(wait_s=wait, until=now + datetime.timedelta(seconds=wait))
+
+
+def classify_network_failure(error_name: str) -> str:
+    """The failure vocabulary a transport error maps onto (see FAILURE_*)."""
+    name = str(error_name or "")
+    if name in _UNREACHABLE_ERRORS:
+        return FAILURE_UNREACHABLE
+    if name in _SLOW_ERRORS:
+        return FAILURE_SLOW
+    return FAILURE_SERVER
+
+
+def _now() -> "datetime.datetime":
+    """The clock behind every rate-limit verdict (tests pin it)."""
+    return datetime.datetime.now()
+
+
 # Test hook: point the holiday check at a local server (e.g.
 # `python -m http.server` serving a hand-made holidays.json) without touching
 # config.py. Set before launch; read on every check. Development-only: frozen
@@ -89,16 +217,19 @@ _RULE_CHARS = set("-*_= ")
 HOLIDAYS_URL_ENV = "SHAMSITRAY_HOLIDAYS_URL"
 
 # Round-state vocabulary for the round_finished(app, holidays) signal.
-# App: "update_found" / "current" / "unavailable" / "failed" / "skipped"
-# (holidays-only round). "unavailable" = a newer release EXISTS but cannot be
-# offered safely (no update asset for this flavor, no valid sha256 digest,
-# untrusted URL) - reporting that as "current" would tell a manual check
-# «بروز است» while a newer release sits on the server.
+# App: "update_found" / "current" / "unavailable" / "failed" / "limited" /
+# "skipped" (holidays-only round). "unavailable" = a newer release EXISTS but
+# cannot be offered safely (no update asset for this flavor, no valid sha256
+# digest, untrusted URL) - reporting that as "current" would tell a manual
+# check «بروز است» while a newer release sits on the server. "limited" = the
+# server refused the round and named when it would accept again, which is a
+# different answer from "your connection is down" and must not be worded as one.
 # Holidays: "updated" / "current" / "failed".
 APP_STATE_UPDATE_FOUND = "update_found"
 APP_STATE_CURRENT = "current"
 APP_STATE_UNAVAILABLE = "unavailable"
 APP_STATE_FAILED = "failed"
+APP_STATE_LIMITED = "limited"
 APP_STATE_SKIPPED = "skipped"
 HOLIDAYS_STATE_UPDATED = "updated"
 HOLIDAYS_STATE_CURRENT = "current"
@@ -302,29 +433,38 @@ def clear_applied_installer(settings, running_version: str) -> str:
 
 
 def release_notes_excerpt(body: str) -> str:
-    """The plain-text gist of a release body, for the update offer.
+    """The release body reduced to the shape the offer renders.
 
-    Markdown is not the app's to render, so headings lose their marks, links
-    keep their text, emphasis and code ticks go, and fenced blocks (where a
-    publisher's digests live) are dropped whole. A list item keeps a «•» so
-    the changes read as a list. A SHA256 section is machine data about the
-    artifacts and is skipped whole - the heading, its digest list and the
-    line pointing at ``SHA256SUMS.txt`` - but the publisher's prose usually
-    continues BELOW it (the app's own releases end with an «Updating» note),
-    and that prose is still the release's own words, so the walk resumes at
-    the next heading instead of stopping there. A release whose only text
-    was that digest block would otherwise offer an entirely blank notes
-    area. The result is bounded to ``RELEASE_NOTES_MAX_LINES`` lines; the card
-    wraps them, so a line is only cut when it runs away past
-    ``RELEASE_NOTES_LINE_CHARS``, and then at a word boundary. "" means the
-    release carried nothing a reader could use, and the offer then shows no
-    notes at all.
+    Markdown is not the app's to render, so headings lose their degree marks,
+    links keep their text, emphasis and code ticks go, and fenced blocks (where
+    a publisher's digests live) are dropped whole. What is KEPT is the outline:
+    a heading line carries ``NOTES_HEADING_MARK`` and a list item
+    ``NOTES_BULLET_MARK``, so the offer can lay the changelog out as sections
+    and bullets instead of one flat wall of same-looking sentences. Those two
+    markers are the app's own (the publisher's ``#``-level is not carried), and
+    the plain text still reads as an outline.
+
+    A SHA256 section is machine data about the artifacts and is skipped whole -
+    the heading, its digest list and the line pointing at ``SHA256SUMS.txt`` -
+    but the publisher's prose usually continues BELOW it (the app's own releases
+    end with an «Updating» note), and that prose is still the release's own
+    words, so the walk resumes at the next heading instead of stopping there. A
+    release whose only text was that digest block would otherwise offer an
+    entirely blank notes area.
+
+    Nothing here is priced in what the card can show: the box scrolls, so the
+    whole changelog stays reachable. Only two bounds exist - ``RELEASE_NOTES_MAX_LINES``
+    (a sanity ceiling no real changelog reaches, marked by its own ellipsis line)
+    and ``RELEASE_NOTES_LINE_CHARS`` (one runaway line, cut at a word boundary
+    since the card wraps the rest). "" means the release carried nothing a
+    reader could use, and the offer then shows no notes at all.
     """
     if not body:
         return ""
     lines = []
     in_fence = False
     skipping_digests = False
+    truncated = False
     for raw in str(body).replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         line = raw.strip()
         if line.startswith(("```", "~~~")):
@@ -351,9 +491,16 @@ def release_notes_excerpt(body: str) -> str:
         if not line or line.lower().startswith("full changelog"):
             continue
         line = _clip_notes_line(line)
-        lines.append(RELEASE_NOTES_BULLET + line if bulleted else line)
+        if bulleted:
+            line = NOTES_BULLET_MARK + line
+        elif is_heading:
+            line = NOTES_HEADING_MARK + line
+        lines.append(line)
         if len(lines) >= RELEASE_NOTES_MAX_LINES:
+            truncated = True
             break
+    if truncated:
+        lines.append("…")
     return "\n".join(lines)
 
 
@@ -450,11 +597,40 @@ class UpdateChecker(QObject):
         self._app_found: Optional[Tuple[str, str, str, str]] = None
         self._app_failed = False
         self._app_unavailable = False
+        self._app_limited = False
+        self._app_failure_reason = ""
+        # When GitHub said it would accept again (None = not limited). A round
+        # is refused outright until then instead of being retried into a ban.
+        self._app_limited_until: Optional["datetime.datetime"] = None
+        # Conditional requests: the API's own ETag and the payload it names, so
+        # a repeat press inside one session re-reads the same answer with a 304
+        # (which GitHub does not charge against the limit) instead of spending
+        # another request of the hour's allowance.
+        self._app_etag = ""
+        self._app_payload_cache: Optional[dict] = None
         self._holidays_applied = False
         self._holidays_failed = False
         self._download_reply: Optional[QNetworkReply] = None
 
     # --- checks ---
+
+    def is_rate_limited(self) -> bool:
+        """True while GitHub has refused this client and named a later time."""
+        until = self._app_limited_until
+        return until is not None and _now() < until
+
+    def limit_wait_seconds(self) -> int:
+        """How long until the server accepts again (0 when it already does)."""
+        until = self._app_limited_until
+        if until is None:
+            return 0
+        return max(0, int(round((until - _now()).total_seconds())))
+
+    def app_failure_reason(self) -> str:
+        """Why the last round produced no app answer (see FAILURE_*)."""
+        if self._app_limited:
+            return "limited"
+        return self._app_failure_reason
 
     @property
     def round_kind(self) -> str:
@@ -488,16 +664,30 @@ class UpdateChecker(QObject):
         whether the running round is manual must set that flag only on True:
         setting it unconditionally mis-attributes an in-flight automatic round
         when this call was a no-op (the ``_pending`` guard).
+
+        A round GitHub has already refused is not started at all: the caller
+        reports the wait (``is_rate_limited``/``limit_wait_seconds``) instead,
+        which is both the honest answer and the one GitHub's own guidance asks
+        for. The holiday fetch rides along - raw.githubusercontent is not the
+        limited API and its result is independent.
         """
         if self._pending:
+            return False
+        if self.is_rate_limited():
+            logger.info(
+                "App update check skipped: GitHub asked for a pause, %ss left.",
+                self.limit_wait_seconds())
             return False
         self._round_kind = "full"
         self._app_found = None
         self._app_failed = False
         self._app_unavailable = False
+        self._app_limited = False
+        self._app_failure_reason = ""
         self._holidays_applied = False
         self._holidays_failed = False
-        self._get(APP_CONFIG.APP_RELEASES_API_URL, self._on_app_reply)
+        self._get(APP_CONFIG.APP_RELEASES_API_URL, self._on_app_reply,
+                  self._conditional_headers())
         self._get(self._holidays_url(), self._on_holidays_reply)
         return True
 
@@ -534,13 +724,17 @@ class UpdateChecker(QObject):
         """
         return self._download_reply is not None
 
-    def _get(self, url: str, handler):
+    def _get(self, url: str, handler, extra_headers: Optional[dict] = None):
+        """Start one GET. ``extra_headers`` carries the conditional request's
+        ``If-None-Match`` (the only request that sends any today)."""
         request = QNetworkRequest(QUrl(url))
         request.setTransferTimeout(NETWORK_TIMEOUT_MS)
         request.setAttribute(
             QNetworkRequest.Attribute.RedirectPolicyAttribute,
             QNetworkRequest.RedirectPolicy.NoLessSafeRedirectPolicy)
         request.setRawHeader(b"User-Agent", f"{APP_CONFIG.APP_NAME}/{APP_CONFIG.APP_VERSION}".encode())
+        for name, value in (extra_headers or {}).items():
+            request.setRawHeader(name, value)
         reply = self._manager.get(request)
         self._pending += 1
 
@@ -588,6 +782,7 @@ class UpdateChecker(QObject):
             self.round_finished.emit(APP_STATE_SKIPPED, holidays_state)
             return
         app_state = (APP_STATE_UPDATE_FOUND if self._app_found
+                     else APP_STATE_LIMITED if self._app_limited
                      else APP_STATE_FAILED if self._app_failed
                      else APP_STATE_UNAVAILABLE if self._app_unavailable
                      else APP_STATE_CURRENT)
@@ -597,7 +792,11 @@ class UpdateChecker(QObject):
             self.holidays_updated.emit()
         if self._app_found is None:
             if self._app_failed:
-                self.check_failed.emit("network")
+                self.check_failed.emit(self._app_failure_reason or "network")
+            elif self._app_limited:
+                # A refusal is reported through round_finished's own state; the
+                # failure channel stays for rounds that produced no answer.
+                pass
             elif self._app_unavailable:
                 # The skip paths already logged WHY the release cannot be
                 # offered; it must not read as "no updates".
@@ -619,18 +818,95 @@ class UpdateChecker(QObject):
         # whole round failed - that would retry the app update every 10 minutes
         # and bring the popup back after "remind later". An UNAVAILABLE round
         # counts as failed here: no clean stamp, so the release is re-checked
-        # instead of waiting out the 24h gate.
-        self.check_concluded.emit(self._app_failed or self._app_unavailable)
+        # instead of waiting out the 24h gate. A LIMITED round counts too, but
+        # the controller schedules it at the server's own reset instead of the
+        # ordinary retry delay.
+        self.check_concluded.emit(
+            self._app_failed or self._app_unavailable or self._app_limited)
+
+    def _conditional_headers(self) -> Optional[dict]:
+        """``If-None-Match`` for the cached release answer, when there is one.
+
+        GitHub charges a conditional request that answers 304 NOTHING against
+        the hourly allowance, which is what makes a session's repeat presses
+        cheap instead of each one burning a slot.
+        """
+        if self._app_etag and self._app_payload_cache is not None:
+            return {b"If-None-Match": self._app_etag.encode("ascii", "ignore")}
+        return None
+
+    @staticmethod
+    def _response_headers(reply: QNetworkReply) -> dict:
+        """The response's headers as a plain ``str -> str`` map.
+
+        ``rawHeader`` is asked with a ``str`` in PySide6 (it rejects a bytes
+        argument outright), while ``rawHeaderList`` hands back byte arrays."""
+        headers = {}
+        for name in reply.rawHeaderList():
+            text = bytes(name).decode("latin-1")
+            headers[text] = bytes(reply.rawHeader(text)).decode("latin-1")
+        return headers
+
+    def _record_app_failure(self, reason: str, detail: str = "") -> None:
+        self._app_failed = True
+        self._app_failure_reason = reason
+        logger.warning("App update check failed (%s)%s", reason,
+                       f": {detail}" if detail else "")
+
+    def _classify_app_refusal(self, reply: QNetworkReply, status: int) -> bool:
+        """Record why the app request produced no payload.
+
+        Returns True when the reply was a rate-limit refusal (recorded as such
+        with the wait the server named), False for any other failure - each
+        landing in its own vocabulary so the notice can say what really
+        happened instead of blaming the user's connection.
+        """
+        body = ""
+        if reply.isOpen():
+            try:
+                body = bytes(reply.readAll()).decode("utf-8", "replace")
+            except Exception:
+                body = ""
+        headers = self._response_headers(reply)
+        limit = rate_limit_wait(status, headers, body, _now())
+        if limit is not None:
+            self._app_limited = True
+            self._app_limited_until = limit.until
+            logger.warning(
+                "GitHub refused the update check as rate limited (HTTP %s); "
+                "waiting %ss (remaining=%s).", status, limit.wait_s,
+                _header(headers, "x-ratelimit-remaining") or "?")
+            return True
+        error = reply.error()
+        reason = classify_network_failure(error.name)
+        self._record_app_failure(
+            reason,
+            f"HTTP {status or '?'} {self._error_text(reply)}")
+        return False
 
     def _on_app_reply(self, reply: QNetworkReply):
         try:
-            if reply.error() != QNetworkReply.NetworkError.NoError:
-                raise RuntimeError(self._error_text(reply))
-            # Aborted replies (timeout / remote close) must never be read:
-            # reading a closed TLS transport is exactly what makes Qt print
-            # "QIODevice::read (QSslSocket): device not open".
-            payload_text = bytes(reply.readAll()).decode('utf-8') if reply.isOpen() else ''
-            payload = json.loads(payload_text)
+            status = reply.attribute(
+                QNetworkRequest.Attribute.HttpStatusCodeAttribute)
+            status = int(status) if status is not None else 0
+            # 304 is answered BEFORE the error test: a conditional request that
+            # says "nothing changed" is the success shape of a repeat press.
+            if status == 304 and self._app_payload_cache is not None:
+                logger.info("Release answer unchanged since the last check (HTTP 304).")
+                payload = self._app_payload_cache
+            else:
+                if reply.error() != QNetworkReply.NetworkError.NoError:
+                    self._classify_app_refusal(reply, status)
+                    return
+                # Aborted replies (timeout / remote close) must never be read:
+                # reading a closed TLS transport is exactly what makes Qt print
+                # "QIODevice::read (QSslSocket): device not open".
+                payload_text = bytes(reply.readAll()).decode('utf-8') if reply.isOpen() else ''
+                payload = json.loads(payload_text)
+                self._app_payload_cache = payload
+                etag = bytes(reply.rawHeader("ETag")).decode("latin-1").strip()
+                if etag:
+                    self._app_etag = etag
             tag = str(payload.get('tag_name', '')).strip()
             if is_prerelease_payload(payload, tag):
                 # Policy: pre-releases are never offered; log the skip so it
@@ -668,8 +944,9 @@ class UpdateChecker(QObject):
             self._app_found = (version, download_url, sha256, notes)
             logger.info(f"App update available: {version}")
         except Exception as e:
-            self._app_failed = True
-            logger.warning(f"App update check failed: {e}")
+            # An unreadable body is GitHub answering with something unusable -
+            # never the user's connection.
+            self._record_app_failure(FAILURE_SERVER, str(e))
         finally:
             self._finish_request()
 
