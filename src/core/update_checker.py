@@ -382,6 +382,28 @@ def update_download_path(asset_url: str) -> Path:
         urllib.parse.urlparse(asset_url).path).name
 
 
+def _content_range_start(raw: bytes) -> Optional[int]:
+    """The first byte offset a 206's ``Content-Range`` names, or None.
+
+    ``Content-Range: bytes 1234-5678/9012`` - only the first number matters
+    here: it says where in the asset this body begins, which is the one thing
+    that decides whether the bytes already on disk really are its prefix. An
+    unreadable or absent header answers None, which never equals a resumable
+    offset and so falls back to a fresh transfer.
+    """
+    try:
+        text = bytes(raw or b"").decode("latin-1")
+    except (TypeError, UnicodeDecodeError):
+        return None
+    match = re.match(r"\s*bytes\s+(\d+)\s*-", text, re.IGNORECASE)
+    if not match:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
+
+
 def _same_version(first: str, second: str) -> bool:
     """Equality on the numeric version parts, trailing zeros padded
     (``1.4 == 1.4.0``); junk on either side is never equal."""
@@ -1006,7 +1028,7 @@ class UpdateChecker(QObject):
     # --- update asset download ---
 
     def download_update(self, url: str, destination, expected_sha256: str = '',
-                        version: str = '') -> bool:
+                        version: str = '', *, _restart_depth: int = 0) -> bool:
         """Stream the update asset to `destination` chunk by chunk; emits
         download_progress, then update_downloaded(path, version, sha256) after sha256
         verification, or download_failed. Returns True when a download was
@@ -1024,8 +1046,23 @@ class UpdateChecker(QObject):
         can land after the transport has already closed, the exact "read a
         closed device" pattern behind Qt's "QIODevice::read (QSslSocket):
         device not open" noise when the remote (or a middlebox) drops the
-        connection right at the end of the transfer. A crash mid-download
-        leaves at worst a harmless stray .part file in the temp dir.
+        connection right at the end of the transfer.
+
+        Resuming: a `.part` left by an earlier attempt is a prefix of THIS
+        asset (the name is the release's own, so two versions cannot collide),
+        and the retry continues it with ``Range: bytes=<size>-`` instead of
+        fetching the hundred megabytes again. The response decides before the
+        first body byte lands: a 206 continues the prefix, while a 200 (a
+        server that ignored the range), a range starting anywhere else and a
+        416 all mean the bytes on disk are not this body's prefix - the file
+        is dropped and the body taken whole. A digest mismatch on a resumed
+        transfer takes the same second chance from zero, once (``_restart_depth``
+        is that guard, and it is the only keyword a caller never passes): a
+        part that cannot be trusted must not fail a retry that would have
+        worked. The part SURVIVES only a transport failure - a dropped
+        connection's bytes are exactly what the retry wants - while a cancel
+        (the user's no) and a wrong digest on a fresh transfer (the asset's
+        own problem) remove it.
 
         Robustness: exactly one download may run at a time (two would overwrite
         the shared reply/hasher state mid-flight), the readyRead slot catches
@@ -1052,7 +1089,28 @@ class UpdateChecker(QObject):
         destination_path = os.fspath(destination)
         part_path = destination_path + ".part"
         try:
-            file_handle = open(part_path, "wb")
+            prefix = os.path.getsize(part_path)
+        except OSError:
+            prefix = 0
+        hasher = hashlib.sha256()
+        try:
+            if prefix:
+                try:
+                    with open(part_path, "rb") as seeded:
+                        for chunk in iter(lambda: seeded.read(1024 * 1024), b""):
+                            hasher.update(chunk)
+                except OSError:
+                    # The leftover went away (or cannot be read) between the
+                    # size check and the seed: start over rather than fail a
+                    # download over a stale file.
+                    prefix = 0
+                    hasher = hashlib.sha256()
+            if prefix:
+                request.setRawHeader(b"Range", f"bytes={prefix}-".encode())
+                file_handle = open(part_path, "ab")
+                logger.info(f"Resuming the update download at {prefix} bytes.")
+            else:
+                file_handle = open(part_path, "wb")
         except OSError as e:
             logger.error(f"Update download failed: cannot write {part_path}: {e}")
             self.download_failed.emit(str(e))
@@ -1060,11 +1118,18 @@ class UpdateChecker(QObject):
 
         self._download_reply = self._manager.get(request)
         reply = self._download_reply
-        reply.downloadProgress.connect(self.download_progress.emit)
-        hasher = hashlib.sha256()
+        # What the file already holds. A body that does not continue it resets
+        # both, which is what keeps the progress the dialog shows honest.
+        offset = prefix
+        # Recorded once: the arbitration below may move `offset` to zero, but
+        # "we asked to resume" is the fact that earns the second chance.
+        attempted_resume = prefix > 0
         # One decision per download, ever: the watchdog, an I/O error and the
         # natural finished all race for the same cleanup/report path.
         settled = [False]
+        # The response is judged against the prefix on disk exactly once, when
+        # its headers and its first body byte are both known.
+        arbitrated = [False]
         # Watches for a stalled transfer: transfer timeouts are disabled for
         # downloads (large file over slow links), so nothing else catches a
         # connection that simply stops delivering bytes.
@@ -1072,7 +1137,7 @@ class UpdateChecker(QObject):
         watchdog.setSingleShot(True)
         watchdog.setInterval(DOWNLOAD_INACTIVITY_TIMEOUT_MS)
 
-        def _discard_part():
+        def _close_part():
             nonlocal file_handle
             if file_handle is not None:
                 try:
@@ -1080,20 +1145,94 @@ class UpdateChecker(QObject):
                 except OSError:
                     pass
                 file_handle = None
+
+        def _discard_part():
+            _close_part()
             try:
                 os.remove(part_path)
             except OSError:
                 pass
 
-        def _fail(message: str):
-            _discard_part()
+        def _fail(message: str, keep_part: bool = False):
+            """Report a failed download; the part outlives only a dropped link."""
+            if keep_part:
+                _close_part()
+            else:
+                _discard_part()
             logger.error(f"Update download failed: {message}")
             self.download_failed.emit(message)
+
+        def _take_body_whole():
+            """Reopen the part from zero: what is on disk is not this body's prefix."""
+            nonlocal file_handle, hasher, offset
+            _close_part()
+            try:
+                file_handle = open(part_path, "wb")
+            except OSError as e:
+                _fail(str(e))
+                return False
+            hasher = hashlib.sha256()
+            offset = 0
+            return True
+
+        def _arbitrate_response():
+            """Does this response continue the part, or was the range ignored?
+
+            The digest cannot answer this alone: a server that answered 200 to a
+            Range request sends the whole asset, and appending it to the prefix
+            would produce a file that is longer than the release. The status and
+            Content-Range say which it is before a single byte lands.
+            """
+            arbitrated[0] = True
+            if not attempted_resume:
+                return True
+            status = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
+            start = _content_range_start(bytes(reply.rawHeader(b"Content-Range")))
+            if status == 206 and start == offset:
+                return True
+            if status == 206:
+                logger.warning(
+                    f"Update resume refused: the server sent bytes from {start}, "
+                    f"not {offset}; downloading the whole file instead.")
+            elif status == 200:
+                logger.info("The server ignored the resume range; downloading the whole file.")
+            else:
+                logger.warning(f"Update resume refused (status {status}); "
+                               f"downloading the whole file instead.")
+            return _take_body_whole()
+
+        def _restart_from_zero(reason: str) -> bool:
+            """Fetch the whole asset after a resume proved unusable, once.
+
+            A refused range and a prefix that fails the digest are both this
+            case: the bytes on disk were not the release's own, so retrying them
+            can never succeed. One restart keeps that from costing the user a
+            manual retry; ``_restart_depth`` keeps it from becoming a loop.
+            """
+            if not attempted_resume or _restart_depth:
+                return False
+            logger.warning(f"Update download restarted from zero: {reason}")
+            _discard_part()
+            self.download_update(url, destination, expected_sha256, version,
+                                 _restart_depth=_restart_depth + 1)
+            return True
+
+        def on_progress(received: int, total: int):
+            # The dialog's counter names the whole asset, not what this
+            # connection transferred: a resumed transfer starts partway in.
+            self.download_progress.emit(offset + received,
+                                        offset + total if total > 0 else -1)
 
         def on_ready_read():
             try:
                 watchdog.start()  # data flowed: restart the inactivity window
                 try:
+                    if not arbitrated[0] and not _arbitrate_response():
+                        settled[0] = True
+                        watchdog.stop()
+                        reply.abort()
+                        release_reply()
+                        return
                     # Consume whatever arrived now; readAll() is only ever called
                     # on the open transport inside this handler.
                     data = bytes(reply.readAll())
@@ -1126,6 +1265,10 @@ class UpdateChecker(QObject):
                 reply.readyRead.disconnect(on_ready_read)
             except TypeError:
                 pass
+            try:
+                reply.downloadProgress.disconnect(on_progress)
+            except TypeError:
+                pass
             reply.deleteLater()
 
         def on_watchdog_timeout():
@@ -1135,7 +1278,9 @@ class UpdateChecker(QObject):
             try:
                 reply.abort()
                 release_reply()
-                _fail(f"no data for {DOWNLOAD_INACTIVITY_TIMEOUT_MS // 1000}s; connection stalled")
+                # A stalled connection's bytes are a prefix the retry wants.
+                _fail(f"no data for {DOWNLOAD_INACTIVITY_TIMEOUT_MS // 1000}s; connection stalled",
+                      keep_part=True)
             except Exception:
                 # _fail emits a Qt signal: a raising slot must not escape into Qt.
                 logger.exception("Update download watchdog handler raised; containing the error.")
@@ -1157,9 +1302,15 @@ class UpdateChecker(QObject):
                 try:
                     error = reply.error()
                     if error != QNetworkReply.NetworkError.NoError:
-                        raise RuntimeError(
-                            "canceled" if error == QNetworkReply.NetworkError.OperationCanceledError
-                            else self._error_text(reply))
+                        if error == QNetworkReply.NetworkError.OperationCanceledError:
+                            raise RuntimeError("canceled")
+                        message = self._error_text(reply)
+                        if _restart_from_zero(f"the server refused the resume ({message})"):
+                            return
+                        # A dropped link leaves the bytes it delivered: that is
+                        # the prefix the user's next retry continues from.
+                        _fail(message, keep_part=True)
+                        return
                     if reply.bytesAvailable():
                         tail = bytes(reply.readAll())
                         hasher.update(tail)
@@ -1167,6 +1318,8 @@ class UpdateChecker(QObject):
                     file_handle.close()
                     file_handle = None
                     if expected_sha256 and hasher.hexdigest() != expected_sha256.lower():
+                        if _restart_from_zero("the bytes downloaded did not match the digest"):
+                            return
                         raise RuntimeError("Downloaded update failed the sha256 check; it was not saved.")
                     os.replace(part_path, destination_path)
                     logger.info(f"Update file saved to {destination_path} (sha256 verified).")
@@ -1185,5 +1338,6 @@ class UpdateChecker(QObject):
         watchdog.timeout.connect(on_watchdog_timeout)
         watchdog.start()
         reply.readyRead.connect(on_ready_read)
+        reply.downloadProgress.connect(on_progress)
         reply.finished.connect(on_finished)
         return True
