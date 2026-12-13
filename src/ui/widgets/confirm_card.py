@@ -45,6 +45,7 @@ from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton,
 from config import APP_CONFIG
 from ui.widgets.arrow_navigation import ArrowRow, install_arrow_rows
 from ui.widgets.release_notes import release_notes_html
+from utils.display_text import rtl_base_text
 from utils.ui_helpers import (FocusRingButton, accent_button_stylesheet, danger_button_stylesheet,
                               ghost_button_stylesheet, on_accent_text_color,
                               paint_rounded_card, scrollbar_stylesheet)
@@ -241,10 +242,16 @@ class ConfirmCard:
         button_row = QHBoxLayout()
         button_row.setSpacing(10)
         for text, kind in self._actions:
-            button = FocusRingButton(text)
+            # The caption is painted in a display form and ANSWERED in its own
+            # wording: a styled button lays a mixed caption out left to right
+            # whatever the app's direction is (see display_text.rtl_base_text),
+            # so the paragraph base has to ride the string - while `choice` and
+            # the accessible name stay the words the caller passed, which is
+            # what every `choice == "…"` branch compares against.
+            button = FocusRingButton(rtl_base_text(text))
             button.setAccessibleName(text)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.clicked.connect(self._make_choice_handler(button, kind))
+            button.clicked.connect(self._make_choice_handler(button, kind, text))
             # Equal-width buttons; RTL puts the first add on the right, keeping
             # the leading action on the leading side as before.
             button_row.addWidget(button, 1)
@@ -404,12 +411,46 @@ class ConfirmCard:
         needed = self.detail_label.heightForWidth(viewport_width)
         line_height = max(1.0, QFontMetricsF(self.detail_label.font()).lineSpacing())
         ceiling = int(cap * line_height)
+        if self._detail_rich and needed > ceiling:
+            ceiling = self._whole_row_ceiling(viewport_width, ceiling)
         self.detail_label.setFixedHeight(needed)
         scroll.setFixedHeight(EVENT_PREVIEW_BOX_CHROME_PX + min(needed, ceiling))
         scroll.show()
         self.layout().invalidate()
         self.layout().activate()
         self.adjustSize()
+
+    def _whole_row_ceiling(self, width: int, ceiling: int) -> float:
+        """``ceiling`` moved back to the end of a whole rendered row.
+
+        The line count is arithmetic anyone can do, but a notes row carries its
+        own spacing above and below it, so ``cap`` line boxes do not land
+        between two rows: the box then sliced the row it overlapped through the
+        middle of its glyphs. The rows are measured through the label itself,
+        because only the label knows the box's own padding, the wrapped heights
+        and the QSS font - a second document would have to guess all three.
+
+        Only the rows that can fit are measured (the walk stops at the first
+        that does not), which is why this costs the visible window's worth of
+        layout work rather than the release's. A single row taller than the
+        whole window has no boundary to land on, and the arithmetic answer is
+        then the only one available.
+        """
+        source = (self._detail_source or "").split("\n")
+        palette = APP_CONFIG.get_current_palette()
+        boundary = 0.0
+        try:
+            for count in range(1, len(source)):
+                self.detail_label.setText(
+                    release_notes_html("\n".join(source[:count]), palette))
+                height = self.detail_label.heightForWidth(width)
+                if height > ceiling:
+                    break
+                boundary = height
+        finally:
+            self.detail_label.setText(release_notes_html(self._detail_source,
+                                                         palette))
+        return boundary or ceiling
 
     def _detail_viewport_width(self) -> int:
         """The width the detail text column is laid out at.
@@ -549,10 +590,10 @@ class ConfirmCard:
         self.icon_badge.setAccessibleName(title)
         if glyph is not None:
             self.icon_badge.setText(glyph)
-        caption = button_text if button_text is not None else self.buttons[0].text()
+        caption = button_text if button_text is not None else self._actions[0][0]
         kind = "danger" if danger else "accent"
         self._actions[0] = (caption, kind)
-        self.buttons[0].setText(caption)
+        self.buttons[0].setText(rtl_base_text(caption))
         self.buttons[0].setAccessibleName(caption)
         self.set_message(message)
         self.set_detail(detail)
@@ -585,15 +626,17 @@ class ConfirmCard:
                 total += 10  # button_row spacing
         return int(total * 1.1)
 
-    def _make_choice_handler(self, button: QPushButton, kind: str):
+    def _make_choice_handler(self, button: QPushButton, kind: str, caption: str):
         """Record the click, then let the host finish.
 
         The kind is bound per button - deriving it from the clicked text inside
-        the closure would break duplicate labels and re-lookups.
+        the closure would break duplicate labels and re-lookups - and so is the
+        caption, which is the caller's own wording rather than whatever display
+        form the button paints.
         """
 
         def handler():
-            self.choice = button.text()
+            self.choice = caption
             self._finish_choice(kind)
         return handler
 

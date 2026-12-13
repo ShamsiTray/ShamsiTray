@@ -8,9 +8,10 @@ first strong character is Latin lays its words out left to right.
 import pytest
 
 from help_content import HELP_SECTIONS
-from utils.display_text import (BIDI_CONTROLS, LRM, LRI, PDI, RLM,
-                                direction_mark, isolate_latin, latin_runs,
-                                rtl_display_text, strip_marks)
+from utils.display_text import (BIDI_CONTROLS, LRM, LRI, PDI, RLI, RLM,
+                                direction_mark, isolate_latin, isolate_rtl,
+                                latin_runs, rtl_base_text, rtl_display_text,
+                                strip_marks)
 
 PERSIAN = "یادآوری برای ساعت ۰۹:۳۰"
 
@@ -121,6 +122,89 @@ def test_a_string_that_already_carries_controls_is_not_re_wrapped():
 def test_isolate_latin_leaves_the_base_to_the_caller():
     assert isolate_latin("کلید Esc") == f"کلید {LRI}Esc{PDI}"
     assert isolate_latin(PERSIAN) == PERSIAN
+
+
+def test_a_persian_phrase_inside_an_english_sentence_takes_its_own_direction():
+    """The other way round: release notes are English, and the app's own
+    Persian wording quoted inside one needs a direction of its own. The
+    brackets and guillemets belong to the phrase - left outside an RTL context
+    they are resolved by the English sentence and scatter («بدون تکرار» was
+    painted as «»بدون تکرار)."""
+    text = 'named «بدون تکرار» «ماهانه» or «سالانه» in the picker'
+    display = isolate_rtl(text)
+    assert f"{RLI}«بدون تکرار» «ماهانه»{PDI}" in display
+    assert f"{RLI}«سالانه»{PDI}" in display
+    assert display.startswith("named ")
+    # Only isolate pairs were added, and they are balanced.
+    assert display.replace(RLI, "").replace(PDI, "") == text
+    assert display.count(RLI) == display.count(PDI) == 2
+
+
+def test_a_bracket_ahead_of_the_phrase_stays_inside_it():
+    """``(«مدیریت رویدادها»)`` is one Persian phrase with its own bracket:
+    isolating the letters alone would leave the bracket to the English
+    sentence, where a mirroring character points the wrong way."""
+    text = "changes («مدیریت رویدادها»): done"
+    display = isolate_rtl(text)
+    assert f"{RLI}(«مدیریت رویدادها»){PDI}" in display
+
+
+def test_an_ascii_number_stays_out_of_a_persian_phrase():
+    """«10» belongs to the English sentence: inside the isolate it would be
+    drawn on the phrase's far side, so the run ends before it."""
+    display = isolate_rtl("snoozed «فردا» 10 minutes later")
+    assert f"{RLI}«فردا»{PDI} 10 minutes" in display
+
+
+def test_persian_digits_stay_inside_a_persian_phrase():
+    """The app's own clock wording is one phrase, digits and all: splitting at
+    the digits would re-order «۰۹:۳۰» against «ساعت»."""
+    text = "at ساعت ۰۹:۳۰ today"
+    display = isolate_rtl(text)
+    assert f"{RLI}ساعت ۰۹:۳۰{PDI}" in display
+
+
+def test_rtl_isolation_leaves_text_that_needs_none_alone():
+    assert isolate_rtl("") == ""
+    assert isolate_rtl("no persian here at all") == "no persian here at all"
+
+
+def test_a_persian_row_is_isolated_even_with_no_english_in_it():
+    """An inline span takes the PARAGRAPH's base direction, not its own first
+    strong character, so a wholly Persian row in the English block still needs
+    the isolate - it is the paragraph that is left to right."""
+    assert isolate_rtl(PERSIAN) == f"{RLI}{PERSIAN}{PDI}"
+
+
+def test_rtl_isolation_is_idempotent_and_never_nests():
+    text = "«فردا» and «امروز»"
+    once = isolate_rtl(text)
+    assert isolate_rtl(once) == once
+    assert once.count(RLI) == once.count(PDI)
+
+
+def test_a_mixed_caption_is_wrapped_whole_so_its_painter_takes_an_rtl_base():
+    """A styled ``QPushButton`` lays its caption out left to right whatever the
+    widget's direction says (measured: «صفحه Releases» painted with the Persian
+    at the left edge). One isolate around the whole caption states the base,
+    and the wording a reader - or a ``choice`` comparison - sees is unchanged."""
+    assert rtl_base_text("صفحه Releases") == f"{RLI}صفحه Releases{PDI}"
+    # A caption that is all one script already resolves its own direction.
+    assert rtl_base_text("تأیید") == "تأیید"
+    assert rtl_base_text("Releases") == "Releases"
+    assert strip_marks(rtl_base_text("صفحه Releases")) == "صفحه Releases"
+
+
+def test_the_caption_forms_agree_with_the_reading_of_the_paragraph_helper():
+    """Both directions come from the same module, so a mixed caption prepared
+    for an RTL surface and one prepared for a forced-LTR painter name the same
+    wording and neither nests."""
+    caption = "صفحه Releases"
+    assert strip_marks(rtl_display_text(caption)) == strip_marks(
+        rtl_base_text(caption)) == caption
+    # Already-prepared text is left alone rather than wrapped a second time.
+    prepared = rtl_display_text("Github")
+    assert rtl_base_text(prepared) == prepared
 
 
 def test_the_content_module_stays_clean_data():

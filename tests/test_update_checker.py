@@ -196,7 +196,11 @@ def test_classify_network_failure_keeps_causes_apart():
 def test_release_notes_excerpt_keeps_the_outline():
     """Markdown decoration goes, the STRUCTURE stays: a heading is marked
     ``# `` and a list item ``- ``, which is what lets the offer lay the
-    changelog out as sections instead of one flat wall of sentences."""
+    changelog out as sections instead of one flat wall of sentences.
+
+    A bold run survives as ``**…**`` for the same reason - it is the one level
+    INSIDE a row, and the offer colours and weights it.
+    """
     body = """## What's Changed
 
 * Add the **release pipeline** by @someone in [#12](https://github.com/x/y/pull/12)
@@ -205,9 +209,20 @@ def test_release_notes_excerpt_keeps_the_outline():
 **Full Changelog**: https://github.com/x/y/compare/v1.0.0...v1.1.0
 """
     assert release_notes_excerpt(body) == (
-        "# What's Changed\n"
-        "- Add the release pipeline by @someone in #12\n"
+        "- Add the **release pipeline** by @someone in #12\n"
         "- Fix portable staging")
+
+
+def test_release_notes_excerpt_drops_githubs_own_heading():
+    """«What's Changed» is GitHub's wrapper, not this release's outline: every
+    generated body carries it above the real sections, so keeping it would make
+    the offer's first caption a heading that names the sheet. A body heading of
+    the same shape from a publisher still survives (only that exact wording is
+    dropped, curly apostrophe included)."""
+    assert release_notes_excerpt(
+        "## What's Changed\n\n### New\n\n- one") == "# New\n- one"
+    assert release_notes_excerpt(
+        "## What’s Changed\n\n- one") == "- one"
 
 
 def test_release_notes_excerpt_skips_the_digest_section_only():
@@ -219,7 +234,7 @@ def test_release_notes_excerpt_skips_the_digest_section_only():
             "The same list rides this release as `SHA256SUMS.txt`.\n\n"
             "### Updating\n\n- **Portable copy**: replace the folder")
     assert release_notes_excerpt(body) == (
-        "# Changes\n- one thing\n# Updating\n- Portable copy: replace the folder")
+        "# Changes\n- one thing\n# Updating\n- **Portable copy**: replace the folder")
 
 
 def test_release_notes_excerpt_of_the_shipped_release_body():
@@ -239,8 +254,8 @@ def test_release_notes_excerpt_of_the_shipped_release_body():
         "- **Portable copy**: replace the folder with the extracted zip.\n")
     assert release_notes_excerpt(body) == (
         "# Updating\n"
-        "- Installed copy: download ShamsiTraySetup-*.exe below and run it.\n"
-        "- Portable copy: replace the folder with the extracted zip.")
+        "- **Installed copy**: download ShamsiTraySetup-*.exe below and run it.\n"
+        "- **Portable copy**: replace the folder with the extracted zip.")
 
 
 def test_release_notes_excerpt_drops_fences_rules_and_html():
@@ -445,7 +460,7 @@ def test_check_carries_the_release_notes_to_the_offer(
     checker.check()
     qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
 
-    assert got["app"][0][3] == "# What's Changed\n- Added the portable updater"
+    assert got["app"][0][3] == "- Added the **portable updater**"
 
 
 def test_check_uses_github_url_without_env_override(http_server, checker, qtbot, monkeypatch, user_data):

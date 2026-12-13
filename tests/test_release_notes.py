@@ -15,7 +15,8 @@ from config import APP_CONFIG, THEMES
 from ui.widgets.confirm_dialog import ConfirmDialog
 from ui.widgets.release_notes import (BULLET_INDENT_PX, CAPTION_FONT_PX,
                                       release_notes_html)
-from utils.ui_helpers import contrast_ratio, muted_ink
+from utils.display_text import PDI, RLI
+from utils.ui_helpers import contrast_ratio, legible_on, muted_ink
 
 # One release body, in the shape the app's own generated notes take: a section
 # heading, a commit subject with its kind and GitHub trailer, a bullet with no
@@ -28,6 +29,50 @@ NOTES = (
     "- Portable copy: replace the folder")
 
 PALETTE = THEMES["dark"]
+
+
+def test_a_bold_lead_in_is_the_accent_and_never_shown_as_markup():
+    """The release's own ``**…**`` names what a row is about, so it survives
+    the excerpt as a level: painted in the accent and bold, with the markers
+    themselves never reaching the reader."""
+    html = release_notes_html("- **Event manager**: browse your events", PALETTE)
+    accent = legible_on(PALETTE["ACCENT_COLOR"], PALETTE["INPUT_BG_COLOR"], 4.5)
+    assert "**" not in html
+    assert f'color:{accent}; font-weight:bold;">Event manager<' in html
+    # The sentence beside it stays the primary ink, at the body weight.
+    assert f'color:{PALETTE["TEXT_COLOR"]};">: browse your events' in html
+
+
+def test_a_stray_marker_marks_nothing():
+    """An unbalanced ``**`` is a character the publisher typed, not a promise:
+    it is dropped rather than shown or left to bold the rest of the block."""
+    html = release_notes_html("- a **stray run", PALETTE)
+    assert "**" not in html and "stray run" in html
+
+
+def test_a_persian_phrase_in_a_row_keeps_its_own_direction():
+    """The block reads in English, left to right, so a release that quotes the
+    app's Persian wording hands each phrase its own direction - guillemets and
+    brackets included. Left to the surrounding sentence they were resolved
+    LTR: «بدون تکرار» painted as «»بدون تکرار and a closing parenthesis pointed
+    the wrong way."""
+    html = release_notes_html(
+        "- **Recurring events** («بدون تکرار» «ماهانه» or «سالانه»)", PALETTE)
+    assert f"{RLI}(«بدون تکرار» «ماهانه»{PDI}" in html
+    assert f"{RLI}«سالانه»){PDI}" in html
+    # The conjunction between them is the release's own English, untouched.
+    assert f"{PDI} or {RLI}" in html
+
+
+def test_a_caption_carrying_persian_is_isolated_like_a_row():
+    html = release_notes_html("# Portable install (نسخه همراه)", PALETTE)
+    assert f"{RLI}(نسخه همراه){PDI}" in html
+
+
+def test_the_caption_outranks_the_body_size():
+    """The caption is BIGGER than the change rows, not merely bold: at the body
+    size (11px before this) the eye read a section name as one more row."""
+    assert CAPTION_FONT_PX > 13
 
 
 def test_headings_become_captions_and_bullets_become_rows():

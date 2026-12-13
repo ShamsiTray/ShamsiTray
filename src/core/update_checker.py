@@ -91,6 +91,11 @@ RELEASE_NOTE_PREFIX_RE = re.compile(
 _RELEASE_NOTES_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 _RELEASE_NOTES_HEADING_RE = re.compile(r"^#{1,6}\s*")
 _RELEASE_NOTES_SHA_HEADING_RE = re.compile(r"^sha-?256\b", re.IGNORECASE)
+# GitHub's generated notes open with a section heading that says nothing about
+# this release («What's Changed» above every one of them): the offer's own
+# section captions are the outline, so that wrapper heading is noise.
+_RELEASE_NOTES_NOISE_HEADING_RE = re.compile(
+    r"^what(?:[’']s)?\s+changed\b", re.IGNORECASE)
 # A line that only points at the digest file: machine data about the artifacts,
 # never something the offer's reader needs.
 _RELEASE_NOTES_SUMS_RE = re.compile(r"sha-?256\s*sums", re.IGNORECASE)
@@ -436,13 +441,17 @@ def release_notes_excerpt(body: str) -> str:
     """The release body reduced to the shape the offer renders.
 
     Markdown is not the app's to render, so headings lose their degree marks,
-    links keep their text, emphasis and code ticks go, and fenced blocks (where
-    a publisher's digests live) are dropped whole. What is KEPT is the outline:
+    links keep their text, code ticks go, and fenced blocks (where a
+    publisher's digests live) are dropped whole. What is KEPT is the outline:
     a heading line carries ``NOTES_HEADING_MARK`` and a list item
     ``NOTES_BULLET_MARK``, so the offer can lay the changelog out as sections
     and bullets instead of one flat wall of same-looking sentences. Those two
     markers are the app's own (the publisher's ``#``-level is not carried), and
-    the plain text still reads as an outline.
+    the plain text still reads as an outline. A bold run keeps its ``**`` pair
+    for the same reason - it is the one level inside a row (a bullet's lead-in
+    term), and the renderer colours and weights it. GitHub's «What's Changed»
+    wrapper heading is dropped outright: every generated release carries it, so
+    it names the sheet rather than anything in this release.
 
     A SHA256 section is machine data about the artifacts and is skipped whole -
     the heading, its digest list and the line pointing at ``SHA256SUMS.txt`` -
@@ -477,18 +486,28 @@ def release_notes_excerpt(body: str) -> str:
         line = _RELEASE_NOTES_LINK_RE.sub(r"\1", line)
         is_heading = bool(_RELEASE_NOTES_HEADING_RE.match(line))
         line = _RELEASE_NOTES_HEADING_RE.sub("", line)
-        line = re.sub(r"\*\*|__|`", "", line).strip()
+        # Inline emphasis is a LEVEL the offer renders: a bullet's bold lead-in
+        # («**Event manager** (مدیریت رویدادها): ») is the reader's handle on
+        # the row, so the bold markers survive the reduction instead of being
+        # flattened into the sentence. ``__bold__`` folds onto the same pair;
+        # code ticks go, because their words are read as words.
+        line = re.sub(r"`", "", line.replace("__", "**")).strip()
+        # The verdicts below read the WORDS, not the markers: a rendered bold
+        # pair must not hide a line from the rules that classify it.
+        plain = line.replace("**", "")
         if is_heading:
+            if _RELEASE_NOTES_NOISE_HEADING_RE.match(plain):
+                continue
             # Only another heading ends the digest section; its own heading
             # starts it and is not prose either.
-            skipping_digests = bool(_RELEASE_NOTES_SHA_HEADING_RE.match(line))
+            skipping_digests = bool(_RELEASE_NOTES_SHA_HEADING_RE.match(plain))
             if skipping_digests:
                 continue
         if skipping_digests or _RELEASE_NOTES_SUMS_RE.search(line):
             continue
         bulleted = bool(_RELEASE_NOTES_BULLET_RE.match(line))
         line = _RELEASE_NOTES_BULLET_RE.sub("", line).strip()
-        if not line or line.lower().startswith("full changelog"):
+        if not line or line.replace("**", "").lower().startswith("full changelog"):
             continue
         line = _clip_notes_line(line)
         if bulleted:
