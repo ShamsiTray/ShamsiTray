@@ -60,8 +60,11 @@ DisableWelcomePage=no
 DisableProgramGroupPage=yes
 ; Upgrading over a running tray instance is the one path the process check in
 ; InitializeUninstall cannot see, because that runs on uninstall only.
-; Restart Manager finds ShamsiTray.exe on its own; RestartApplications=no stops
-; it relaunching the app behind the tray after the upgrade. No AppMutex: the
+; PrepareToInstall closes it first through the same path-scoped probe, so a
+; normal upgrade never reaches Restart Manager's "close these applications"
+; prompt (a tray has no window to close). Restart Manager stays enabled as the
+; backstop for a probe that cannot be read; RestartApplications=no stops it
+; relaunching the app behind the tray after the upgrade. No AppMutex: the
 ; app's single-instance guard is a QLockFile (src/main.py), so a named mutex
 ; would never match it.
 CloseApplications=yes
@@ -264,6 +267,35 @@ begin
     Exit;
   end;
   Result := PollUntilClosed();
+end;
+
+// The upgrade path: a running tray must be gone before its payload is
+// replaced. This app has no window to close (WM_CLOSE is absorbed by design),
+// so the same path-scoped kill the uninstaller uses runs silently here - the
+// Restart Manager prompt would otherwise ask the user to close something they
+// cannot see. Restart Manager stays enabled as the backstop for a probe that
+// cannot be read: it is never asked under a normal upgrade, because the tray
+// is already gone by then.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Seen: Integer;
+begin
+  Result := '';
+  Seen := AppProcessProbe(False);
+  if Seen < 0 then
+  begin
+    Log('{#MyAppName} process probe failed; leaving the close to Restart Manager.');
+    Exit;
+  end;
+  if Seen = 0 then
+    Exit;
+  if TryCloseApp() then
+  begin
+    Log('Closed the running {#MyAppName} before installing.');
+    Exit;
+  end;
+  Result := '{#MyAppName} is still running and could not be closed. ' +
+            'Close it from the tray, then run Setup again.';
 end;
 
 function InitializeUninstall(): Boolean;
