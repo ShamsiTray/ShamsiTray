@@ -802,7 +802,10 @@ class HelpWindow(BaseFramelessWindow):
         # layout directions.
         self.version_label.setContentsMargins(RAIL_ITEM_PAD_PX, 0,
                                               RAIL_ITEM_PAD_PX, 0)
-        self.version_label.setAlignment(_TEXT_ALIGN)
+        # Centred across the column, not aligned to the reading edge: the rail's
+        # rows are sections the reader picks, and a right-aligned footer read as
+        # one more row. Centring says "this is the foot of the column".
+        self.version_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.version_label.setAccessibleName("نسخه برنامه")
         rail_column.addWidget(self.version_label)
         body.addLayout(rail_column)

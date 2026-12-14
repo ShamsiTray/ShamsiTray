@@ -1507,6 +1507,14 @@ def test_the_version_reads_at_the_rail_foot(qtbot):
     assert right > window.width() // 2  # the reading-start edge of the window
     assert top >= rail.mapTo(window, QPoint(0, rail.height())).y()
 
+    # Centred across the column rather than aligned to its reading edge: the
+    # rail's rows are sections the reader picks, and an edge-aligned footer read
+    # as one more row.
+    assert label.alignment() & Qt.AlignmentFlag.AlignHCenter
+    label_centre = label.mapTo(window, QPoint(label.width() // 2, 0)).x()
+    rail_centre = rail.mapTo(window, QPoint(rail.width() // 2, 0)).x()
+    assert abs(label_centre - rail_centre) <= 2
+
     palette = APP_CONFIG.get_current_palette()
     assert muted_ink(palette, palette["BACKGROUND_COLOR"]) in label.styleSheet()
     assert "font-size: 11px" in label.styleSheet()
