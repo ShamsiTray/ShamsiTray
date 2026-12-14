@@ -778,23 +778,6 @@ class SystemTrayIcon(QSystemTrayIcon):
             self._manual_update_check = manual
             logger.info(f"Checking for updates ({'manual' if manual else 'automatic'}).")
             return
-        if self.update_checker.is_rate_limited():
-            # GitHub refused the last round and named when it will accept
-            # again. A press before then is not a failure and must not be
-            # worded as one (or retried into a longer ban).
-            wait_s = self.update_checker.limit_wait_seconds()
-            logger.info("Update check not started: GitHub asked for a %ss pause.", wait_s)
-            if manual:
-                self._notify_update_limited(wait_s)
-            else:
-                # The pause outlived a restart, and this boot's own check is
-                # the one that found it. Without a retry the next ask would be
-                # the hourly re-arm (or the 24h gate); the reset is the first
-                # moment a round can actually succeed.
-                self._defer("_auto_check_retry_timer",
-                            pause_retry_delay_ms(wait_s),
-                            self._auto_check_updates)
-            return
         if manual:
             # A manual press during a running round marks that round as manual,
             # so it reports to the user when it concludes - UNLESS the busy

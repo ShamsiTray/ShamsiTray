@@ -1,8 +1,9 @@
 name: Release
 
 # Tag-driven release: pushing vX.Y.Z builds the app, runs every gate, smoke-tests
-# both artifacts on the runner, and publishes the release with the matching
-# CHANGELOG.md section as its notes (GitHub's generated notes when absent).
+# both artifacts on the runner, publishes the release with the matching
+# CHANGELOG.md section as its notes (GitHub's generated notes when absent), then
+# points the app's static update feed at it.
 #
 # A manual dispatch is the dry run: it builds and smoke-tests exactly what a tag
 # would publish and then stops without creating a release. Dispatch it from the
@@ -143,3 +144,72 @@ jobs:
           gh release create $tag $installer[0].FullName $portable[0].FullName `
             --repo $env:GITHUB_REPOSITORY --title $tag `
             --notes-file "$env:RUNNER_TEMP/body.md" --verify-tag
+
+  feed:
+    # The static feed the app reads before it ever asks GitHub's API. It is
+    # built AFTER the release, from what GitHub actually attached - the names,
+    # sizes and digests the assets API reports - so the two sources can never
+    # describe different files. A feed that fails to land costs nothing: the
+    # client falls back to the releases API, which is why this job is allowed to
+    # be a separate, later step at all.
+    needs: publish
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: Build update.json from the published release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $raw = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$tag"
+          if ($LASTEXITCODE -ne 0) { throw "reading the release failed ($LASTEXITCODE)" }
+          $release = $raw | ConvertFrom-Json
+          $assets = @()
+          foreach ($asset in $release.assets) {
+            $digest = [string]$asset.digest
+            if (-not $digest.StartsWith('sha256:')) {
+              throw "the release's asset $($asset.name) carries no sha256 digest ('$digest')"
+            }
+            $assets += [ordered]@{
+              name   = [string]$asset.name
+              size   = [int64]$asset.size
+              sha256 = $digest.Substring(7)
+            }
+          }
+          if ($assets.Count -lt 1) { throw "the release carries no assets" }
+          $feed = [ordered]@{
+            schema = 1
+            tag    = $tag
+            # The release's own words, so an offer read from the feed and one
+            # read from the API say exactly the same thing.
+            notes  = [string]$release.body
+            assets = $assets
+          }
+          $json = ($feed | ConvertTo-Json -Depth 5) + "`n"
+          [System.IO.File]::WriteAllText((Join-Path $PWD 'update.json'), $json,
+                                         [System.Text.UTF8Encoding]::new($false))
+          "Wrote update.json for $tag ($($assets.Count) asset(s))."
+
+      - name: Commit it to main
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          git add update.json
+          # Read the change from status, not from an exit code: whether a
+          # native command's non-zero exit terminates is a shell preference
+          # this step should not have to depend on.
+          $staged = git status --porcelain update.json
+          if (-not $staged) {
+            "update.json already names $tag - nothing to commit."
+            exit 0
+          }
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "chore(release): publish the update feed for $tag"
+          git push origin main

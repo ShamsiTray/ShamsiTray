@@ -185,15 +185,20 @@ class Config:
     UPDATE_CHECK_ENABLED_SETTING_KEY = "Updates/CheckEnabled"
     LAST_UPDATE_CHECK_SETTING_KEY = "Updates/LastCheckMs"
     IGNORED_UPDATE_VERSION_SETTING_KEY = "Updates/IgnoredVersion"
-    # Three facts that must outlive a restart. GitHub's pause is the one that
-    # bit: a refusal held only in memory let the next boot ask again inside it,
-    # which is the shape that escalates a pause into a ban. The ETag and the
-    # release answer it names are the other half of staying inside the hourly
-    # allowance - a conditional request that answers 304 costs nothing, and a
-    # 304 carries no body, so the answer has to be stored beside the ETag.
+    # Facts that must outlive a restart. GitHub's pause is the one that bit: a
+    # refusal held only in memory let the next boot ask again inside it, which
+    # is the shape that escalates a pause into a ban. The ETag and the release
+    # answer it names are the other half of staying inside the hourly allowance -
+    # a conditional request that answers 304 costs nothing, and a 304 carries no
+    # body, so the answer has to be stored beside the ETag. The fourth key names
+    # WHICH source that pair came from: an ETag is only meaningful to the host
+    # that issued it, so the feed's must never be sent to the API (or the
+    # reverse). An absent source is the API - the only source that existed when
+    # the key was added.
     UPDATE_RATE_LIMIT_SETTING_KEY = "Updates/RateLimitUntil"
     UPDATE_RELEASE_ETAG_SETTING_KEY = "Updates/ReleaseETag"
     UPDATE_RELEASE_ANSWER_SETTING_KEY = "Updates/ReleaseAnswer"
+    UPDATE_RELEASE_SOURCE_SETTING_KEY = "Updates/ReleaseSource"
     # The setup file an installed copy downloaded and the version it installs:
     # the first boot already running that version is the install's proof, and
     # deletes the file. Written before the run ask, so a declined-then-run-later
@@ -224,13 +229,22 @@ class Config:
     REMINDERS_SOUND_ENABLED_SETTING_KEY = "Reminders/SoundEnabled"
 
     # --- Update Check Endpoints ---
-    # One owner for the repository every update URL points at. The three
-    # endpoints are derived from this slug so a build can never half-move to
-    # another repo - the needless failure that shape produces is an update
-    # check asking one host for the release and another for the holiday file.
-    # tools/make_update_test_repo.py (the dummy repository used to rehearse updates) rewrites
-    # exactly this line.
+    # One owner for the repository every update URL points at. Every endpoint
+    # is derived from this slug so a build can never half-move to another repo -
+    # the needless failure that shape produces is an update check asking one
+    # host for the release and another for the holiday file.
+    # tools/make_update_test_repo.py rewrites exactly this line.
     UPDATE_REPO_SLUG = "ShamsiTray/ShamsiTray"
+    # The PRIMARY app-update source: a file the release step commits beside the
+    # release it describes, so a check spends none of GitHub's 60-an-hour API
+    # allowance - one address can be shared by a whole mobile carrier's users
+    # (CGNAT), which is 60 requests an hour for all of them. It lives in the
+    # repository rather than on the release so recording it is never counted as
+    # an asset download.
+    APP_UPDATE_FEED_URL = (
+        f"https://raw.githubusercontent.com/{UPDATE_REPO_SLUG}/main/update.json")
+    # The fallback: what a release published without a feed still answers
+    # through, and the only source the 1.4.0-era builds know.
     APP_RELEASES_API_URL = (
         f"https://api.github.com/repos/{UPDATE_REPO_SLUG}/releases/latest")
     APP_RELEASES_PAGE_URL = f"https://github.com/{UPDATE_REPO_SLUG}/releases/latest"
