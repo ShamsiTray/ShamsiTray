@@ -1811,18 +1811,24 @@ def test_apply_notice_regrows_the_fixed_width_for_a_longer_caption(qtbot):
     assert dialog.width() >= before
 
 
-def test_the_detail_box_reads_from_its_own_reading_edge(qtbot):
-    """A bare ``AlignRight`` is mirrored by Qt inside an RTL card, so the
-    detail text landed on the LEFT edge and the whole card then read as if it
-    were laid out left to right. The absolute bit opts out of that mirroring;
-    the notes box additionally takes its own LTR direction."""
+def test_the_detail_box_centres_its_line_on_the_card_axis(qtbot):
+    """The badge, title, question and buttons all centre, so a quoted event
+    parked flush against one edge of its own box read as a layout bug. The
+    horizontal half centres without the vertical half Qt folds into plain
+    ``AlignCenter`` - which floated a pinned label's text into the middle of
+    its box and left a dead band above the first line."""
     rtl = ConfirmDialog(None, "عنوان", "پیام", detail="یک متن")
     qtbot.addWidget(rtl)
     alignment = rtl.detail_label.alignment()
-    assert alignment & Qt.AlignmentFlag.AlignRight
-    assert alignment & Qt.AlignmentFlag.AlignAbsolute
+    assert alignment & Qt.AlignmentFlag.AlignHCenter
+    assert alignment & Qt.AlignmentFlag.AlignTop
+    assert not alignment & Qt.AlignmentFlag.AlignRight
     assert rtl.detail_label.layoutDirection() == Qt.LayoutDirection.RightToLeft
 
+    # The notes box keeps its own reading edge: a bare AlignLeft is mirrored
+    # by Qt inside an RTL card, so the block landed on the RIGHT edge and the
+    # whole card read as if it were laid out left to right. The absolute bit
+    # opts out of that mirroring.
     ltr = ConfirmDialog(None, "عنوان", "پیام", detail="Release notes",
                         detail_ltr=True)
     qtbot.addWidget(ltr)
