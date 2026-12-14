@@ -1039,9 +1039,14 @@ class YearRangeValidationMixin:
         self.year_input.setStyleSheet(builder(palette, **kwargs))
 
 
-# Keep the design em's height while leaving wide pairs a transparent edge.
+# The design em, the transparent edge a fitted day keeps, and the most width
+# a wide pair may give up before the em itself steps down. A two-digit day is
+# wider than the slot; the eye reads height as size, so it narrows a little
+# instead of shrinking, and only a day that would need more squeeze than this
+# is drawn smaller.
 TRAY_GLYPH_TO_ICON_RATIO = 0.868
-TRAY_GLYPH_INSET_PX = 2
+TRAY_GLYPH_INSET_PX = 1
+TRAY_GLYPH_MAX_SQUEEZE_PERCENT = 6
 
 
 def create_tray_pixmap(day_str: str, color_hex: str) -> QPixmap:
@@ -1050,8 +1055,11 @@ def create_tray_pixmap(day_str: str, color_hex: str) -> QPixmap:
 
     This function handles DPI scaling to ensure the icon looks crisp on
     high-resolution displays: the glyph em rides the pixmap side in pixels
-    (TRAY_GLYPH_TO_ICON_RATIO), never a point size, with wide text fitted
-    to the canvas before painting.
+    (TRAY_GLYPH_TO_ICON_RATIO), never a point size. A wide pair (۲۳) fits
+    the slot by giving up a little width (TRAY_GLYPH_MAX_SQUEEZE_PERCENT),
+    so it keeps the height a single digit has; squeezing it further visibly
+    flattened the digits, and shrinking the em instead made the pair read
+    small.
     """
     screen = QApplication.primaryScreen()
     dpi = screen.logicalDotsPerInch() if screen else 96
@@ -1070,20 +1078,47 @@ def create_tray_pixmap(day_str: str, color_hex: str) -> QPixmap:
     font = QFont(APP_CONFIG.FONT_FAMILY)
     font.setPixelSize(font_px)
     font.setBold(True)
-    stretch = 100
-    while stretch > 1:
-        metrics = QFontMetrics(font)
-        width = max(metrics.horizontalAdvance(day_str), metrics.boundingRect(day_str).width())
-        if width <= icon_size - 2 * TRAY_GLYPH_INSET_PX:
-            break
-        stretch -= 1
-        font.setStretch(stretch)
+    max_width = icon_size - 2 * TRAY_GLYPH_INSET_PX
+    _fit_tray_glyph(font, day_str, max_width)
     painter.setFont(font)
 
     painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, day_str)
     painter.end()
 
     return pixmap
+
+
+def _fit_tray_glyph(font: QFont, day_str: str, max_width: int) -> None:
+    """Narrows, then shrinks, ``font`` until the day's ink fits ``max_width``.
+
+    The glyphs' own ink is what has to fit; the advance carries side
+    bearings and would squeeze the pair a size wider than it paints. A
+    squeeze is re-measured after it is asked for, because the raster does
+    not scale a hinting-sized glyph exactly by the requested percentage -
+    an honoured-by-the-numbers squeeze that still paints past the slot
+    steps the em down instead.
+    """
+    floor_stretch = 100 - TRAY_GLYPH_MAX_SQUEEZE_PERCENT
+
+    def ink_width() -> int:
+        return QFontMetrics(font).boundingRect(day_str).width()
+
+    while font.pixelSize() > 1:
+        width = ink_width()
+        if width <= max_width:
+            return
+        # Ask for the squeeze the width arithmetic wants, then walk it back
+        # until the raster agrees the glyphs really fit.
+        stretch = max(floor_stretch, (max_width * 100) // width)
+        font.setStretch(stretch)
+        while stretch > floor_stretch and ink_width() > max_width:
+            stretch -= 1
+            font.setStretch(stretch)
+        if ink_width() <= max_width:
+            return
+        font.setStretch(100)
+        font.setPixelSize(font.pixelSize() - 1)
+
 
 def center_combo_items(combo: QComboBox) -> None:
     """Center every item text of a combo box, both in the dropdown and closed.
