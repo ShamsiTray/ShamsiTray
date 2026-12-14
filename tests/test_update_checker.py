@@ -396,7 +396,7 @@ def http_server():
 
 
 def _release_payload(tag="v99.0.0", asset=True, prerelease=None, zip_asset=False,
-                     body=None):
+                     body=None, size=30644236):
     payload = {"tag_name": tag}
     if body is not None:
         payload["body"] = body
@@ -411,6 +411,7 @@ def _release_payload(tag="v99.0.0", asset=True, prerelease=None, zip_asset=False
                 "https://github.com/ShamsiTray/ShamsiTray/releases/download/"
                 f"{tag}/ShamsiTraySetup-{tag.lstrip('v')}.exe"),
             "digest": "sha256:" + "ab" * 32,
+            "size": size,
         })
     if zip_asset:
         payload["assets"].append({
@@ -419,6 +420,7 @@ def _release_payload(tag="v99.0.0", asset=True, prerelease=None, zip_asset=False
                 "https://github.com/ShamsiTray/ShamsiTray/releases/download/"
                 f"{tag}/ShamsiTrayPortable-{tag.lstrip('v')}.zip"),
             "digest": "sha256:" + "cd" * 32,
+            "size": 51925549,
         })
     if prerelease is not None:
         payload["prerelease"] = prerelease
@@ -441,7 +443,7 @@ def _collect(checker):
     got = {"app": [], "holidays": 0, "none": 0, "failed": [], "concluded": [],
            "rounds": []}
     checker.app_update_available.connect(
-        lambda v, u, s, n: got["app"].append((v, u, s, n)))
+        lambda v, u, s, n, size: got["app"].append((v, u, s, n, size)))
     checker.holidays_updated.connect(lambda: got.__setitem__("holidays", got["holidays"] + 1))
     checker.no_updates.connect(lambda: got.__setitem__("none", got["none"] + 1))
     checker.check_failed.connect(lambda r: got["failed"].append(r))
@@ -465,8 +467,9 @@ def test_check_reports_app_update_and_holiday_update(http_server, checker, qtbot
     qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
 
     assert len(got["app"]) == 1
-    version, url, sha, notes = got["app"][0]
+    version, url, sha, notes, size = got["app"][0]
     assert version == "99.0.0"
+    assert size == 30644236
     assert url == ("https://github.com/ShamsiTray/ShamsiTray/releases/download/"
                    "v99.0.0/ShamsiTraySetup-99.0.0.exe")
     assert sha == "ab" * 32
@@ -658,10 +661,34 @@ def test_portable_check_offers_the_zip_not_the_installer(http_server, checker, q
     qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
 
     assert len(got["app"]) == 1
-    version, url, sha, _notes = got["app"][0]
+    version, url, sha, _notes, size = got["app"][0]
     assert version == "99.0.0"
     assert url.endswith("ShamsiTrayPortable-99.0.0.zip")
     assert sha == "cd" * 32
+    assert size == 51925549   # the ZIP's own size, not the installer's
+
+
+def test_check_reports_the_assets_own_size_to_the_offer(
+        http_server, checker, qtbot, monkeypatch, user_data):
+    """The size is a fact of the RELEASE, so the offer can say what a download
+    will cost before a byte of it is fetched."""
+    handler, base = http_server
+    handler.routes["/api"] = (200, {}, _release_payload(size=30644236))
+    handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
+    monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
+
+    got = _collect(checker)
+    checker.check()
+    qtbot.waitUntil(lambda: len(got["app"]) == 1, timeout=10000)
+    assert got["app"][0][4] == 30644236
+
+    # 0 means the release named no size; the offer words that as "no size",
+    # never as a zero-byte download.
+    handler.routes["/api"] = (200, {}, _release_payload(tag="v99.0.1", size=None))
+    checker.check()
+    qtbot.waitUntil(lambda: len(got["app"]) == 2, timeout=10000)
+    assert got["app"][1][4] == 0
 
 
 def test_portable_check_reports_unavailable_on_installer_only_release(http_server, checker, qtbot, monkeypatch, user_data):

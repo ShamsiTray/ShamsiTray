@@ -6,7 +6,7 @@ from PySide6.QtWidgets import QApplication
 
 from config import APP_CONFIG
 from tests.qt_mousing import release
-from ui.widgets.download_dialog import DownloadUpdateDialog, _mb_str
+from ui.widgets.download_dialog import DownloadUpdateDialog, megabyte_text
 
 _MB = 1024 * 1024
 _DASHES = ("\u2014", "\u2013")
@@ -19,11 +19,11 @@ def _card_texts(dialog):
             dialog.cancel_button.text())
 
 
-def test_mb_str_persian_digits_one_decimal():
-    assert _mb_str(0) == "۰.۰"
-    assert _mb_str(_MB) == "۱.۰"
-    assert _mb_str(int(1.5 * _MB)) == "۱.۵"
-    assert _mb_str(int(12.34 * _MB)) == "۱۲.۳"
+def test_megabyte_text_persian_digits_one_decimal():
+    assert megabyte_text(0) == "۰.۰"
+    assert megabyte_text(_MB) == "۱.۰"
+    assert megabyte_text(int(1.5 * _MB)) == "۱.۵"
+    assert megabyte_text(int(12.34 * _MB)) == "۱۲.۳"
 
 
 def test_dialog_initial_state_is_busy(qtbot):

@@ -52,7 +52,7 @@ from ui.widgets.reminder_card import ReminderCard
 from ui.widgets.tray_menu import build_tray_menu
 from ui.widgets.menu_widgets import restyle_open_menus
 from ui.widgets.confirm_dialog import ConfirmDialog, pin_dialog_wrappers
-from ui.widgets.download_dialog import DownloadUpdateDialog
+from ui.widgets.download_dialog import DownloadUpdateDialog, megabyte_text
 from core.update_checker import (
     APP_STATE_CURRENT,
     APP_STATE_FAILED,
@@ -840,7 +840,7 @@ class SystemTrayIcon(QSystemTrayIcon):
                     self._auto_check_updates)
 
     def _on_app_update_available(self, version: str, asset_url: str, sha256: str,
-                                 notes: str = ""):
+                                 notes: str = "", size_bytes: int = 0):
         if not self._manual_update_check:
             ignored = self.settings.value(APP_CONFIG.IGNORED_UPDATE_VERSION_SETTING_KEY, None)
             if not should_notify(version, ignored):
@@ -869,7 +869,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         # The payload rides the controller and the slot is its own bound
         # method - the receiver-aware deferral shape
         # (CalendarDayCell._emit_after_menu_close documents the rule).
-        self._popup_payload = (version, asset_url, sha256, notes)
+        self._popup_payload = (version, asset_url, sha256, notes, size_bytes)
         self._popup_timer = QTimer(self)
         self._popup_timer.setSingleShot(True)
         self._popup_timer.timeout.connect(self._show_deferred_update_popup)
@@ -887,9 +887,9 @@ class SystemTrayIcon(QSystemTrayIcon):
         return QApplication.screenAt(geometry.center())
 
     def _show_deferred_update_popup(self):
-        version, asset_url, sha256, notes = self._popup_payload
+        version, asset_url, sha256, notes, size_bytes = self._popup_payload
         self._popup_payload = None
-        self._show_update_popup(version, asset_url, sha256, notes)
+        self._show_update_popup(version, asset_url, sha256, notes, size_bytes)
 
     def _tutorial_is_up(self) -> bool:
         tutorial = self.tutorial_window
@@ -928,8 +928,21 @@ class SystemTrayIcon(QSystemTrayIcon):
             return
         self._show_update_popup(*offer)
 
+    @staticmethod
+    def _download_caption(size_bytes: int) -> str:
+        """What the download row says: the verb plus what it will cost.
+
+        0 is "the release named no size", so the row stays the bare verb rather
+        than promising a zero-byte download. This is the DISPLAY half of the
+        action only - the answer stays «دانلود», which is what the download
+        branch compares (see ConfirmCard's action triples).
+        """
+        if size_bytes <= 0:
+            return "دانلود"
+        return f"دانلود ({megabyte_text(size_bytes)} مگابایت)"
+
     def _show_update_popup(self, version: str, asset_url: str, sha256: str,
-                           notes: str = ""):
+                           notes: str = "", size_bytes: int = 0):
         """Present the release as a tray-owned three-way ask (download /
         ignore / remind later), built by hand so a manual round landing
         mid-popup can raise it instead of stacking a second window.
@@ -949,7 +962,8 @@ class SystemTrayIcon(QSystemTrayIcon):
         """
         self._update_popup_pending = False
         if self._hold_offer_for_tutorial(version):
-            self._deferred_update_offer = (version, asset_url, sha256, notes)
+            self._deferred_update_offer = (version, asset_url, sha256, notes,
+                                           size_bytes)
             return
         # Presenting supersedes anything still parked: a manual press while
         # the tutorial was up has just answered this same release, and the
@@ -1011,7 +1025,7 @@ class SystemTrayIcon(QSystemTrayIcon):
                 # The badge takes the accent: this is an offer, not a warning.
                 # «نادیده گرفتن» stays the one red button on the card.
                 danger=False,
-                actions=[("دانلود", "accent"),
+                actions=[("دانلود", "accent", self._download_caption(size_bytes)),
                          ("نادیده گرفتن", "danger"),
                          ("فردا دوباره بپرس", "ghost")])
             pin_dialog_wrappers(dialog)
