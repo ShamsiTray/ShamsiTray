@@ -5,6 +5,7 @@ download, sha256 verification, cancel, truncated transfers, error paths).
 import hashlib
 import json
 import threading
+import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -20,14 +21,16 @@ from core.update_checker import (APP_STATE_CURRENT, APP_STATE_FAILED,
                                  NETWORK_TIMEOUT_MS, PORTABLE_ZIP_ASSET_PREFIX,
                                  PORTABLE_ZIP_ASSET_SUFFIX, RATE_LIMIT_FALLBACK_S,
                                  RELEASE_NOTES_LINE_CHARS, RELEASE_NOTES_MAX_LINES,
-                                 RELEASE_NOTES_VIEW_LINES, UpdateChecker,
-                                 _content_range_start, _find_update_asset,
+                                 RELEASE_NOTES_VIEW_LINES, UpdateCache,
+                                 UpdateChecker, _content_range_start,
+                                 _find_update_asset,
                                  classify_network_failure,
                                  clear_applied_installer, digest_hex,
                                  is_newer_version, is_prerelease_tag,
                                  is_safe_download_url, rate_limit_wait,
                                  release_notes_excerpt, should_notify,
                                  update_download_path)
+from utils.json_settings import JsonSettings
 
 # tmp_path lives under the real %LOCALAPPDATA%\Temp, which is also a temp
 # root, so the "outside the temp dir" fixture below needs it pointed away.
@@ -1552,6 +1555,141 @@ def test_a_304_reuses_the_cached_release_answer(
     assert len(got["app"]) == 2           # and the cached answer came back
     assert got["rounds"][1][0] == got["rounds"][0][0]  # same app verdict
     assert got["app"][1][:3] == got["app"][0][:3]      # same version/url/digest
+
+
+# --- the facts that outlive a restart --------------------------------------
+
+
+@pytest.fixture
+def update_cache(user_data):
+    """The store a boot's checker reads: the real JSON settings in temp."""
+    return JsonSettings(APP_CONFIG.SETTINGS_FILE_PATH)
+
+
+def test_the_stored_answer_keeps_only_what_a_304_must_re_emit(update_cache):
+    """A 304 has no body, so the stored answer has to be able to produce the
+    offer alone - and nothing more, since it lands in the settings file."""
+    cache = UpdateCache(update_cache)
+    payload = {
+        "tag_name": "v9.9.9", "body": "- a row", "prerelease": False,
+        "published_at": "2026-01-01T00:00:00Z", "author": {"login": "x"},
+        "assets": [{"name": "ShamsiTraySetup-9.9.9.exe",
+                    "browser_download_url": "https://github.com/x.exe",
+                    "digest": "sha256:" + "ab" * 32, "size": 5,
+                    "download_count": 9, "uploader": {"login": "x"}}],
+    }
+    cache.save_answer('"e1"', payload)
+
+    assert cache.etag() == '"e1"'
+    answer = cache.answer()
+    assert answer["tag_name"] == "v9.9.9" and answer["body"] == "- a row"
+    assert answer["prerelease"] is False
+    assert "published_at" not in answer and "author" not in answer
+    assert answer["assets"] == [{
+        "name": "ShamsiTraySetup-9.9.9.exe",
+        "browser_download_url": "https://github.com/x.exe",
+        "digest": "sha256:" + "ab" * 32,
+        "size": 5,
+    }]
+
+    # No ETag means no conditional request, so an answer is not worth keeping.
+    cache.save_answer("", payload)
+    assert cache.etag() == "" and cache.answer() is None
+
+
+def test_an_unreadable_stored_answer_reads_as_absent(update_cache):
+    update_cache.setValue(APP_CONFIG.UPDATE_RELEASE_ANSWER_SETTING_KEY, "{not json")
+    assert UpdateCache(update_cache).answer() is None
+    update_cache.setValue(APP_CONFIG.UPDATE_RATE_LIMIT_SETTING_KEY, "soon")
+    assert UpdateCache(update_cache).pause_until() is None
+
+
+def test_a_stored_pause_survives_a_new_checker(http_server, qtbot, monkeypatch,
+                                               update_cache):
+    """The pause GitHub named used to live in one process's memory, so the next
+    boot asked again inside it - the shape that escalates a pause into a ban."""
+    handler, base = http_server
+    handler.routes["/api"] = (429, {"retry-after": "120"}, b"")
+    handler.routes["/holidays.json"] = (200, {}, _holidays_payload(0))
+    monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
+
+    first = UpdateChecker(cache=UpdateCache(update_cache))
+    got = _collect(first)
+    first.check()
+    qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
+    assert first.is_rate_limited()
+    assert first.round_kind == "full"
+
+    restarted = UpdateChecker(cache=UpdateCache(update_cache))
+    assert restarted.is_rate_limited()
+    assert 0 < restarted.limit_wait_seconds() <= 120
+    assert restarted.check() is False          # refused before any request
+    assert handler.hits["/api"] == 1           # the restart asked nothing
+
+
+def test_an_expired_stored_pause_is_forgotten(http_server, qtbot, monkeypatch,
+                                              update_cache):
+    """A pause that has already run out is no state at all: the file stops
+    claiming a wait that is over."""
+    handler, base = http_server
+    handler.routes["/api"] = (429, {"retry-after": "60"}, b"")
+    handler.routes["/holidays.json"] = (200, {}, _holidays_payload(0))
+    monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
+
+    first = UpdateChecker(cache=UpdateCache(update_cache))
+    got = _collect(first)
+    first.check()
+    qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
+    assert first.is_rate_limited()
+
+    later = datetime.datetime.now() + datetime.timedelta(seconds=120)
+    monkeypatch.setattr("core.update_checker._now", lambda: later)
+    restarted = UpdateChecker(cache=UpdateCache(update_cache))
+    assert not restarted.is_rate_limited()
+    assert not update_cache.value(APP_CONFIG.UPDATE_RATE_LIMIT_SETTING_KEY, "")
+
+
+def test_a_304_after_a_restart_re_emits_the_stored_answer(
+        http_server, qtbot, monkeypatch, update_cache):
+    """The ETag alone would be useless after a restart: a 304 carries no body,
+    so the answer it names is stored beside it and the first check of the new
+    session still offers the release - for free."""
+    handler, base = http_server
+    seen = []
+    original = _RouteHandler.do_GET
+
+    def do_GET(self):
+        if self.path == "/api":
+            seen.append(self.headers.get("If-None-Match"))
+        if self.path == "/api" and self.headers.get("If-None-Match") == '"v1"':
+            self.send_response(304)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        original(self)
+
+    handler.do_GET = do_GET
+    handler.routes["/api"] = (200, {"ETag": '"v1"'},
+                              _release_payload(body="- a fixed thing"))
+    handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
+    monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
+
+    first = UpdateChecker(cache=UpdateCache(update_cache))
+    first_got = _collect(first)
+    first.check()
+    qtbot.waitUntil(lambda: bool(first_got["concluded"]), timeout=10000)
+    assert len(first_got["app"]) == 1
+
+    restarted = UpdateChecker(cache=UpdateCache(update_cache))
+    got = _collect(restarted)
+    restarted.check()
+    qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
+
+    assert seen == [None, '"v1"']          # the restart's first ask was conditional
+    assert got["app"] == first_got["app"]  # the same offer, with its size
 
 
 # --- quiet holidays-only rounds --------------------------------------------------------------------

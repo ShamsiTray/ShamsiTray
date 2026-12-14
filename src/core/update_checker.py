@@ -614,6 +614,119 @@ def _find_update_asset(payload: dict, prefix: str, suffix: str) -> Optional[dict
     return candidates[0]
 
 
+_CACHED_RELEASE_KEYS = ("tag_name", "prerelease", "draft", "body")
+_CACHED_ASSET_KEYS = ("name", "browser_download_url", "digest", "size")
+
+
+def _trim_release_payload(payload) -> Optional[dict]:
+    """The part of a release answer a 304 has to re-emit, and nothing else.
+
+    A 304 carries no body, so the stored answer must be able to produce the
+    same offer on its own: the tag, the body the notes come from, and each
+    asset's name/URL/digest/size. Everything else the API sends (owner, URLs of
+    its own, timestamps) is dead weight in a settings file.
+    """
+    if not isinstance(payload, dict):
+        return None
+    trimmed = {key: payload[key] for key in _CACHED_RELEASE_KEYS if key in payload}
+    assets = []
+    for asset in payload.get("assets") or []:
+        if isinstance(asset, dict):
+            assets.append({key: asset[key] for key in _CACHED_ASSET_KEYS
+                           if key in asset})
+    if assets:
+        trimmed["assets"] = assets
+    return trimmed
+
+
+class UpdateCache:
+    """The update facts that outlive a restart.
+
+    Two of them are GitHub's own bookkeeping, and both were in-memory only:
+
+    * the pause GitHub asked for, which the next boot then ignored - asking
+      again inside a pause is exactly the shape that escalates one into a ban;
+    * the ETag of the release answer, with that answer beside it. A conditional
+      request that answers 304 is not charged against the hourly allowance,
+      which is what makes the pair worth keeping - but a 304 has no body, so an
+      ETag alone could not re-emit anything.
+
+    Every operation is best-effort. A settings store that cannot be written
+    must not break a check, and a malformed entry reads as absent.
+    """
+
+    def __init__(self, settings):
+        self._settings = settings
+
+    # --- GitHub's pause ---------------------------------------------------
+
+    def pause_until(self) -> Optional["datetime.datetime"]:
+        """The stored reset, or None when there is none (or it is unreadable)."""
+        raw = self._settings.value(APP_CONFIG.UPDATE_RATE_LIMIT_SETTING_KEY, "")
+        if not raw:
+            return None
+        try:
+            return datetime.datetime.fromisoformat(str(raw))
+        except (TypeError, ValueError):
+            logger.warning("Ignoring an unreadable stored rate-limit reset: %r", raw)
+            return None
+
+    def save_pause(self, until: "datetime.datetime") -> None:
+        self._write(APP_CONFIG.UPDATE_RATE_LIMIT_SETTING_KEY,
+                    until.isoformat(timespec="seconds"))
+
+    def clear_pause(self) -> None:
+        if not self._settings.value(APP_CONFIG.UPDATE_RATE_LIMIT_SETTING_KEY, ""):
+            return
+        self._write(APP_CONFIG.UPDATE_RATE_LIMIT_SETTING_KEY, "")
+
+    # --- the release answer, and the ETag that names it -------------------
+
+    def etag(self) -> str:
+        return str(self._settings.value(
+            APP_CONFIG.UPDATE_RELEASE_ETAG_SETTING_KEY, "") or "")
+
+    def answer(self) -> Optional[dict]:
+        """The release answer the stored ETag names (None when unusable)."""
+        raw = self._settings.value(APP_CONFIG.UPDATE_RELEASE_ANSWER_SETTING_KEY, "")
+        if not raw:
+            return None
+        try:
+            payload = json.loads(str(raw))
+        except (TypeError, ValueError):
+            logger.warning("Ignoring an unreadable stored release answer.")
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    def save_answer(self, etag: str, payload) -> None:
+        """Store one answer with its ETag - or drop the pair.
+
+        An answer GitHub sent no ETag for cannot be re-validated, so it is not
+        worth keeping: the stored pair would only ever be replaced.
+        """
+        trimmed = _trim_release_payload(payload) if etag else None
+        if not trimmed:
+            self.clear_answer()
+            return
+        self._write(APP_CONFIG.UPDATE_RELEASE_ETAG_SETTING_KEY, str(etag))
+        self._write(APP_CONFIG.UPDATE_RELEASE_ANSWER_SETTING_KEY,
+                    json.dumps(trimmed, ensure_ascii=False))
+
+    def clear_answer(self) -> None:
+        if not self.etag():
+            return
+        self._write(APP_CONFIG.UPDATE_RELEASE_ETAG_SETTING_KEY, "")
+        self._write(APP_CONFIG.UPDATE_RELEASE_ANSWER_SETTING_KEY, "")
+
+    def _write(self, key: str, value: str) -> None:
+        try:
+            self._settings.setValue(key, value)
+        except Exception as e:
+            # The cache is an optimisation and a courtesy, never a requirement:
+            # a read-only store must not take a check down with it.
+            logger.warning("Could not store %s: %s", key, e)
+
+
 class UpdateChecker(QObject):
     app_update_available = Signal(str, str, str, str)  # version, asset_url, sha256_hex, notes
     holidays_updated = Signal()
@@ -629,7 +742,7 @@ class UpdateChecker(QObject):
     update_downloaded = Signal(str, str, str)  # verified local file path, version, release sha256
     download_failed = Signal(str)
 
-    def __init__(self, current_data_version: int = 0, parent=None):
+    def __init__(self, current_data_version: int = 0, parent=None, cache=None):
         super().__init__(parent)
         self._current_data_version = current_data_version
         self._manager = QNetworkAccessManager(self)
@@ -640,18 +753,39 @@ class UpdateChecker(QObject):
         self._app_unavailable = False
         self._app_limited = False
         self._app_failure_reason = ""
+        # GitHub's own bookkeeping survives a restart (see UpdateCache): the
+        # pause it asked for, and the release answer with the ETag naming it.
+        self._cache = cache
         # When GitHub said it would accept again (None = not limited). A round
         # is refused outright until then instead of being retried into a ban.
-        self._app_limited_until: Optional["datetime.datetime"] = None
+        self._app_limited_until = self._restored_pause()
         # Conditional requests: the API's own ETag and the payload it names, so
-        # a repeat press inside one session re-reads the same answer with a 304
-        # (which GitHub does not charge against the limit) instead of spending
-        # another request of the hour's allowance.
-        self._app_etag = ""
-        self._app_payload_cache: Optional[dict] = None
+        # a repeat press re-reads the same answer with a 304 (which GitHub does
+        # not charge against the limit) instead of spending another request of
+        # the hour's allowance.
+        self._app_etag = self._cache.etag() if self._cache is not None else ""
+        self._app_payload_cache = (self._cache.answer()
+                                   if self._cache is not None else None)
         self._holidays_applied = False
         self._holidays_failed = False
         self._download_reply: Optional[QNetworkReply] = None
+
+    def _restored_pause(self) -> Optional["datetime.datetime"]:
+        """The pause a previous session stored, dropped once it has expired."""
+        if self._cache is None:
+            return None
+        until = self._cache.pause_until()
+        if until is None or until <= _now():
+            # An expired pause is no state at all; forget it so the file stops
+            # claiming a wait that is already over.
+            if until is not None:
+                self._cache.clear_pause()
+                logger.info("Stored GitHub pause expired at %s; asking again.",
+                            until.isoformat(timespec="seconds"))
+            return None
+        logger.info("Honouring the stored GitHub pause until %s.",
+                    until.isoformat(timespec="seconds"))
+        return until
 
     # --- checks ---
 
@@ -719,6 +853,10 @@ class UpdateChecker(QObject):
                 "App update check skipped: GitHub asked for a pause, %ss left.",
                 self.limit_wait_seconds())
             return False
+        if self._cache is not None:
+            # The gate is open, so a stored pause has been spent: dropping it
+            # keeps the settings file honest about there being no wait.
+            self._cache.clear_pause()
         self._round_kind = "full"
         self._app_found = None
         self._app_failed = False
@@ -913,6 +1051,11 @@ class UpdateChecker(QObject):
         if limit is not None:
             self._app_limited = True
             self._app_limited_until = limit.until
+            if self._cache is not None:
+                # GitHub's pause outlives this process: a restart that forgot
+                # it would ask inside the pause, which is what escalates one
+                # into a ban.
+                self._cache.save_pause(limit.until)
             logger.warning(
                 "GitHub refused the update check as rate limited (HTTP %s); "
                 "waiting %ss (remaining=%s).", status, limit.wait_s,
@@ -948,6 +1091,14 @@ class UpdateChecker(QObject):
                 etag = bytes(reply.rawHeader("ETag")).decode("latin-1").strip()
                 if etag:
                     self._app_etag = etag
+                if self._cache is not None:
+                    # The ETag and the answer it names are one fact: a 304 has
+                    # no body, so the stored pair is what lets the next session
+                    # re-emit this offer without spending a request.
+                    self._cache.save_answer(self._app_etag, payload)
+            if self._cache is not None:
+                # Any answer - 304 included - means GitHub is accepting again.
+                self._cache.clear_pause()
             tag = str(payload.get('tag_name', '')).strip()
             if is_prerelease_payload(payload, tag):
                 # Policy: pre-releases are never offered; log the skip so it
