@@ -754,7 +754,10 @@ def read_file_version(path: os.PathLike) -> Optional[Tuple[int, int, int, int]]:
 
 # The updater exe every portable bundle carries; the app (core/portable_update)
 # stages its temp copy from that tree file. Rides the leaf like APP_EXE_NAME.
-UPDATER_EXE_NAME = "ShamsiTrayUpdater.exe"
+# Deliberately bare and unbranded: it ships in the user's own folder beside the
+# app exe, where a second product-badged exe (same logo, same name shape) read
+# as a second app - and nobody ever starts this one by hand.
+UPDATER_EXE_NAME = "updater.exe"
 
 # The pending-update record schema both sides write and read: protocol,
 # staging state, the target release version, the zip + its sha256, the EXACT

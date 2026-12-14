@@ -3,18 +3,21 @@ Standalone Portable Self-Updater (Qt-free by contract)
 -----------------------------------------------------
 
 The ShamsiTrayPortable zip ships a second, Qt-free executable: this module,
-built as ShamsiTrayUpdater.exe. The running app downloads an update, stages
-it into Data, copies this exe into the per-user shared temp folder, writes
-Data\\pending_update.json and launches the copy while quitting. The updater
-then replaces the app folder on disk and relaunches the new version - the
-running exe cannot replace its own image, but a temp-side helper can.
+built as updater.exe. It carries no icon and no product name of its own: it
+sits in the user's folder beside the app's exe, and a second product-badged
+exe there read as a second app. Nobody launches this one by hand - the running
+app downloads an update, stages it into Data, copies this exe into the
+per-user shared temp folder, writes Data\\pending_update.json and launches the
+copy while quitting. The updater then replaces the app folder on disk and
+relaunches the new version - the running exe cannot replace its own image, but
+a temp-side helper can.
 
 It must never import PySide6, config or themes: portable_common's
 banned-module self-check treats those names in sys.modules as a build
 failure, so everything here rides the standard library and ctypes alone.
 
 argv contract
-    ShamsiTrayUpdater.exe <app_dir>
+    updater.exe <app_dir>
     Everything else comes from the required Data\\pending_update.json record:
     {protocol, state: staged|applying, target_version, zip_sha256, zip_path,
     updater_temp_path, attempts, pid}
@@ -938,7 +941,7 @@ def run(argv: Optional[List[str]] = None) -> int:
 
     try:
         if len(argv) != 2:
-            raise Refusal("usage: ShamsiTrayUpdater.exe <app folder>")
+            raise Refusal("usage: updater.exe <app folder>")
         code, reason = _update(Path(argv[1]))
     except Refusal as refusal:
         code, reason = REFUSED_EXIT, str(refusal)

@@ -208,7 +208,7 @@ class Harness:
         self._monkey.setattr(um, "_rename", fake)
 
     def run(self):
-        return um.run(["ShamsiTrayUpdater.exe", str(self.app_dir)])
+        return um.run([pc.UPDATER_EXE_NAME, str(self.app_dir)])
 
 
 @pytest.fixture
@@ -841,7 +841,7 @@ def test_an_unwritable_ownership_marker_refuses_before_any_work(
 # --- process entry ----------------------------------------------------------------
 
 def test_usage_without_the_app_folder(staged):
-    assert um.run(["ShamsiTrayUpdater.exe"]) == um.REFUSED_EXIT
+    assert um.run([pc.UPDATER_EXE_NAME]) == um.REFUSED_EXIT
     assert "app folder" in staged.box_text()
 
 
@@ -850,7 +850,7 @@ def test_usage_without_the_app_folder(staged):
 def test_self_check_is_green_and_dialogless(staged, capsys):
     """The packaging step's smoke test: exit 0, a stdout verdict, and never a
     dialog a build step cannot click."""
-    assert um.run(["ShamsiTrayUpdater.exe", "--self-check"]) == 0
+    assert um.run([pc.UPDATER_EXE_NAME, "--self-check"]) == 0
     assert staged.boxes == []
     assert staged.launches == []
     assert "self-check OK" in capsys.readouterr().out
@@ -858,7 +858,7 @@ def test_self_check_is_green_and_dialogless(staged, capsys):
 
 def test_self_check_still_reports_banned_modules(staged, monkeypatch, capsys):
     monkeypatch.setattr(pc, "banned_runtime_modules", lambda m: ["PySide6"])
-    assert um.run(["ShamsiTrayUpdater.exe", "--self-check"]) == \
+    assert um.run([pc.UPDATER_EXE_NAME, "--self-check"]) == \
         um.BANNED_MODULES_EXIT
     assert "PySide6" in capsys.readouterr().err
     assert staged.boxes == []
@@ -866,7 +866,7 @@ def test_self_check_still_reports_banned_modules(staged, monkeypatch, capsys):
 
 def test_banned_modules_fail_loud_and_dialogless(staged, monkeypatch, capsys):
     monkeypatch.setattr(pc, "banned_runtime_modules", lambda m: ["PySide6"])
-    assert um.run(["ShamsiTrayUpdater.exe", str(staged.app_dir)]) == \
+    assert um.run([pc.UPDATER_EXE_NAME, str(staged.app_dir)]) == \
         um.BANNED_MODULES_EXIT
     assert "PySide6" in capsys.readouterr().err
     assert staged.boxes == [], "a build accident is not a user dialog"
