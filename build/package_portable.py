@@ -466,7 +466,7 @@ def package_portable(dist: Path, updater_exe: Path, out_dir: Path,
 
     The whole portable story from the app's eyes: `dist` is the clean
     PyInstaller one-folder tree (no marker, no Data), `updater_exe` the
-    freshly built + self-checked ShamsiTrayUpdater.exe. The staging copy in
+    freshly built + self-checked updater exe. The staging copy in
     a scratch folder receives the marker and the updater, then the
     manifest, then the zip - everything else stays byte-clean in `dist`,
     which the installer flow packages separately.
@@ -549,7 +549,12 @@ def verify_updater(exe: Path, version: str) -> None:
 
 
 def build_updater(progress: Optional[build_progress.Progress] = None) -> Path:
-    """PyInstaller the Qt-free updater; returns the built exe."""
+    """PyInstaller the Qt-free updater; returns the built exe.
+
+    No icon on purpose: the updater ships inside the portable folder beside the
+    app's own exe, and the app's logo on both made them read as two copies of
+    the same program.
+    """
     build_dir = ROOT / "output" / "UpdaterBuild"
     dist_dir = build_dir / "dist"
     cmd = [
@@ -557,7 +562,6 @@ def build_updater(progress: Optional[build_progress.Progress] = None) -> Path:
         "--noconfirm", "--clean",
         "--onefile", "--windowed",
         "--name", UPDATER_EXE_NAME.removesuffix(".exe"),
-        "--icon", str(ROOT / "assets" / "images" / "icons" / "icon.ico"),
         "--version-file", str(ROOT / "build" / "updater_details.txt"),
         "--paths", str(ROOT / "src"),
         "--distpath", str(dist_dir),
