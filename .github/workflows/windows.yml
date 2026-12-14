@@ -214,11 +214,11 @@ jobs:
           $files = @(Get-ChildItem output/ShamsiTraySetup-*.exe -ErrorAction SilentlyContinue) +
                    @(Get-ChildItem output/ShamsiTrayPortable-*.zip -ErrorAction SilentlyContinue)
           if ($files.Count -ne 2) { throw "expected one installer and one portable bundle, found $($files.Count)" }
-          $lines = foreach ($file in $files) {
+          # Printed, not published: the digests ride the release's static
+          # update.json, which the publish job builds from these artifacts.
+          foreach ($file in $files) {
             "$((Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLower())  $($file.Name)"
           }
-          $lines | Out-File -FilePath output/SHA256SUMS.txt -Encoding utf8
-          $lines | Write-Output
 
       - uses: actions/upload-artifact@v7
         with:
@@ -227,4 +227,3 @@ jobs:
           path: |
             output/ShamsiTraySetup-*.exe
             output/ShamsiTrayPortable-*.zip
-            output/SHA256SUMS.txt

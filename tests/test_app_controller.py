@@ -1253,16 +1253,20 @@ def test_the_limited_notice_never_stacks_over_the_update_popup(tray, monkeypatch
     assert notified == []
 
 
-def test_a_press_during_a_pause_reports_the_wait_without_asking_github(tray, monkeypatch):
-    """A second press is refused by the checker's own gate - and says why,
-    instead of failing silently or blaming the connection."""
-    notified = _notify_recorder(monkeypatch)
-    monkeypatch.setattr(tray.update_checker, "is_rate_limited", lambda: True)
-    monkeypatch.setattr(tray.update_checker, "limit_wait_seconds", lambda: 120)
+def test_a_manual_press_is_never_refused_before_the_round_starts(tray, monkeypatch):
+    """The pause governs GitHub's API, not the round.
+
+    The feed is a plain file download that the hourly allowance never touches,
+    so a stored pause cannot be a reason to refuse the user's press: the round
+    starts, and the pause is honoured at the API fallback instead.
+    """
+    started = []
+    monkeypatch.setattr(tray.update_checker, "check",
+                        lambda: started.append(True) or True)
     tray._manual_update_check = False
     tray._check_for_updates(manual=True)
-    assert tray._manual_update_check is False   # no round was started
-    assert "۲ دقیقه دیگر" in _notice(notified)
+    assert started == [True]
+    assert tray._manual_update_check is True   # the round started and reports
 
 
 def test_a_limited_round_backs_off_to_the_servers_own_reset(tray, monkeypatch):
@@ -1305,22 +1309,6 @@ def test_an_absurd_stored_pause_caps_the_timer_instead_of_raising(tray, monkeypa
                             controller_module.HOLIDAYS_STATE_CURRENT)
     tray._on_check_concluded(True)
     assert tray._auto_check_retry_timer.interval() == controller_module.MAX_TIMER_INTERVAL_MS
-
-
-def test_a_boot_inside_a_stored_pause_retries_at_the_reset(tray, monkeypatch):
-    """A boot that finds GitHub's pause still running must not wait for the
-    hourly re-arm: the reset is the first moment a round can succeed, and the
-    refused retry before then costs no request."""
-    monkeypatch.setattr(tray.update_checker, "is_rate_limited", lambda: True)
-    monkeypatch.setattr(tray.update_checker, "limit_wait_seconds", lambda: 900)
-    tray._auto_check_retries = 0
-    notified = _notify_recorder(monkeypatch)
-
-    tray._check_for_updates(manual=False)
-
-    assert tray._auto_check_retry_timer.interval() == 900 * 1000
-    assert tray._auto_check_retries == 0     # no round ran, so nothing failed
-    assert notified == []
 
 
 def test_the_trays_checker_stores_its_pause_in_the_settings(tray):

@@ -132,9 +132,22 @@ def test_arrows_rotate_is_the_two_arrow_glyph():
 
 
 def test_update_endpoints_are_https():
+    assert APP_CONFIG.APP_UPDATE_FEED_URL.startswith("https://")
     assert APP_CONFIG.APP_RELEASES_API_URL.startswith("https://")
     assert APP_CONFIG.APP_RELEASES_PAGE_URL.startswith("https://")
     assert APP_CONFIG.HOLIDAYS_UPDATE_URL.startswith("https://")
+
+
+def test_every_update_endpoint_derives_from_the_one_slug():
+    """A build that half-moved to another repository would be a release check
+    asking one host and a download coming from another: one owner, no drift."""
+    slug = APP_CONFIG.UPDATE_REPO_SLUG
+    assert (APP_CONFIG.APP_UPDATE_FEED_URL
+            == f"https://raw.githubusercontent.com/{slug}/main/update.json")
+    assert (APP_CONFIG.APP_RELEASES_API_URL
+            == f"https://api.github.com/repos/{slug}/releases/latest")
+    assert (APP_CONFIG.APP_RELEASES_PAGE_URL
+            == f"https://github.com/{slug}/releases/latest")
 
 
 def test_new_instance_is_independent():

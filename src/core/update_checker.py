@@ -4,9 +4,14 @@ Update Checker
 
 Non-blocking application and holiday-data update checks over QtNetwork.
 
-The app check asks the GitHub releases API for the latest release and reports
-the release asset's download URL together with its sha256 digest (GitHub
-provides it, so downloads can be verified without a separate checksum file).
+The app check reads the static update feed first - ``update.json``, a file the
+release step commits beside the release it describes - and only falls back to
+the GitHub releases API when the feed cannot answer. Both transports produce
+one payload shape, so the offer rules live in one place; the feed is primary
+because GitHub's hourly API allowance is charged per source IP, and a mobile
+carrier's CGNAT address can carry thousands of this app's users on one bucket.
+Either source also names the release asset's download URL and its sha256
+digest, so a download is verified without a separate checksum file.
 The holiday check downloads the raw holidays file, validates it, and swaps the
 AppData store atomically. Network failures are logged, never raised.
 
@@ -59,6 +64,14 @@ INSTALLER_ASSET_PREFIX = "ShamsiTraySetup"
 INSTALLER_ASSET_SUFFIX = ".exe"
 PORTABLE_ZIP_ASSET_PREFIX = "ShamsiTrayPortable"
 PORTABLE_ZIP_ASSET_SUFFIX = ".zip"
+# The static feed's own schema version. A build reads only the schema it knows:
+# an unknown one is refused and the releases API answers instead, which is what
+# keeps a shipped build from misreading a file a later release changed.
+RELEASE_FEED_SCHEMA = 1
+# The two app-update sources, named where the cached answer remembers which one
+# it came from (an ETag is only meaningful to the host that issued it).
+RELEASE_SOURCE_FEED = "feed"
+RELEASE_SOURCE_API = "api"
 DAY_MS = 24 * 60 * 60 * 1000
 
 # How many lines of a changelog the offer's notes box shows AT ONCE. A view cap,
@@ -653,6 +666,77 @@ def _trim_release_payload(payload) -> Optional[dict]:
     return trimmed
 
 
+def release_asset_url(tag: str, name: str) -> str:
+    """Where the release's own asset downloads from, derived not stored.
+
+    The feed names each asset by its file name only: the URL is a function of
+    the tag and that name, so a published file cannot disagree with itself
+    (a stale URL pointing at a renamed asset). The result still goes through
+    ``is_safe_download_url`` at the offer, so deriving it here widens nothing.
+    """
+    return (f"https://github.com/{APP_CONFIG.UPDATE_REPO_SLUG}"
+            f"/releases/download/{tag}/{name}")
+
+
+def parse_release_feed(raw) -> dict:
+    """The static update feed, validated, in the releases API's own shape.
+
+    ``update.json`` names the release and lists its files - name, size and
+    sha256 - and nothing else: the download URL is derived from the tag
+    (``release_asset_url``), so the file cannot point a client anywhere. It is
+    normalized here into the payload the API answers with, so no rule
+    downstream knows which source it is reading.
+
+    It is validated rather than trusted. A wrong schema, a missing tag, an
+    empty file list, or an asset without a usable digest is a fact about the
+    published file, never an answer about the app: the caller asks the API
+    instead of reading it as "up to date". A leading BOM is tolerated - the
+    file is written by a script, and a byte-order mark is a publishing detail
+    rather than a contract change.
+    """
+    text = bytes(raw or b"").decode("utf-8-sig")
+    payload = json.loads(text)
+    if not isinstance(payload, dict):
+        raise ValueError("the feed is not a JSON object")
+    schema = payload.get("schema")
+    if schema != RELEASE_FEED_SCHEMA:
+        raise ValueError(f"unsupported feed schema {schema!r}")
+    tag = str(payload.get("tag", "")).strip()
+    if not tag:
+        raise ValueError("the feed names no release tag")
+    assets = payload.get("assets")
+    if not isinstance(assets, list):
+        raise ValueError("the feed carries no asset list")
+    normalized = []
+    for asset in assets:
+        if not isinstance(asset, dict):
+            raise ValueError("an asset entry is not a JSON object")
+        name = str(asset.get("name", "")).strip()
+        if not name:
+            raise ValueError("an asset entry names no file")
+        sha256 = digest_hex(f"sha256:{asset.get('sha256', '')}")
+        if not is_valid_sha256(sha256):
+            raise ValueError(f"asset {name} carries no usable sha256 digest")
+        size = asset.get("size")
+        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            raise ValueError(f"asset {name} carries no usable size")
+        normalized.append({
+            "name": name,
+            "browser_download_url": release_asset_url(tag, name),
+            "digest": f"sha256:{sha256}",
+            "size": size,
+        })
+    if not normalized:
+        # Every release this project publishes carries files, so an empty list
+        # is a truncated write rather than a release with nothing in it.
+        raise ValueError("the feed names no files")
+    return {
+        "tag_name": tag,
+        "body": str(payload.get("notes") or ""),
+        "assets": normalized,
+    }
+
+
 class UpdateCache:
     """The update facts that outlive a restart.
 
@@ -700,6 +784,18 @@ class UpdateCache:
         return str(self._settings.value(
             APP_CONFIG.UPDATE_RELEASE_ETAG_SETTING_KEY, "") or "")
 
+    def answer_source(self) -> str:
+        """Which host issued the stored ETag (``RELEASE_SOURCE_*``).
+
+        An absent key is the API: it is the only source a build predating the
+        feed ever stored an answer from, so a migrating install keeps working
+        instead of losing its 304 shortcut.
+        """
+        raw = str(self._settings.value(
+            APP_CONFIG.UPDATE_RELEASE_SOURCE_SETTING_KEY, "") or "")
+        return raw if raw in (RELEASE_SOURCE_FEED, RELEASE_SOURCE_API) \
+            else RELEASE_SOURCE_API
+
     def answer(self) -> Optional[dict]:
         """The release answer the stored ETag names (None when unusable)."""
         raw = self._settings.value(APP_CONFIG.UPDATE_RELEASE_ANSWER_SETTING_KEY, "")
@@ -712,11 +808,12 @@ class UpdateCache:
             return None
         return payload if isinstance(payload, dict) else None
 
-    def save_answer(self, etag: str, payload) -> None:
-        """Store one answer with its ETag - or drop the pair.
+    def save_answer(self, etag: str, payload,
+                    source: str = RELEASE_SOURCE_API) -> None:
+        """Store one answer with its ETag and the source that issued them.
 
-        An answer GitHub sent no ETag for cannot be re-validated, so it is not
-        worth keeping: the stored pair would only ever be replaced.
+        An answer the source sent no ETag for cannot be re-validated, so it is
+        not worth keeping: the stored pair would only ever be replaced.
         """
         trimmed = _trim_release_payload(payload) if etag else None
         if not trimmed:
@@ -725,12 +822,19 @@ class UpdateCache:
         self._write(APP_CONFIG.UPDATE_RELEASE_ETAG_SETTING_KEY, str(etag))
         self._write(APP_CONFIG.UPDATE_RELEASE_ANSWER_SETTING_KEY,
                     json.dumps(trimmed, ensure_ascii=False))
+        self._write(APP_CONFIG.UPDATE_RELEASE_SOURCE_SETTING_KEY, str(source))
 
     def clear_answer(self) -> None:
-        if not self.etag():
+        # Any of the three keys means there is something to forget: an answer
+        # whose ETag is gone can never be re-validated, and leaving it behind
+        # would let a later ask send a validator nobody holds a body for.
+        keys = (APP_CONFIG.UPDATE_RELEASE_ETAG_SETTING_KEY,
+                APP_CONFIG.UPDATE_RELEASE_ANSWER_SETTING_KEY,
+                APP_CONFIG.UPDATE_RELEASE_SOURCE_SETTING_KEY)
+        if not any(self._settings.value(key, "") for key in keys):
             return
-        self._write(APP_CONFIG.UPDATE_RELEASE_ETAG_SETTING_KEY, "")
-        self._write(APP_CONFIG.UPDATE_RELEASE_ANSWER_SETTING_KEY, "")
+        for key in keys:
+            self._write(key, "")
 
     def _write(self, key: str, value: str) -> None:
         try:
@@ -770,16 +874,22 @@ class UpdateChecker(QObject):
         # GitHub's own bookkeeping survives a restart (see UpdateCache): the
         # pause it asked for, and the release answer with the ETag naming it.
         self._cache = cache
-        # When GitHub said it would accept again (None = not limited). A round
-        # is refused outright until then instead of being retried into a ban.
+        # When GitHub said it would accept again (None = not limited). It no
+        # longer refuses a round - the static feed lies outside the allowance -
+        # and is honoured at the API fallback instead, where asking sooner than
+        # the reset is exactly what escalates a pause into a ban.
         self._app_limited_until = self._restored_pause()
-        # Conditional requests: the API's own ETag and the payload it names, so
-        # a repeat press re-reads the same answer with a 304 (which GitHub does
-        # not charge against the limit) instead of spending another request of
-        # the hour's allowance.
+        # Conditional requests: the source's own ETag and the payload it names,
+        # so a repeat press re-reads the same answer with a 304 (which GitHub
+        # does not charge against the limit) instead of spending another request
+        # of the hour's allowance. The source keyed beside them matters: the
+        # ETag is only meaningful to the host that issued it.
         self._app_etag = self._cache.etag() if self._cache is not None else ""
         self._app_payload_cache = (self._cache.answer()
                                    if self._cache is not None else None)
+        self._app_answer_source = (self._cache.answer_source()
+                                   if self._cache is not None
+                                   else RELEASE_SOURCE_API)
         self._holidays_applied = False
         self._holidays_failed = False
         self._download_reply: Optional[QNetworkReply] = None
@@ -854,23 +964,15 @@ class UpdateChecker(QObject):
         setting it unconditionally mis-attributes an in-flight automatic round
         when this call was a no-op (the ``_pending`` guard).
 
-        A round GitHub has already refused is not started at all: the caller
-        reports the wait (``is_rate_limited``/``limit_wait_seconds``) instead,
-        which is both the honest answer and the one GitHub's own guidance asks
-        for. The holiday fetch rides along - raw.githubusercontent is not the
-        limited API and its result is independent.
+        The app half asks the static feed and the releases API only when the
+        feed cannot answer (``_on_feed_reply``). A pause GitHub asked for
+        therefore no longer refuses the round: the pause governs the API, and
+        the feed is a plain file download that it does not touch, so a stored
+        pause is honoured at the fallback itself. The holiday fetch rides along
+        - raw.githubusercontent is independent of both.
         """
         if self._pending:
             return False
-        if self.is_rate_limited():
-            logger.info(
-                "App update check skipped: GitHub asked for a pause, %ss left.",
-                self.limit_wait_seconds())
-            return False
-        if self._cache is not None:
-            # The gate is open, so a stored pause has been spent: dropping it
-            # keeps the settings file honest about there being no wait.
-            self._cache.clear_pause()
         self._round_kind = "full"
         self._app_found = None
         self._app_failed = False
@@ -879,8 +981,8 @@ class UpdateChecker(QObject):
         self._app_failure_reason = ""
         self._holidays_applied = False
         self._holidays_failed = False
-        self._get(APP_CONFIG.APP_RELEASES_API_URL, self._on_app_reply,
-                  self._conditional_headers())
+        self._get(APP_CONFIG.APP_UPDATE_FEED_URL, self._on_feed_reply,
+                  self._conditional_headers(RELEASE_SOURCE_FEED))
         self._get(self._holidays_url(), self._on_holidays_reply)
         return True
 
@@ -1017,16 +1119,22 @@ class UpdateChecker(QObject):
         self.check_concluded.emit(
             self._app_failed or self._app_unavailable or self._app_limited)
 
-    def _conditional_headers(self) -> Optional[dict]:
+    def _conditional_headers(self,
+                             source: str = RELEASE_SOURCE_API) -> Optional[dict]:
         """``If-None-Match`` for the cached release answer, when there is one.
 
         GitHub charges a conditional request that answers 304 NOTHING against
         the hourly allowance, which is what makes a session's repeat presses
-        cheap instead of each one burning a slot.
+        cheap instead of each one burning a slot. The header is only sent to the
+        source that issued the ETag: an answer the feed named says nothing about
+        the API's copy of the same release, and a host handed someone else's
+        validator either ignores it or fails the request.
         """
-        if self._app_etag and self._app_payload_cache is not None:
-            return {b"If-None-Match": self._app_etag.encode("ascii", "ignore")}
-        return None
+        if not self._app_etag or self._app_payload_cache is None:
+            return None
+        if self._app_answer_source != source:
+            return None
+        return {b"If-None-Match": self._app_etag.encode("ascii", "ignore")}
 
     @staticmethod
     def _response_headers(reply: QNetworkReply) -> dict:
@@ -1082,6 +1190,103 @@ class UpdateChecker(QObject):
             f"HTTP {status or '?'} {self._error_text(reply)}")
         return False
 
+    def _on_feed_reply(self, reply: QNetworkReply):
+        """Read the static update feed, falling back to the releases API.
+
+        The feed is a plain file download, so it spends none of the API's
+        hourly allowance - which is why it is the primary source. Anything that
+        keeps it from answering (an unreachable host, a missing or half-written
+        file, a schema this build does not know) is a reason to ask the API,
+        never an answer about the app: a release published without a feed still
+        has to be found.
+        """
+        try:
+            status = reply.attribute(
+                QNetworkRequest.Attribute.HttpStatusCodeAttribute)
+            status = int(status) if status is not None else 0
+            # 304 is the success shape of a repeat check: this build already
+            # holds the answer the feed's ETag names, body and all. The source
+            # test keeps it honest - only the feed's own validator was sent.
+            if (status == 304 and self._app_payload_cache is not None
+                    and self._app_answer_source == RELEASE_SOURCE_FEED):
+                logger.info("Update feed unchanged since the last check (HTTP 304).")
+                self._drop_spent_pause()
+                self._apply_release_payload(self._app_payload_cache)
+                return
+            reason = ""
+            payload = None
+            try:
+                if (reply.error() != QNetworkReply.NetworkError.NoError
+                        or status not in (0, 200)):
+                    reason = f"HTTP {status or '?'}: {self._error_text(reply)}"
+                else:
+                    # An aborted reply must never be read: reading a closed TLS
+                    # transport is what makes Qt print "device not open".
+                    payload = parse_release_feed(
+                        bytes(reply.readAll()) if reply.isOpen() else b"")
+            except Exception as e:
+                reason = str(e) or type(e).__name__
+            if payload is None:
+                # Started from here, before this request finishes: the round
+                # must never conclude between the two asks.
+                self._fall_back_to_the_api(reason)
+                return
+            self._remember_feed_answer(reply, payload)
+            logger.info("The update feed answered the check (%s); the releases "
+                        "API was not asked.",
+                        APP_CONFIG.APP_UPDATE_FEED_URL)
+            self._drop_spent_pause()
+            self._apply_release_payload(payload)
+        except Exception as e:
+            # An unreadable feed is GitHub answering with something unusable -
+            # never the user's connection.
+            self._record_app_failure(FAILURE_SERVER, str(e))
+        finally:
+            self._finish_request()
+
+    def _remember_feed_answer(self, reply: QNetworkReply, payload: dict) -> None:
+        """Store the feed's answer with its ETag, for a later conditional ask."""
+        etag = bytes(reply.rawHeader("ETag")).decode("latin-1").strip()
+        self._app_payload_cache = payload
+        self._app_answer_source = RELEASE_SOURCE_FEED
+        # Assigned even when empty: an ETag from the OTHER source names a
+        # different body and must never be re-sent beside this one.
+        self._app_etag = etag
+        if self._cache is not None:
+            self._cache.save_answer(etag, payload, RELEASE_SOURCE_FEED)
+
+    def _drop_spent_pause(self) -> None:
+        """Forget a stored pause whose reset has already passed."""
+        until = self._app_limited_until
+        if until is None or _now() < until:
+            return
+        self._app_limited_until = None
+        if self._cache is not None:
+            self._cache.clear_pause()
+
+    def _fall_back_to_the_api(self, reason: str) -> None:
+        """Ask the releases API when the static feed could not answer.
+
+        GitHub's pause governs its API, not the feed, so it is honoured HERE:
+        the round still reports the wait the server named, but only after the
+        feed has had its say. A pause that is still running costs no request
+        and never turns a working feed into a refusal.
+        """
+        if self.is_rate_limited():
+            self._app_limited = True
+            logger.warning(
+                "Update feed unusable (%s); GitHub's API asked for a %ss pause, "
+                "so it is not asked.", reason, self.limit_wait_seconds())
+            return
+        if self._cache is not None:
+            # The gate is open, so a stored pause has been spent: dropping it
+            # keeps the settings file honest about there being no wait.
+            self._cache.clear_pause()
+        logger.info("Update feed unusable (%s); asking the releases API instead.",
+                    reason)
+        self._get(APP_CONFIG.APP_RELEASES_API_URL, self._on_app_reply,
+                  self._conditional_headers(RELEASE_SOURCE_API))
+
     def _on_app_reply(self, reply: QNetworkReply):
         try:
             status = reply.attribute(
@@ -1089,7 +1294,8 @@ class UpdateChecker(QObject):
             status = int(status) if status is not None else 0
             # 304 is answered BEFORE the error test: a conditional request that
             # says "nothing changed" is the success shape of a repeat press.
-            if status == 304 and self._app_payload_cache is not None:
+            if (status == 304 and self._app_payload_cache is not None
+                    and self._app_answer_source == RELEASE_SOURCE_API):
                 logger.info("Release answer unchanged since the last check (HTTP 304).")
                 payload = self._app_payload_cache
             else:
@@ -1102,60 +1308,75 @@ class UpdateChecker(QObject):
                 payload_text = bytes(reply.readAll()).decode('utf-8') if reply.isOpen() else ''
                 payload = json.loads(payload_text)
                 self._app_payload_cache = payload
+                self._app_answer_source = RELEASE_SOURCE_API
                 etag = bytes(reply.rawHeader("ETag")).decode("latin-1").strip()
-                if etag:
-                    self._app_etag = etag
+                # Assigned even when empty, and the source follows it: an ETag
+                # from the other source names a different body and must never be
+                # re-sent beside this one.
+                self._app_etag = etag
                 if self._cache is not None:
                     # The ETag and the answer it names are one fact: a 304 has
                     # no body, so the stored pair is what lets the next session
                     # re-emit this offer without spending a request.
-                    self._cache.save_answer(self._app_etag, payload)
+                    self._cache.save_answer(etag, payload, RELEASE_SOURCE_API)
+                logger.info("The releases API answered the check (%s).",
+                            APP_CONFIG.APP_RELEASES_API_URL)
             if self._cache is not None:
                 # Any answer - 304 included - means GitHub is accepting again.
                 self._cache.clear_pause()
-            tag = str(payload.get('tag_name', '')).strip()
-            if is_prerelease_payload(payload, tag):
-                # Policy: pre-releases are never offered; log the skip so it
-                # cannot be mistaken for "App is up to date".
-                logger.info(f"Ignoring pre-release {tag!r}; only stable releases are offered.")
-                return
-            if not is_newer_version(tag, APP_CONFIG.APP_VERSION):
-                logger.info(f"App is up to date (latest release: {tag or 'unknown'}).")
-                return
-            asset = self._find_update_asset(payload)
-            if asset is None:
-                # A newer release exists but cannot be offered: the round must
-                # report "unavailable", not "current".
-                self._app_unavailable = True
-                logger.warning(f"Release {tag} has no update asset for this copy's flavor; the app update offer is unavailable.")
-                return
-            sha256 = digest_hex(str(asset.get('digest', '')))
-            if not is_valid_sha256(sha256):
-                # A release without a verifiable digest is never offered: an
-                # empty digest would compare equal and skip the download's final
-                # sha256 check, accepting the update asset unverified.
-                self._app_unavailable = True
-                logger.warning(f"Release {tag} update asset has no valid sha256 digest; the app update offer is unavailable.")
-                return
-            download_url = str(asset['browser_download_url'])
-            if not is_safe_download_url(download_url):
-                # The offer is pinned to GitHub over https. The digest protects
-                # against corruption, not a tampered response - an unexpected
-                # host/scheme is refused outright.
-                self._app_unavailable = True
-                logger.warning(f"Release {tag} update asset URL is not a trusted GitHub https URL; the app update offer is unavailable.")
-                return
-            version = tag.lstrip('vV ')
-            notes = release_notes_excerpt(payload.get('body', ''))
-            self._app_found = (version, download_url, sha256, notes,
-                               asset_size_bytes(asset))
-            logger.info(f"App update available: {version}")
+            self._apply_release_payload(payload)
         except Exception as e:
             # An unreadable body is GitHub answering with something unusable -
             # never the user's connection.
             self._record_app_failure(FAILURE_SERVER, str(e))
         finally:
             self._finish_request()
+
+    def _apply_release_payload(self, payload: dict) -> None:
+        """Turn a release answer into this round's app verdict.
+
+        ONE tail for both transports: the static feed normalizes itself into the
+        releases API's own shape, so the offer rules below can never disagree
+        about which asset may be offered, which digest must be present and what
+        the notes say.
+        """
+        tag = str(payload.get('tag_name', '')).strip()
+        if is_prerelease_payload(payload, tag):
+            # Policy: pre-releases are never offered; log the skip so it
+            # cannot be mistaken for "App is up to date".
+            logger.info(f"Ignoring pre-release {tag!r}; only stable releases are offered.")
+            return
+        if not is_newer_version(tag, APP_CONFIG.APP_VERSION):
+            logger.info(f"App is up to date (latest release: {tag or 'unknown'}).")
+            return
+        asset = self._find_update_asset(payload)
+        if asset is None:
+            # A newer release exists but cannot be offered: the round must
+            # report "unavailable", not "current".
+            self._app_unavailable = True
+            logger.warning(f"Release {tag} has no update asset for this copy's flavor; the app update offer is unavailable.")
+            return
+        sha256 = digest_hex(str(asset.get('digest', '')))
+        if not is_valid_sha256(sha256):
+            # A release without a verifiable digest is never offered: an
+            # empty digest would compare equal and skip the download's final
+            # sha256 check, accepting the update asset unverified.
+            self._app_unavailable = True
+            logger.warning(f"Release {tag} update asset has no valid sha256 digest; the app update offer is unavailable.")
+            return
+        download_url = str(asset['browser_download_url'])
+        if not is_safe_download_url(download_url):
+            # The offer is pinned to GitHub over https. The digest protects
+            # against corruption, not a tampered response - an unexpected
+            # host/scheme is refused outright.
+            self._app_unavailable = True
+            logger.warning(f"Release {tag} update asset URL is not a trusted GitHub https URL; the app update offer is unavailable.")
+            return
+        version = tag.lstrip('vV ')
+        notes = release_notes_excerpt(payload.get('body', ''))
+        self._app_found = (version, download_url, sha256, notes,
+                           asset_size_bytes(asset))
+        logger.info(f"App update available: {version}")
 
     @staticmethod
     def _find_update_asset(payload: dict) -> Optional[dict]:

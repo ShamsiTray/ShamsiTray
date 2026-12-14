@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "tag": "v1.3.1",
+  "notes": "## What's Changed\r\n\r\n**Improve**\r\n- Added pre-warming to make the calendar window load faster on the first click after startup\r\n\r\n**Fix**\r\n* Fixed the holiday dates issue for 1405\r\n\r\nNote: If you prefer not to update the entire app for the fixed holidays, you can simply replace the `holidays.json` file in your installation folder with the latest version available [here](https://github.com/ShamsiTray/ShamsiTray/blob/main/assets/data/holidays.json).",
+  "assets": [
+    {
+      "name": "ShamsiTraySetup-1.3.1.exe",
+      "size": 28345196,
+      "sha256": "9966b08cfaf517edfb99733bc0d2c60f0da48699bac024cbebd3ae948005c39b"
+    }
+  ]
+}

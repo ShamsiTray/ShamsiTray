@@ -4,9 +4,11 @@ download, sha256 verification, cancel, truncated transfers, error paths).
 """
 import hashlib
 import json
+import logging
 import threading
 import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 from PySide6.QtNetwork import QNetworkReply
@@ -21,13 +23,16 @@ from core.update_checker import (APP_STATE_CURRENT, APP_STATE_FAILED,
                                  NETWORK_TIMEOUT_MS, PORTABLE_ZIP_ASSET_PREFIX,
                                  PORTABLE_ZIP_ASSET_SUFFIX, RATE_LIMIT_FALLBACK_S,
                                  RELEASE_NOTES_LINE_CHARS, RELEASE_NOTES_MAX_LINES,
-                                 RELEASE_NOTES_VIEW_LINES, UpdateCache,
-                                 UpdateChecker, _content_range_start,
-                                 _find_update_asset,
+                                 RELEASE_NOTES_VIEW_LINES,
+                                 RELEASE_SOURCE_API, RELEASE_SOURCE_FEED,
+                                 UpdateCache, UpdateChecker,
+                                 _content_range_start, _find_update_asset,
                                  classify_network_failure,
                                  clear_applied_installer, digest_hex,
                                  is_newer_version, is_prerelease_tag,
-                                 is_safe_download_url, rate_limit_wait,
+                                 is_safe_download_url, is_valid_sha256,
+                                 parse_release_feed, rate_limit_wait,
+                                 release_asset_url,
                                  release_notes_excerpt, should_notify,
                                  update_download_path)
 from utils.json_settings import JsonSettings
@@ -35,6 +40,17 @@ from utils.json_settings import JsonSettings
 # tmp_path lives under the real %LOCALAPPDATA%\Temp, which is also a temp
 # root, so the "outside the temp dir" fixture below needs it pointed away.
 pytestmark = pytest.mark.usefixtures("isolated_local_temp")
+
+
+def _download_url(tag: str, name: str) -> str:
+    """The asset URL the client derives for a release.
+
+    Spelled through the configured slug rather than a literal one: the path
+    shape is what these tests pin, and a derived build points at another
+    repository (the update-test rehearsal rewrites the slug and nothing else).
+    """
+    return (f"https://github.com/{APP_CONFIG.UPDATE_REPO_SLUG}"
+            f"/releases/download/{tag}/{name}")
 
 # --- pure helpers (kept from the original suite) ------------------------------
 
@@ -407,24 +423,46 @@ def _release_payload(tag="v99.0.0", asset=True, prerelease=None, zip_asset=False
             "name": f"ShamsiTraySetup-{tag.lstrip('v')}.exe",
             # Offers from other hosts/schemes are refused at the offer boundary,
             # so the stub payload has to carry a pinned-safe URL.
-            "browser_download_url": (
-                "https://github.com/ShamsiTray/ShamsiTray/releases/download/"
-                f"{tag}/ShamsiTraySetup-{tag.lstrip('v')}.exe"),
+            "browser_download_url": _download_url(
+                tag, f"ShamsiTraySetup-{tag.lstrip('v')}.exe"),
             "digest": "sha256:" + "ab" * 32,
             "size": size,
         })
     if zip_asset:
         payload["assets"].append({
             "name": f"ShamsiTrayPortable-{tag.lstrip('v')}.zip",
-            "browser_download_url": (
-                "https://github.com/ShamsiTray/ShamsiTray/releases/download/"
-                f"{tag}/ShamsiTrayPortable-{tag.lstrip('v')}.zip"),
+            "browser_download_url": _download_url(
+                tag, f"ShamsiTrayPortable-{tag.lstrip('v')}.zip"),
             "digest": "sha256:" + "cd" * 32,
             "size": 51925549,
         })
     if prerelease is not None:
         payload["prerelease"] = prerelease
     return json.dumps(payload).encode()
+
+
+def _feed_payload(tag="v99.0.0", notes="", schema=1, setup=True, zip_asset=False,
+                  setup_sha="ab" * 32, setup_size=30644236):
+    """A static ``update.json``: the release's files, and nothing about URLs."""
+    assets = []
+    if setup:
+        assets.append({
+            "name": f"ShamsiTraySetup-{tag.lstrip('v')}.exe",
+            "size": setup_size,
+            "sha256": setup_sha,
+        })
+    if zip_asset:
+        assets.append({
+            "name": f"ShamsiTrayPortable-{tag.lstrip('v')}.zip",
+            "size": 51925549,
+            "sha256": "cd" * 32,
+        })
+    return json.dumps({
+        "schema": schema,
+        "tag": tag,
+        "notes": notes,
+        "assets": assets,
+    }).encode()
 
 
 def _holidays_payload(version=990001):
@@ -435,8 +473,11 @@ def _holidays_payload(version=990001):
 
 
 @pytest.fixture
-def checker(qtbot):
-    return UpdateChecker(current_data_version=0)
+def checker(user_data, qtbot):
+    """The checker the tray builds: a cache over the temp settings store."""
+    return UpdateChecker(
+        current_data_version=0,
+        cache=UpdateCache(JsonSettings(APP_CONFIG.SETTINGS_FILE_PATH)))
 
 
 def _collect(checker):
@@ -460,6 +501,7 @@ def test_check_reports_app_update_and_holiday_update(http_server, checker, qtbot
     handler.routes["/api"] = (200, {"Content-Type": "application/json"}, _release_payload())
     handler.routes["/holidays.json"] = (200, {"Content-Type": "application/json"}, _holidays_payload())
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
 
     got = _collect(checker)
@@ -470,8 +512,7 @@ def test_check_reports_app_update_and_holiday_update(http_server, checker, qtbot
     version, url, sha, notes, size = got["app"][0]
     assert version == "99.0.0"
     assert size == 30644236
-    assert url == ("https://github.com/ShamsiTray/ShamsiTray/releases/download/"
-                   "v99.0.0/ShamsiTraySetup-99.0.0.exe")
+    assert url == _download_url("v99.0.0", "ShamsiTraySetup-99.0.0.exe")
     assert sha == "ab" * 32
     assert notes == ""  # this payload carries no release body
     assert got["holidays"] == 1
@@ -493,6 +534,7 @@ def test_check_carries_the_release_notes_to_the_offer(
     handler.routes["/api"] = (200, {}, _release_payload(body=body))
     handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
 
     got = _collect(checker)
@@ -507,6 +549,7 @@ def test_check_uses_github_url_without_env_override(http_server, checker, qtbot,
     handler.routes["/api"] = (200, {}, _release_payload("1.0.0"))
     handler.routes[APP_CONFIG.HOLIDAYS_UPDATE_URL] = (200, {}, _holidays_payload(0))
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.delenv(HOLIDAYS_URL_ENV, raising=False)
     # The default holidays URL points at raw.githubusercontent.com; point the
     # checker at it via a stubbed config URL instead of real network.
@@ -524,6 +567,7 @@ def test_check_is_noop_while_a_round_is_pending(http_server, checker, qtbot, mon
     handler.routes["/api"] = (200, {}, _release_payload("1.0.0"))
     handler.routes["/holidays.json"] = (200, {}, _holidays_payload(0))
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
 
     checker.check()
@@ -540,6 +584,7 @@ def test_check_up_to_date_emits_no_updates(http_server, checker, qtbot, monkeypa
     # version-0/unversioned payload is now treated as invalid, not "up to date").
     handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
     stale_checker = UpdateChecker(current_data_version=990002)
 
@@ -563,6 +608,7 @@ def test_check_unversioned_remote_is_refused_not_applied(http_server, checker, q
     handler.routes["/api"] = (200, {}, _release_payload("1.0.0"))
     handler.routes["/holidays.json"] = (200, {}, json.dumps({"holidays": {"1403": {"01-01": ["N"]}}}).encode())
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
 
     got = _collect(checker)
@@ -585,6 +631,7 @@ def test_check_holiday_only_update_still_concludes_clean(http_server, checker, q
     handler.routes["/api"] = (200, {}, _release_payload("1.0.0"))
     handler.routes["/holidays.json"] = (200, {}, _holidays_payload(5))
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
 
     got = _collect(checker)
@@ -598,6 +645,7 @@ def test_check_holiday_only_update_still_concludes_clean(http_server, checker, q
 def test_check_connection_refused_reports_failure(checker, qtbot, monkeypatch, user_data):
     """Both requests hit a dead port: check_failed + failed conclusion."""
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", "http://127.0.0.1:9/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", "http://127.0.0.1:9/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, "http://127.0.0.1:9/holidays.json")
 
     got = _collect(checker)
@@ -614,6 +662,7 @@ def test_check_bad_json_counts_as_failed(http_server, checker, qtbot, monkeypatc
     handler.routes["/api"] = (200, {}, b"this is not json{")
     handler.routes["/holidays.json"] = (200, {}, b"nor is this]")
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
 
     got = _collect(checker)
@@ -632,6 +681,7 @@ def test_check_release_without_a_flavor_asset_is_unavailable(http_server, checke
     handler.routes["/api"] = (200, {}, _release_payload("99.0.0", asset=False))
     handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
     stale_checker = UpdateChecker(current_data_version=990002)
 
@@ -654,6 +704,7 @@ def test_portable_check_offers_the_zip_not_the_installer(http_server, checker, q
     handler.routes["/api"] = (200, {}, _release_payload("99.0.0", zip_asset=True))
     handler.routes["/holidays.json"] = (200, {}, _holidays_payload())
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
 
     got = _collect(checker)
@@ -676,6 +727,7 @@ def test_check_reports_the_assets_own_size_to_the_offer(
     handler.routes["/api"] = (200, {}, _release_payload(size=30644236))
     handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
 
     got = _collect(checker)
@@ -700,6 +752,7 @@ def test_portable_check_reports_unavailable_on_installer_only_release(http_serve
     handler.routes["/api"] = (200, {}, _release_payload("99.0.0"))
     handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
     stale_checker = UpdateChecker(current_data_version=990002)
 
@@ -726,6 +779,7 @@ def test_check_release_without_valid_digest_skips_offer(http_server, checker, qt
         handler.routes["/api"] = (200, {}, json.dumps(obj).encode())
         handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
         monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+        monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
         monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
 
         got = _collect(checker)
@@ -1319,6 +1373,7 @@ def test_stable_hotfix_tag_with_prerelease_false_is_offered(http_server, checker
     handler.routes["/api"] = (200, {}, _release_payload(tag="v99.0.0-hotfix", prerelease=False))
     handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
 
     got = _collect(checker)
@@ -1335,6 +1390,7 @@ def test_payload_flagged_prerelease_is_skipped_even_with_plain_tag(http_server, 
     handler.routes["/api"] = (200, {}, _release_payload(tag="v99.0.0", prerelease=True))
     handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
 
     got = _collect(checker)
@@ -1353,6 +1409,7 @@ def test_prerelease_tag_is_skipped_not_misread_as_up_to_date(http_server, checke
     handler.routes["/api"] = (200, {}, _release_payload(tag="v99.0.0-beta"))
     handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
     stale_checker = UpdateChecker(current_data_version=990002)
 
@@ -1376,6 +1433,7 @@ def test_unsafe_download_url_is_never_offered(http_server, checker, qtbot, monke
         handler.routes["/api"] = (200, {}, json.dumps(obj).encode())
         handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
         monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+        monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
         monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
         stale_checker = UpdateChecker(current_data_version=990002)
 
@@ -1397,6 +1455,7 @@ def test_round_matrix_app_failed_holidays_updated(http_server, checker, qtbot, m
     handler.routes["/api"] = (200, {}, b"this is not json{")
     handler.routes["/holidays.json"] = (200, {}, _holidays_payload(5))
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
 
     got = _collect(checker)
@@ -1411,6 +1470,7 @@ def test_round_matrix_app_failed_holidays_failed(http_server, checker, qtbot, mo
     handler.routes["/api"] = (200, {}, b"not json{")
     handler.routes["/holidays.json"] = (200, {}, b"nor this]")
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
 
     got = _collect(checker)
@@ -1427,6 +1487,7 @@ def test_round_matrix_holiday_only_update_current_app(http_server, checker, qtbo
     handler.routes["/api"] = (200, {}, _release_payload("1.0.0"))
     handler.routes["/holidays.json"] = (200, {}, _holidays_payload(5))
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
 
     got = _collect(checker)
@@ -1441,6 +1502,7 @@ def test_round_matrix_update_found_holidays_current(http_server, checker, qtbot,
     handler.routes["/api"] = (200, {}, _release_payload())
     handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
     stale_checker = UpdateChecker(current_data_version=990002)
 
@@ -1467,6 +1529,7 @@ def test_a_403_with_an_exhausted_allowance_is_a_limited_round_not_a_failure(
     }, b'{"message": "API rate limit exceeded"}')
     handler.routes["/holidays.json"] = (200, {}, _holidays_payload(5))
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
 
     got = _collect(checker)
@@ -1492,6 +1555,7 @@ def test_a_14_hour_reset_is_clamped_by_the_caller_not_shortened_here(
                               b'{"message": "API rate limit exceeded"}')
     handler.routes["/holidays.json"] = (200, {}, _holidays_payload(0))
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
 
     got = _collect(checker)
@@ -1501,25 +1565,32 @@ def test_a_14_hour_reset_is_clamped_by_the_caller_not_shortened_here(
     assert checker.limit_wait_seconds() > 3600
 
 
-def test_a_limited_checker_refuses_to_start_another_round(
+def test_a_limited_checker_still_asks_the_feed_but_never_the_api(
         http_server, checker, qtbot, monkeypatch, user_data):
-    """Pressing «بررسی بروزرسانی» again before the reset asks GitHub to escalate
-    the pause. The round is refused without a request, which the controller
-    reports - the honest answer instead of a second silent failure."""
+    """Pressing «بررسی بروزرسانی» again before the reset must not ask GitHub's
+    API - pressing on is what escalates a pause into a ban - but the feed is a
+    plain file download outside the allowance, so the round still runs."""
     handler, base = http_server
     handler.routes["/api"] = (429, {"retry-after": "120"}, b"")
     handler.routes["/holidays.json"] = (200, {}, _holidays_payload(0))
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
 
     got = _collect(checker)
     checker.check()
     qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
     assert handler.hits["/api"] == 1
-
-    assert checker.check() is False       # refused before any request
-    assert handler.hits["/api"] == 1      # nothing was sent
     assert checker.is_rate_limited()
+
+    # The feed starts answering: the round runs and offers from it, while the
+    # API stays untouched for as long as the pause lasts.
+    handler.routes["/feed"] = (200, {}, _feed_payload())
+    assert checker.check() is True
+    qtbot.waitUntil(lambda: len(got["rounds"]) == 2, timeout=10000)
+    assert handler.hits["/api"] == 1      # the pause withheld it
+    assert len(got["app"]) == 1
+    assert got["rounds"][1][0] == APP_STATE_UPDATE_FOUND
 
 
 def test_the_wait_expires_and_the_next_round_asks_again(
@@ -1531,6 +1602,7 @@ def test_the_wait_expires_and_the_next_round_asks_again(
     handler.routes["/api"] = (429, {"retry-after": "60"}, b"")
     handler.routes["/holidays.json"] = (200, {}, _holidays_payload(0))
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
 
     got = _collect(checker)
@@ -1568,6 +1640,7 @@ def test_a_304_reuses_the_cached_release_answer(
     handler.routes["/api"] = (200, {"ETag": '"v1"'}, _release_payload())
     handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
 
     got = _collect(checker)
@@ -1582,6 +1655,291 @@ def test_a_304_reuses_the_cached_release_answer(
     assert len(got["app"]) == 2           # and the cached answer came back
     assert got["rounds"][1][0] == got["rounds"][0][0]  # same app verdict
     assert got["app"][1][:3] == got["app"][0][:3]      # same version/url/digest
+
+
+# --- the static release feed --------------------------------------------------
+
+
+def test_the_feed_answers_the_round_without_touching_the_api(
+        http_server, checker, qtbot, monkeypatch, user_data):
+    """The whole reason the feed exists: an answer that costs none of GitHub's
+    hourly API allowance, which one carrier's CGNAT address can exhaust alone."""
+    handler, base = http_server
+    handler.routes["/feed"] = (200, {}, _feed_payload(
+        notes="### Changes\n\n- one thing"))
+    handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
+    monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
+    monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
+
+    got = _collect(checker)
+    checker.check()
+    qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
+
+    assert handler.hits.get("/api", 0) == 0
+    version, url, sha, notes, size = got["app"][0]
+    assert version == "99.0.0"
+    # The URL is a function of the tag and the file name, never a stored field.
+    assert url == _download_url("v99.0.0", "ShamsiTraySetup-99.0.0.exe")
+    assert sha == "ab" * 32
+    assert size == 30644236
+    assert notes == "# Changes\n- one thing"
+    assert got["rounds"] == [(APP_STATE_UPDATE_FOUND, HOLIDAYS_STATE_UPDATED)]
+
+
+def test_each_app_answer_names_its_source_in_the_log(
+        http_server, checker, qtbot, monkeypatch, user_data):
+    """The log answers "did this check use the feed?" - the feed's success
+    line says the API was not asked, and a fallback names the API."""
+    handler, base = http_server
+    handler.routes["/feed"] = (200, {}, _feed_payload())
+    handler.routes["/api"] = (200, {}, _release_payload())
+    handler.routes["/holidays.json"] = (200, {}, _holidays_payload(0))
+    monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
+    monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
+
+    records = []
+    capture = logging.Handler()
+    capture.emit = lambda record: records.append(record)
+    log = logging.getLogger("core.update_checker")
+    old_level = log.level
+    log.addHandler(capture)
+    log.setLevel(logging.INFO)
+    try:
+        got = _collect(checker)
+        checker.check()
+        qtbot.waitUntil(lambda: len(got["rounds"]) == 1, timeout=10000)
+
+        # The feed disappears: the round must fall back and say so.
+        del handler.routes["/feed"]
+        checker.check()
+        qtbot.waitUntil(lambda: len(got["rounds"]) == 2, timeout=10000)
+    finally:
+        log.removeHandler(capture)
+        log.setLevel(old_level)
+
+    messages = [record.getMessage() for record in records]
+    assert any("update feed answered" in m for m in messages)
+    # The line names the URL it asked, so a log alone answers which source
+    # served the check without cross-referencing the settings file.
+    assert any(f"{base}/feed" in m and "update feed answered" in m
+               for m in messages)
+    assert any("releases API answered" in m and f"{base}/api" in m
+               for m in messages)
+    assert any("Update feed unusable" in m for m in messages)
+    assert handler.hits["/api"] == 1
+
+
+def test_a_missing_feed_falls_back_to_the_releases_api(
+        http_server, checker, qtbot, monkeypatch, user_data):
+    """A release published without a feed still has to be found: the feed is an
+    optimisation, and its absence is never read as "up to date"."""
+    handler, base = http_server
+    handler.routes["/api"] = (200, {}, _release_payload())
+    handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
+    monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
+    monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
+
+    got = _collect(checker)
+    checker.check()
+    qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
+
+    assert handler.hits["/api"] == 1
+    assert got["app"][0][0] == "99.0.0"
+    assert got["rounds"][0][0] == APP_STATE_UPDATE_FOUND
+
+
+def test_a_feed_this_build_cannot_read_falls_back_instead_of_reading_current(
+        http_server, checker, qtbot, monkeypatch, user_data):
+    """An unknown schema is a fact about the published file, never an answer
+    about the app: the round asks the API rather than reporting "up to date"."""
+    handler, base = http_server
+    handler.routes["/feed"] = (200, {}, _feed_payload(schema=2, tag="v1.0.0"))
+    handler.routes["/api"] = (200, {}, _release_payload())
+    handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
+    monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
+    monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
+
+    got = _collect(checker)
+    checker.check()
+    qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
+
+    assert handler.hits["/api"] == 1
+    assert got["app"][0][0] == "99.0.0"     # the API's release, not the feed's
+
+
+def test_a_feed_asset_without_a_usable_digest_goes_to_the_api(
+        http_server, checker, qtbot, monkeypatch, user_data):
+    """An asset the feed cannot identify is unusable, and unusable is not
+    "there is no update" - the other source may have the digest."""
+    handler, base = http_server
+    handler.routes["/feed"] = (200, {}, _feed_payload(setup_sha="nope"))
+    handler.routes["/api"] = (200, {}, _release_payload())
+    handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
+    monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
+    monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
+
+    got = _collect(checker)
+    checker.check()
+    qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
+
+    assert handler.hits["/api"] == 1
+    assert got["app"][0][2] == "ab" * 32
+
+
+def test_a_304_from_the_feed_re_emits_the_stored_answer(
+        http_server, checker, qtbot, monkeypatch, user_data):
+    """The feed's own ETag gives a repeat press the session's 304 shortcut -
+    with the answer re-emitted from what was stored beside it."""
+    handler, base = http_server
+    seen = []
+    original = _RouteHandler.do_GET
+
+    def do_GET(self):
+        if self.path == "/feed":
+            seen.append(self.headers.get("If-None-Match"))
+            if self.headers.get("If-None-Match") == '"f1"':
+                self.send_response(304)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+        original(self)
+
+    handler.do_GET = do_GET
+    handler.routes["/feed"] = (200, {"ETag": '"f1"'}, _feed_payload())
+    handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
+    monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
+    monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
+
+    got = _collect(checker)
+    checker.check()
+    qtbot.waitUntil(lambda: len(got["rounds"]) == 1, timeout=10000)
+    assert seen == [None]
+
+    checker.check()
+    qtbot.waitUntil(lambda: len(got["rounds"]) == 2, timeout=10000)
+    assert seen == [None, '"f1"']           # the second ask was conditional
+    assert len(got["app"]) == 2             # the stored answer came back
+    assert got["app"][1][:3] == got["app"][0][:3]
+    assert handler.hits.get("/api", 0) == 0
+
+
+def test_an_etag_never_crosses_between_the_feed_and_the_api(
+        http_server, checker, qtbot, monkeypatch, user_data):
+    """An ETag is only meaningful to the host that issued it: sending the
+    feed's validator to the API would name a body the API never wrote."""
+    handler, base = http_server
+    seen = {}
+    original = _RouteHandler.do_GET
+
+    def do_GET(self):
+        seen.setdefault(self.path, []).append(self.headers.get("If-None-Match"))
+        original(self)
+
+    handler.do_GET = do_GET
+    handler.routes["/feed"] = (200, {"ETag": '"f1"'}, _feed_payload())
+    handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
+    handler.routes["/api"] = (200, {"ETag": '"a1"'}, _release_payload())
+    monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
+    monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
+
+    got = _collect(checker)
+    checker.check()
+    qtbot.waitUntil(lambda: len(got["rounds"]) == 1, timeout=10000)
+    assert checker._cache.answer_source() == RELEASE_SOURCE_FEED
+
+    # The feed disappears: the fallback must not carry the feed's ETag.
+    del handler.routes["/feed"]
+    checker.check()
+    qtbot.waitUntil(lambda: len(got["rounds"]) == 2, timeout=10000)
+    assert seen["/api"] == [None]
+
+    # Now the API's answer is the stored one, and the feed gets no validator.
+    assert checker._cache.answer_source() == RELEASE_SOURCE_API
+    handler.routes["/feed"] = (200, {}, _feed_payload())
+    checker.check()
+    qtbot.waitUntil(lambda: len(got["rounds"]) == 3, timeout=10000)
+    # Its own ETag on the second ask (still the feed's answer then), and none on
+    # the third - the stored answer is the API's now.
+    assert seen["/feed"] == [None, '"f1"', None]
+    assert seen["/api"] == [None]
+
+
+def test_parse_release_feed_normalizes_into_the_api_shape():
+    """One payload shape for both sources, so no offer rule knows which source
+    it is reading - and no rule can disagree with the other's."""
+    payload = parse_release_feed(_feed_payload(tag="v1.5.0", notes="- fixed"))
+    assert payload == {
+        "tag_name": "v1.5.0",
+        "body": "- fixed",
+        "assets": [{
+            "name": "ShamsiTraySetup-1.5.0.exe",
+            "browser_download_url": release_asset_url(
+                "v1.5.0", "ShamsiTraySetup-1.5.0.exe"),
+            "digest": "sha256:" + "ab" * 32,
+            "size": 30644236,
+        }],
+    }
+    assert payload["assets"][0]["browser_download_url"].startswith(
+        _download_url("v1.5.0", ""))
+
+
+def test_parse_release_feed_tolerates_a_bom():
+    """The file is written by a script: a byte-order mark is a publishing
+    detail, not a changed contract."""
+    assert parse_release_feed(
+        b"\xef\xbb\xbf" + _feed_payload())["tag_name"] == "v99.0.0"
+
+
+def test_the_repositorys_own_feed_parses():
+    """The committed feed is a shipped artifact like any bundled data file, and
+    every installed copy reads it: it is checked, not assumed to stay valid."""
+    payload = parse_release_feed(
+        (Path(APP_CONFIG.PROJECT_ROOT) / "update.json").read_bytes())
+    assert payload["tag_name"].startswith("v")
+    assert payload["assets"], "the feed names no files"
+    for asset in payload["assets"]:
+        assert is_valid_sha256(digest_hex(asset["digest"])), asset["name"]
+        assert asset["size"] > 0, asset["name"]
+        assert asset["browser_download_url"].startswith(
+            "https://github.com/")
+
+
+@pytest.mark.parametrize("raw", [
+    b"",                                                  # empty
+    b"not json",                                          # not JSON
+    b"[]",                                                # not an object
+    b'{"schema": 1, "tag": "", "assets": []}',            # no tag
+    b'{"schema": 1, "tag": "v9.0.0"}',                    # no asset list
+    b'{"schema": 1, "tag": "v9.0.0", "assets": ["x"]}',   # asset not an object
+    b'{"schema": 1, "tag": "v9.0.0", "assets": [{"size": 1, "sha256": "aa"}]}',
+    b'{"schema": 1, "tag": "v9.0.0", "assets": [{"name": "a.exe", "size": 1,'
+    b' "sha256": "aa"}]}',                                # short digest
+    b'{"schema": 1, "tag": "v9.0.0", "assets": [{"name": "a.exe",'
+    b' "sha256": "' + b"ab" * 32 + b'"}]}',               # no size
+    b'{"schema": 1, "tag": "v9.0.0", "assets": []}',      # no files at all
+])
+def test_parse_release_feed_refuses_what_it_cannot_trust(raw):
+    """Each refusal is what sends the round to the API instead of letting a
+    half-written file become an offer (or a false "up to date")."""
+    with pytest.raises(ValueError):
+        parse_release_feed(raw)
+
+
+def test_a_stored_answer_without_a_source_reads_as_the_api(update_cache):
+    """A build that predates the feed stored its pair with no source key: it
+    came from the API, and that is what the absent key means."""
+    cache = UpdateCache(update_cache)
+    cache.save_answer('"v1"', json.loads(_release_payload()))
+    update_cache.setValue(APP_CONFIG.UPDATE_RELEASE_SOURCE_SETTING_KEY, "")
+    assert cache.answer_source() == RELEASE_SOURCE_API
+    assert cache.etag() == '"v1"'
 
 
 # --- the facts that outlive a restart --------------------------------------
@@ -1634,11 +1992,16 @@ def test_an_unreadable_stored_answer_reads_as_absent(update_cache):
 def test_a_stored_pause_survives_a_new_checker(http_server, qtbot, monkeypatch,
                                                update_cache):
     """The pause GitHub named used to live in one process's memory, so the next
-    boot asked again inside it - the shape that escalates a pause into a ban."""
+    boot asked again inside it - the shape that escalates a pause into a ban.
+
+    The restart still runs its round (the feed is outside the allowance), but
+    the API is withheld: what the pause governs is the API request.
+    """
     handler, base = http_server
     handler.routes["/api"] = (429, {"retry-after": "120"}, b"")
-    handler.routes["/holidays.json"] = (200, {}, _holidays_payload(0))
+    handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
 
     first = UpdateChecker(cache=UpdateCache(update_cache))
@@ -1647,12 +2010,17 @@ def test_a_stored_pause_survives_a_new_checker(http_server, qtbot, monkeypatch,
     qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
     assert first.is_rate_limited()
     assert first.round_kind == "full"
+    assert handler.hits["/api"] == 1
 
     restarted = UpdateChecker(cache=UpdateCache(update_cache))
     assert restarted.is_rate_limited()
     assert 0 < restarted.limit_wait_seconds() <= 120
-    assert restarted.check() is False          # refused before any request
-    assert handler.hits["/api"] == 1           # the restart asked nothing
+
+    restart_got = _collect(restarted)
+    assert restarted.check() is True            # the round runs
+    qtbot.waitUntil(lambda: bool(restart_got["concluded"]), timeout=10000)
+    assert handler.hits["/api"] == 1            # but the API is not asked
+    assert restart_got["rounds"][0][0] == APP_STATE_LIMITED
 
 
 def test_an_expired_stored_pause_is_forgotten(http_server, qtbot, monkeypatch,
@@ -1663,6 +2031,7 @@ def test_an_expired_stored_pause_is_forgotten(http_server, qtbot, monkeypatch,
     handler.routes["/api"] = (429, {"retry-after": "60"}, b"")
     handler.routes["/holidays.json"] = (200, {}, _holidays_payload(0))
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
 
     first = UpdateChecker(cache=UpdateCache(update_cache))
@@ -1702,6 +2071,7 @@ def test_a_304_after_a_restart_re_emits_the_stored_answer(
                               _release_payload(body="- a fixed thing"))
     handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
 
     first = UpdateChecker(cache=UpdateCache(update_cache))
@@ -1758,6 +2128,7 @@ def test_check_holidays_is_noop_while_a_round_is_pending(http_server, checker, q
     handler.routes["/api"] = (200, {}, _release_payload("1.0.0"))
     handler.routes["/holidays.json"] = (200, {}, _holidays_payload(0))
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
 
     checker.check()
@@ -1788,6 +2159,7 @@ def test_env_override_ignored_in_frozen_build(http_server, checker, qtbot, monke
     handler.routes["/api"] = (200, {}, _release_payload("1.0.0"))
     handler.routes["/gh-holidays"] = (200, {}, _holidays_payload(0))
     monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
     monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")  # decoy
     monkeypatch.setattr(APP_CONFIG, "HOLIDAYS_UPDATE_URL", f"{base}/gh-holidays")
     monkeypatch.setattr(update_checker_module.sys, "frozen", True, raising=False)
