@@ -367,8 +367,6 @@ def test_update_popup_dismissed_does_nothing(tray, monkeypatch):
     assert tray.settings.value(APP_CONFIG.IGNORED_UPDATE_VERSION_SETTING_KEY) is None
 
 
-
-
 def test_update_popup_keeps_a_reference_while_it_runs(tray, monkeypatch):
     """The reference is what lets a manual arrival RAISE the open popup instead
     of dropping the result silently; it is cleared in the finally block."""
@@ -412,7 +410,7 @@ def test_manual_offer_while_popup_open_raises_it(tray):
     tray._manual_update_check = False
 
 
-def _capture_popup_dialog(tray, monkeypatch, notes=""):
+def _capture_popup_dialog(tray, monkeypatch, notes="", size_bytes=0):
     """Build the popup without a modal loop; returns the dialog it constructed.
     The exec call args ride the dialog (_exec_anchor / _exec_screen) so the
     tray-owned geometry pins can assert both."""
@@ -426,8 +424,25 @@ def _capture_popup_dialog(tray, monkeypatch, notes=""):
         return 0
 
     monkeypatch.setattr(controller_module.ConfirmDialog, "exec_centered", fake_exec_centered)
-    tray._show_update_popup("9.9.9", "http://x", "", notes)
+    tray._show_update_popup("9.9.9", "http://x", "", notes, size_bytes)
     return captured["dialog"]
+
+
+def test_the_offer_names_the_asset_size_on_its_download_button(tray, monkeypatch):
+    """The click's cost is stated where the decision is made. The ANSWER stays
+    the bare verb: that is what the download branch compares."""
+    dialog = _capture_popup_dialog(tray, monkeypatch, size_bytes=30644236)
+    assert dialog._actions[0][0] == "دانلود"
+    assert dialog._actions[0][2] == "دانلود (۲۹.۲ مگابایت)"
+    assert "۲۹.۲ مگابایت" in dialog.buttons[0].text()
+
+
+def test_a_release_that_names_no_size_offers_the_bare_download_verb(tray, monkeypatch):
+    """0 is "the release did not say", never a zero-byte download."""
+    dialog = _capture_popup_dialog(tray, monkeypatch, size_bytes=0)
+    assert dialog._actions[0][0] == "دانلود"
+    assert dialog._actions[0][2] == "دانلود"
+    assert dialog.buttons[0].text() == "دانلود"
 
 
 def test_update_popup_is_tray_owned_not_parked_in_an_active_window(tray, monkeypatch):
@@ -620,10 +635,12 @@ def test_an_automatic_offer_waits_for_the_first_run_tutorial(tray, monkeypatch):
     monkeypatch.setattr(controller_module.ConfirmDialog, "exec_centered",
                         lambda *a, **k: execs.append(a) or 0)
 
-    tray._show_update_popup("9.9.9", "http://x", "")
+    tray._show_update_popup("9.9.9", "http://x", "", "", 30644236)
 
     assert execs == []
-    assert tray._deferred_update_offer == ("9.9.9", "http://x", "", "")
+    # The held offer must carry the size to the presentation it is parked for -
+    # otherwise the button loses the fact the user was told while waiting.
+    assert tray._deferred_update_offer == ("9.9.9", "http://x", "", "", 30644236)
     assert not tray._update_popup_pending  # the guard is released for the later run
 
 

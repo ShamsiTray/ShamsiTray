@@ -95,7 +95,7 @@ class ConfirmDialog(HoverDriverMixin, FramelessDragMixin, ConfirmCard, QDialog):
                  confirm_text: str = "تأیید", cancel_text: str = "انصراف",
                  danger: bool = True, width: int = 340,
                  glyph: Optional[str] = None,
-                 actions: Optional[List[Tuple[str, str]]] = None):
+                 actions: Optional[List[Tuple[str, ...]]] = None):
         """Build the themed ask as a frameless QDialog whose modality and
         stacking follow its parentage: a parentless (tray-owned) ask is
         ApplicationModal and topmost, because WindowModal without a parent
@@ -284,7 +284,7 @@ class ConfirmDialog(HoverDriverMixin, FramelessDragMixin, ConfirmCard, QDialog):
 
     @staticmethod
     def choose(parent, title: str, message: str, *,
-               actions: List[Tuple[str, str]], danger: bool = False,
+               actions: List[Tuple[str, ...]], danger: bool = False,
                detail: str = "", glyph: Optional[str] = None,
                width: int = 340,
                screen: Optional[QScreen] = None) -> Optional[str]:

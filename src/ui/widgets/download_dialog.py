@@ -35,7 +35,7 @@ from utils.ui_helpers import (FocusRingButton, FramelessDragMixin, HoverDriverMi
 _MB = 1024.0 * 1024.0
 
 
-def _mb_str(value: int) -> str:
+def megabyte_text(value: int) -> str:
     """Megabytes with one decimal, Persian digits ('۸.۳')."""
     return to_persian_digits(f"{value / _MB:.1f}")
 
@@ -317,12 +317,12 @@ class DownloadUpdateDialog(HoverDriverMixin, FramelessDragMixin, QDialog):
                 self.progress.setRange(0, 100)
             percent = max(0, min(100, received * 100 // total))
             self.progress.setValue(percent)
-            self.status_label.setText(f"{_mb_str(received)} از {_mb_str(total)} مگابایت")
+            self.status_label.setText(f"{megabyte_text(received)} از {megabyte_text(total)} مگابایت")
         else:
             # No Content-Length: setRange(0, 0) is Qt's busy indicator.
             if self.progress.maximum() != 0:
                 self.progress.setRange(0, 0)
-            self.status_label.setText(f"{_mb_str(max(received, 0))} مگابایت دریافت شد")
+            self.status_label.setText(f"{megabyte_text(max(received, 0))} مگابایت دریافت شد")
 
     def _cancel(self):
         # reject() emits `canceled` before closing, so the button and Esc

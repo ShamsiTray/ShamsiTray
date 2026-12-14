@@ -336,6 +336,20 @@ def digest_hex(digest_field: str) -> Optional[str]:
     return value.lower() if algorithm.lower() == 'sha256' else None
 
 
+def asset_size_bytes(asset: dict) -> int:
+    """The release asset's own byte size, or 0 when it did not name one.
+
+    0 means "unknown", never a zero-byte download: the offer words it by saying
+    nothing extra, so a missing or malformed field must not reach the card as a
+    size. bools are refused here for the same reason they are refused in any
+    length - True is not a byte count.
+    """
+    value = asset.get('size')
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return value if value > 0 else 0
+
+
 def is_valid_sha256(value: Optional[str]) -> bool:
     """True when ``value`` is a well-formed 64-char hex sha256 digest.
 
@@ -728,7 +742,7 @@ class UpdateCache:
 
 
 class UpdateChecker(QObject):
-    app_update_available = Signal(str, str, str, str)  # version, asset_url, sha256_hex, notes
+    app_update_available = Signal(str, str, str, str, int)  # version, asset_url, sha256_hex, notes, size_bytes
     holidays_updated = Signal()
     no_updates = Signal()  # app current AND holidays current: nothing changed, nothing failed
     check_failed = Signal(str)
@@ -748,7 +762,7 @@ class UpdateChecker(QObject):
         self._manager = QNetworkAccessManager(self)
         self._pending = 0
         self._round_kind = "full"  # "full" = app + holidays, "holidays" = quiet refresh
-        self._app_found: Optional[Tuple[str, str, str, str]] = None
+        self._app_found: Optional[Tuple[str, str, str, str, int]] = None
         self._app_failed = False
         self._app_unavailable = False
         self._app_limited = False
@@ -1133,7 +1147,8 @@ class UpdateChecker(QObject):
                 return
             version = tag.lstrip('vV ')
             notes = release_notes_excerpt(payload.get('body', ''))
-            self._app_found = (version, download_url, sha256, notes)
+            self._app_found = (version, download_url, sha256, notes,
+                               asset_size_bytes(asset))
             logger.info(f"App update available: {version}")
         except Exception as e:
             # An unreadable body is GitHub answering with something unusable -

@@ -128,9 +128,9 @@ def test_the_update_badge_takes_the_accent_and_ignore_stays_the_only_red(tray, m
     badge = dialog.icon_badge.styleSheet()
     assert palette["ACCENT_COLOR"] in badge
     assert palette["HOLIDAY_COLOR"] not in badge
-    kinds = [kind for _text, kind in dialog._actions]
+    kinds = [kind for _text, kind, _display in dialog._actions]
     assert kinds.count("danger") == 1
-    assert dialog._actions[1] == ("نادیده گرفتن", "danger")
+    assert dialog._actions[1] == ("نادیده گرفتن", "danger", "نادیده گرفتن")
 
 
 # --- the ghost choice must say what it does -------------------------------------
@@ -140,7 +140,7 @@ def test_the_ghost_choice_says_what_it_does(tray, monkeypatch):
     """«بعداً یادآوری کن» promised a reminder the round never schedules; the
     stamp means «ask again tomorrow»."""
     dialog = _capture_update_popup(tray, monkeypatch)
-    assert dialog._actions[2] == ("فردا دوباره بپرس", "ghost")
+    assert dialog._actions[2] == ("فردا دوباره بپرس", "ghost", "فردا دوباره بپرس")
 
 
 # --- one notice per fact ---------------------------------------------------------

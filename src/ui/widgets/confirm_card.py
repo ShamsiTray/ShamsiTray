@@ -136,7 +136,7 @@ class ConfirmCard:
                  confirm_text: str = "تأیید", cancel_text: str = "انصراف",
                  danger: bool = True, width: int = 340,
                  glyph: Optional[str] = None,
-                 actions: Optional[List[Tuple[str, str]]] = None):
+                 actions: Optional[List[Tuple[str, ...]]] = None):
         super().__init__(parent)
         # Shared by both hosts: without it the rounded card paints square
         # corners, which is invisible on a dialog's own surface but shows
@@ -144,10 +144,8 @@ class ConfirmCard:
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         self._danger = danger
-        self._actions = actions if actions else [
-            (confirm_text, "danger" if danger else "accent"),
-            (cancel_text, "ghost"),
-        ]
+        self._actions = self._normalize_actions(
+            actions, confirm_text, cancel_text, danger)
         self.buttons: List[QPushButton] = []
         self._event_preview_scroll = None
         # Set when the detail box is a scrolling one (see _fit_detail_scroll):
@@ -241,15 +239,16 @@ class ConfirmCard:
         # between its neighbours instead of carrying 14px of air below it.
         button_row = QHBoxLayout()
         button_row.setSpacing(10)
-        for text, kind in self._actions:
+        for text, kind, display in self._actions:
             # The caption is painted in a display form and ANSWERED in its own
             # wording: a styled button lays a mixed caption out left to right
             # whatever the app's direction is (see display_text.rtl_base_text),
             # so the paragraph base has to ride the string - while `choice` and
-            # the accessible name stay the words the caller passed, which is
-            # what every `choice == "…"` branch compares against.
-            button = FocusRingButton(rtl_base_text(text))
-            button.setAccessibleName(text)
+            # the handler keep the words the caller passed, which is what every
+            # `choice == "…"` branch compares against. A third element says the
+            # caption differently to the reader without changing the answer.
+            button = FocusRingButton(rtl_base_text(display))
+            button.setAccessibleName(display)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.clicked.connect(self._make_choice_handler(button, kind, text))
             # Equal-width buttons; RTL puts the first add on the right, keeping
@@ -592,7 +591,7 @@ class ConfirmCard:
             self.icon_badge.setText(glyph)
         caption = button_text if button_text is not None else self._actions[0][0]
         kind = "danger" if danger else "accent"
-        self._actions[0] = (caption, kind)
+        self._actions[0] = (caption, kind, caption)
         self.buttons[0].setText(rtl_base_text(caption))
         self.buttons[0].setAccessibleName(caption)
         self.set_message(message)
@@ -605,6 +604,27 @@ class ConfirmCard:
         # width re-raised, adjustSize would take its hint from pins measured
         # at the old width.
         self._refit()
+
+    def _normalize_actions(self, actions, confirm_text: str, cancel_text: str,
+                           danger: bool) -> List[Tuple[str, str, str]]:
+        """Every action as ``(caption, kind, display)``.
+
+        ``caption`` is the answer (what ``choice`` records), ``display`` is what
+        the button paints and names itself - the default two-button pair spells
+        the same words three times. A caller that has something extra to say
+        about the click («دانلود (۲۹.۲ مگابایت)») supplies it as a third
+        element, so the sentence never becomes the value a branch compares.
+        """
+        raw = actions if actions else [
+            (confirm_text, "danger" if danger else "accent"),
+            (cancel_text, "ghost"),
+        ]
+        normalized = []
+        for action in raw:
+            caption, kind = action[0], action[1]
+            display = action[2] if len(action) > 2 else caption
+            normalized.append((caption, kind, display))
+        return normalized
 
     def _minimum_width_for_buttons(self) -> int:
         """Dialog width at which no button caption ever clips.
@@ -620,8 +640,8 @@ class ConfirmCard:
         metrics = QFontMetrics(font)
         margins = self.layout().contentsMargins()
         total = margins.left() + margins.right()
-        for i, (text, _kind) in enumerate(self._actions):
-            total += metrics.horizontalAdvance(text) + 38  # 2x18 padding + 2 border
+        for i, (_text, _kind, display) in enumerate(self._actions):
+            total += metrics.horizontalAdvance(display) + 38  # 2x18 padding + 2 border
             if i:
                 total += 10  # button_row spacing
         return int(total * 1.1)
@@ -662,7 +682,7 @@ class ConfirmCard:
         self._render_detail()
         self._style_detail_label()
         self._style_detail_scroll()
-        for button, (_text, kind) in zip(self.buttons, self._actions):
+        for button, (_text, kind, _display) in zip(self.buttons, self._actions):
             button.setStyleSheet(BUTTON_KINDS[kind](palette))
         self.update()
 
