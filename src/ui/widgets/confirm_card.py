@@ -26,10 +26,11 @@ Design notes for the card's message and detail lines:
   sentence that explains what is about to happen and must never read as
   de-emphasised grey; only secondary metadata stays muted.
 - The optional ``detail`` text is shown in its own rounded quote box,
-  separating "what happens" from "to what". Its text reads from the surface's
-  reading edge; ``detail_ltr`` renders the box as an English (left-to-right)
-  block instead - the release notes' own direction - with its scroll rail on
-  the right.
+  separating "what happens" from "to what". Its lines centre on the card's own
+  axis, with the first line on the box's top padding; ``detail_ltr`` renders
+  the box as an English (left-to-right) block instead - the release notes' own
+  direction - which keeps its own reading edge with its scroll rail on the
+  right.
 - The card is draggable on the dialog host only, from its blank surfaces, with
   the same screen clamping the frameless windows use.
 - The width argument is a floor, not a law: the card grows wide enough that the
@@ -203,26 +204,28 @@ class ConfirmCard:
         self._detail_rich = bool(detail_rich) and bool(detail)
         if self._detail_rich:
             self.detail_label.setTextFormat(Qt.TextFormat.RichText)
-        # Reading matter: the text starts at the reading edge and its first
-        # line sits on the box's top padding. Centering it (which Qt reads as
-        # vertical centering too) floated a pinned label's text into the middle
-        # of its box, leaving a dead band above the first line and below the
-        # last. ``AlignAbsolute`` is what actually pins that edge: Qt mirrors
-        # a bare AlignLeft/AlignRight through the widget's direction, so an
-        # AlignRight label inside the RTL card aligned its text at the LEFT
-        # edge - the whole card read as if it were laid out LTR.
+        # Reading matter: the first line sits on the box's top padding. The
+        # horizontal half is the card's own axis - the badge, title, question
+        # and buttons all centre, so a one-word event parked flush against one
+        # edge of its box read as a layout bug. ``AlignHCenter`` centres the
+        # line without the vertical half Qt folds into plain ``AlignCenter``,
+        # which floated a pinned label's text into the middle of its box and
+        # left a dead band above the first line and below the last.
         self._detail_ltr = bool(detail_ltr)
         if self._detail_ltr:
             # Release notes are published in English: their own reading
             # direction, so the sentences and their bullets keep their order
-            # and the rail rides the right-hand edge (see below).
+            # and the rail rides the right-hand edge (see below). An edge,
+            # unlike a centre, is what Qt mirrors through the widget's
+            # direction - so the pin carries ``AlignAbsolute``: a bare
+            # AlignLeft inside the RTL card put the block on the RIGHT edge
+            # and the whole card read as if it were laid out LTR.
             self.detail_label.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
             self.detail_label.setAlignment(Qt.AlignmentFlag.AlignLeft
                                            | Qt.AlignmentFlag.AlignAbsolute
                                            | Qt.AlignmentFlag.AlignTop)
         else:
-            self.detail_label.setAlignment(Qt.AlignmentFlag.AlignRight
-                                           | Qt.AlignmentFlag.AlignAbsolute
+            self.detail_label.setAlignment(Qt.AlignmentFlag.AlignHCenter
                                            | Qt.AlignmentFlag.AlignTop)
         main_layout.addWidget(self.detail_label)
         self.detail_label.setVisible(bool(detail))
