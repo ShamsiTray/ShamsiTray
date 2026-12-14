@@ -68,6 +68,7 @@ from core.update_checker import (
     HOLIDAYS_STATE_FAILED,
     HOLIDAYS_STATE_UPDATED,
     RELEASE_NOTES_VIEW_LINES,
+    UpdateCache,
     UpdateChecker,
     file_sha256,
     should_notify,
@@ -106,6 +107,23 @@ AUTO_CHECK_MAX_RETRIES = 3
 # what makes the gate REACHED again: a one-shot timer fires once per session, so
 # a machine that sleeps instead of rebooting would never check again after launch.
 AUTO_CHECK_REARM_INTERVAL_MS = 60 * 60 * 1000
+
+# QTimer takes a 32-bit millisecond interval. A stored GitHub pause is normally
+# minutes away, but it comes out of a settings file: a corrupt or absurd stamp
+# must cap the wait, not raise out of a timer arm.
+MAX_TIMER_INTERVAL_MS = 2_147_483_647
+
+
+def pause_retry_delay_ms(wait_s: int) -> int:
+    """How long to wait before re-asking GitHub after it named a reset.
+
+    The reset IS the delay: retrying sooner is what turns a pause into a ban,
+    and the session's hourly horizon is no reason to sit on a shorter one. The
+    cap is only QTimer's integer range - a longer wait is re-asked by the
+    hourly re-arm anyway, which is refused without a request.
+    """
+    return min(max(AUTO_CHECK_RETRY_DELAY_MS, int(wait_s) * 1000),
+               MAX_TIMER_INTERVAL_MS)
 
 # The session's first automatic check. Armed as the tray's own single-shot (a
 # child timer, never a static QTimer.singleShot): the boot grace exists so the
@@ -691,7 +709,12 @@ class SystemTrayIcon(QSystemTrayIcon):
                 logger.info(f"Debug holiday data version override active: {data_version}")
             except ValueError:
                 logger.warning(f"Ignoring invalid {DEBUG_DATA_VERSION_ENV}={debug_version!r}.")
-        self.update_checker = UpdateChecker(current_data_version=data_version, parent=self)
+        self.update_checker = UpdateChecker(
+            current_data_version=data_version, parent=self,
+            # GitHub's pause and the release answer outlive this process: a
+            # boot inside a stored pause must not ask again, and a stored ETag
+            # lets the first check re-read the same answer for free.
+            cache=UpdateCache(self.settings))
         self.update_checker.app_update_available.connect(self._on_app_update_available)
         self.update_checker.holidays_updated.connect(self._on_holidays_updated)
         self.update_checker.no_updates.connect(self._on_no_updates)
@@ -763,6 +786,14 @@ class SystemTrayIcon(QSystemTrayIcon):
             logger.info("Update check not started: GitHub asked for a %ss pause.", wait_s)
             if manual:
                 self._notify_update_limited(wait_s)
+            else:
+                # The pause outlived a restart, and this boot's own check is
+                # the one that found it. Without a retry the next ask would be
+                # the hourly re-arm (or the 24h gate); the reset is the first
+                # moment a round can actually succeed.
+                self._defer("_auto_check_retry_timer",
+                            pause_retry_delay_ms(wait_s),
+                            self._auto_check_updates)
             return
         if manual:
             # A manual press during a running round marks that round as manual,
@@ -796,13 +827,11 @@ class SystemTrayIcon(QSystemTrayIcon):
         self._auto_check_retries += 1
         delay_ms = AUTO_CHECK_RETRY_DELAY_MS
         if self.update_checker.is_rate_limited():
-            # Retrying a refusal sooner than the server allows is what escalates
-            # a rate limit into a ban. The wait the reset names IS the retry
-            # delay (within the session's own bounds), so the round resumes the
+            # The wait the reset names IS the retry delay: asking sooner is what
+            # escalates a rate limit into a ban, and the round resumes the
             # moment it can actually succeed.
-            wait_ms = self.update_checker.limit_wait_seconds() * 1000
-            delay_ms = max(AUTO_CHECK_RETRY_DELAY_MS,
-                           min(wait_ms, AUTO_CHECK_REARM_INTERVAL_MS))
+            delay_ms = pause_retry_delay_ms(
+                self.update_checker.limit_wait_seconds())
         logger.warning(
             f"Automatic update check failed; retry "
             f"{self._auto_check_retries}/{AUTO_CHECK_MAX_RETRIES} in "

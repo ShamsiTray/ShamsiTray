@@ -185,6 +185,15 @@ class Config:
     UPDATE_CHECK_ENABLED_SETTING_KEY = "Updates/CheckEnabled"
     LAST_UPDATE_CHECK_SETTING_KEY = "Updates/LastCheckMs"
     IGNORED_UPDATE_VERSION_SETTING_KEY = "Updates/IgnoredVersion"
+    # Three facts that must outlive a restart. GitHub's pause is the one that
+    # bit: a refusal held only in memory let the next boot ask again inside it,
+    # which is the shape that escalates a pause into a ban. The ETag and the
+    # release answer it names are the other half of staying inside the hourly
+    # allowance - a conditional request that answers 304 costs nothing, and a
+    # 304 carries no body, so the answer has to be stored beside the ETag.
+    UPDATE_RATE_LIMIT_SETTING_KEY = "Updates/RateLimitUntil"
+    UPDATE_RELEASE_ETAG_SETTING_KEY = "Updates/ReleaseETag"
+    UPDATE_RELEASE_ANSWER_SETTING_KEY = "Updates/ReleaseAnswer"
     # The setup file an installed copy downloaded and the version it installs:
     # the first boot already running that version is the install's proof, and
     # deletes the file. Written before the run ask, so a declined-then-run-later

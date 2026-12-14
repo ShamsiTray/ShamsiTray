@@ -367,6 +367,8 @@ def test_update_popup_dismissed_does_nothing(tray, monkeypatch):
     assert tray.settings.value(APP_CONFIG.IGNORED_UPDATE_VERSION_SETTING_KEY) is None
 
 
+
+
 def test_update_popup_keeps_a_reference_while_it_runs(tray, monkeypatch):
     """The reference is what lets a manual arrival RAISE the open popup instead
     of dropping the result silently; it is cleared in the finally block."""
@@ -1260,9 +1262,10 @@ def test_a_limited_round_backs_off_to_the_servers_own_reset(tray, monkeypatch):
     assert tray._auto_check_retry_timer.interval() == 20 * 60 * 1000
 
 
-def test_a_long_pause_is_clamped_to_the_sessions_own_horizon(tray, monkeypatch):
-    """A reset an hour and a half away is real, but a session should not sit on
-    it that long: the wait is clamped to the hourly re-arm."""
+def test_a_long_pause_is_retried_at_the_reset_not_the_sessions_horizon(tray, monkeypatch):
+    """The session's hourly re-arm is not a reason to sit on a shorter wait: the
+    retry goes to the server's own reset, because asking inside the pause is
+    what escalates it (and a refused retry costs no request)."""
     tray._manual_update_check = False
     tray._auto_check_retries = 0
     monkeypatch.setattr(tray.update_checker, "is_rate_limited", lambda: True)
@@ -1270,7 +1273,46 @@ def test_a_long_pause_is_clamped_to_the_sessions_own_horizon(tray, monkeypatch):
     tray._on_round_finished(controller_module.APP_STATE_LIMITED,
                             controller_module.HOLIDAYS_STATE_CURRENT)
     tray._on_check_concluded(True)
-    assert tray._auto_check_retry_timer.interval() == controller_module.AUTO_CHECK_REARM_INTERVAL_MS
+    assert tray._auto_check_retry_timer.interval() == 5400 * 1000
+
+
+def test_an_absurd_stored_pause_caps_the_timer_instead_of_raising(tray, monkeypatch):
+    """The wait comes out of a settings file; QTimer takes a 32-bit interval, so
+    a corrupt stamp caps it rather than raising out of a timer arm."""
+    tray._manual_update_check = False
+    tray._auto_check_retries = 0
+    monkeypatch.setattr(tray.update_checker, "is_rate_limited", lambda: True)
+    monkeypatch.setattr(tray.update_checker, "limit_wait_seconds",
+                        lambda: 2 ** 40)
+    tray._on_round_finished(controller_module.APP_STATE_LIMITED,
+                            controller_module.HOLIDAYS_STATE_CURRENT)
+    tray._on_check_concluded(True)
+    assert tray._auto_check_retry_timer.interval() == controller_module.MAX_TIMER_INTERVAL_MS
+
+
+def test_a_boot_inside_a_stored_pause_retries_at_the_reset(tray, monkeypatch):
+    """A boot that finds GitHub's pause still running must not wait for the
+    hourly re-arm: the reset is the first moment a round can succeed, and the
+    refused retry before then costs no request."""
+    monkeypatch.setattr(tray.update_checker, "is_rate_limited", lambda: True)
+    monkeypatch.setattr(tray.update_checker, "limit_wait_seconds", lambda: 900)
+    tray._auto_check_retries = 0
+    notified = _notify_recorder(monkeypatch)
+
+    tray._check_for_updates(manual=False)
+
+    assert tray._auto_check_retry_timer.interval() == 900 * 1000
+    assert tray._auto_check_retries == 0     # no round ran, so nothing failed
+    assert notified == []
+
+
+def test_the_trays_checker_stores_its_pause_in_the_settings(tray):
+    """The wiring, not the cache's own logic: the checker the tray builds must
+    be the cached one, or a restart forgets the pause GitHub asked for."""
+    cache = tray.update_checker._cache
+    assert cache is not None
+    cache.save_pause(datetime.datetime.now() + datetime.timedelta(seconds=300))
+    assert tray.settings.value(APP_CONFIG.UPDATE_RATE_LIMIT_SETTING_KEY, "")
 
 
 def test_automatic_round_is_silent_whatever_happens(tray, monkeypatch):
