@@ -90,9 +90,10 @@ jobs:
           $version = $tag.TrimStart('v', 'V')
           $body = ''
           # CHANGELOG.md at the tag is the release's own notes: the section
-          # whose heading names this version. This job checks nothing out, so
-          # the file is read through the contents API; a missing file or an
-          # empty section falls back to GitHub's generated commit/contributor
+          # whose heading names this version, or the «Unreleased» section when
+          # the version heading has not been added yet. This job checks nothing
+          # out, so the file is read through the contents API; a missing file or
+          # an empty section falls back to GitHub's generated commit/contributor
           # notes (the "What's Changed" list and full-changelog link).
           try {
             $raw = gh api "repos/$env:GITHUB_REPOSITORY/contents/CHANGELOG.md?ref=$tag" 2>$null
@@ -104,6 +105,9 @@ jobs:
                 $text = $text -replace "`r`n", "`n"
                 $pattern = "(?ms)^##\s*\[?v?$([regex]::Escape($version))\]?(?=\s|$)[^\n]*\n(.*?)(?=^##\s|^\[[^\]]+\]:\s|\z)"
                 $match = [regex]::Match($text, $pattern)
+                if (-not $match.Success) {
+                  $match = [regex]::Match($text, "(?ms)^##\s*\[?Unreleased\]?[^\n]*\n(.*?)(?=^##\s|^\[[^\]]+\]:\s|\z)")
+                }
                 if ($match.Success) {
                   $section = ($match.Groups[1].Value -replace '(?s)<!--.*?-->', '').Trim()
                   if ($section) { $body = $section }
