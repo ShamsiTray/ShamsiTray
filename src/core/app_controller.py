@@ -2537,9 +2537,12 @@ class SystemTrayIcon(QSystemTrayIcon):
         return self.calendar_widget.consume_outside_click_dismissal()
 
     def show_calendar(self):
-        # Stay on the month the user was browsing; the calendar snaps back to today
-        # automatically on day changes (midnight timer / system time change).
-        self.calendar_widget.fill_calendar_grid()
+        # Every open starts on today. The month a previous open was browsing is
+        # not a preference: the popup is a flyout that a stray click elsewhere
+        # closes, so reopening where the user left off looks like the calendar
+        # opened on the wrong month. Deliberate browsing keeps its own tools
+        # («امروز», go-to-date, the month arrows).
+        self.calendar_widget.go_to_today()
         self.calendar_widget.update_styles()
 
         # Position on the monitor that actually hosts the tray icon (not blindly
