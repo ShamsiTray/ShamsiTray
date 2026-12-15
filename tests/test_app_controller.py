@@ -682,6 +682,7 @@ def test_download_update_wires_dialog_and_installer(tray, monkeypatch):
     basename) - a reused copy is the file the release shipped, never a
     renamed stand-in."""
     canceled_slots = []
+    hide_slots = []
 
     class FakeDialog:
         def __init__(self, version, parent=None, screen=None):
@@ -695,6 +696,8 @@ def test_download_update_wires_dialog_and_installer(tray, monkeypatch):
             self.geometry_calls = []
             self.canceled = type("Signal", (), {
                 "connect": staticmethod(lambda slot: canceled_slots.append(slot))})()
+            self.hide_requested = type("Signal", (), {
+                "connect": staticmethod(lambda slot: hide_slots.append(slot))})()
 
         def adjustSize(self):
             self.geometry_calls.append("adjustSize")
@@ -747,6 +750,9 @@ def test_download_update_wires_dialog_and_installer(tray, monkeypatch):
         "http://x/ShamsiTraySetup-1.4.1.exe")
     assert dest.parent != APP_CONFIG.USER_DATA_DIR
     assert canceled_slots == [tray.update_checker.cancel_download]
+    # A collapse is a different act from a cancel: Esc and «ادامه در پسزمینه»
+    # hide the card, they never abort the transfer behind it.
+    assert hide_slots == [tray._collapse_download_dialog]
     # size-truth first: adjustSize, then centered on the tray's screen, shown last.
     assert tray._download_dialog.geometry_calls == ["adjustSize", "move", "show"]
     assert tray._download_dialog.last_move == (fake_geo.center().x() - 340 // 2,
@@ -774,6 +780,147 @@ def test_download_progress_forwards_to_dialog(tray):
     tray._download_dialog = FakeDialog()
     tray._on_download_progress(25, 100)
     assert tray._download_dialog.updates == [(25, 100)]
+
+
+# --- collapsing a running download into the tray corner ----------------------------
+
+
+def _start_a_running_download(tray, monkeypatch, geometry=QRect(0, 0, 1920, 1040)):
+    """Wire the real card the way a tray flow does, with no network behind it."""
+    fake_screen = _FakeScreen(geometry)
+    monkeypatch.setattr(tray, "_tray_screen", lambda: fake_screen)
+    monkeypatch.setattr(tray.update_checker, "download_update", lambda *a: True)
+    tray._download_update("1.4.1", "http://x/ShamsiTraySetup-1.4.1.exe", "sha")
+    return tray._download_dialog, fake_screen
+
+
+def test_esc_collapses_a_running_download_into_the_tray_corner(tray, monkeypatch):
+    """Esc gets the card out of the way without killing the transfer.
+
+    The card is hidden, a compact bubble appears at the work area's
+    bottom-right, and the bubble already says how far the transfer got - the
+    collapse lands mid-download, not at zero.
+    """
+    dialog, screen = _start_a_running_download(tray, monkeypatch)
+    work = screen.availableGeometry()
+    tray._on_download_progress(30, 100)
+
+    QTest.keyClick(dialog, Qt.Key.Key_Escape)
+
+    assert not dialog.isVisible()
+    assert tray._download_dialog is dialog  # hidden, not closed
+    bubble = tray._download_bubble
+    assert bubble is not None and bubble.isVisible()
+    assert bubble.percent_label.text() == "۳۰٪"
+    assert bubble.size_label.text().endswith("مگابایت")
+    # The tray's own corner of that screen, with the card's air from the edge.
+    assert bubble.x() == work.right() - bubble.width() - \
+        controller_module.DOWNLOAD_BUBBLE_EDGE_GAP_PX
+    assert bubble.y() == work.bottom() - bubble.height() - \
+        controller_module.DOWNLOAD_BUBBLE_EDGE_GAP_PX
+    tray._close_download_dialog()
+
+
+def test_the_collapse_button_is_the_same_collapse(tray, monkeypatch):
+    """«ادامه در پسزمینه» is the visible half of the Esc path."""
+    dialog, _screen = _start_a_running_download(tray, monkeypatch)
+    tray._on_download_progress(10, 100)
+
+    dialog.hide_button.click()
+
+    assert not dialog.isVisible()
+    assert tray._download_bubble is not None and tray._download_bubble.isVisible()
+    tray._close_download_dialog()
+
+
+def test_the_bubble_is_the_way_back_to_the_card(tray, monkeypatch):
+    """A click on the bubble restores the card with its progress intact."""
+    dialog, _screen = _start_a_running_download(tray, monkeypatch)
+    tray._on_download_progress(45, 100)
+    QTest.keyClick(dialog, Qt.Key.Key_Escape)
+
+    tray._download_bubble.clicked.emit()
+
+    assert dialog.isVisible()
+    assert not tray._download_bubble.isVisible()
+    # The card kept streaming while collapsed: it still shows where it got to.
+    assert dialog.progress.value() == 45
+    tray._close_download_dialog()
+
+
+def test_a_collapsed_download_still_shows_its_progress(tray, monkeypatch):
+    """The bubble is not a static badge: it follows the transfer."""
+    dialog, _screen = _start_a_running_download(tray, monkeypatch)
+    tray._on_download_progress(0, 100)
+    QTest.keyClick(dialog, Qt.Key.Key_Escape)
+    bubble = tray._download_bubble
+    assert bubble.percent_label.text() == "۰٪"
+
+    tray._on_download_progress(62, 100)
+
+    assert bubble.percent_label.text() == "۶۲٪"
+    tray._close_download_dialog()
+
+
+def test_completion_closes_the_bubble_and_goes_straight_to_the_apply_ask(
+        tray, monkeypatch):
+    """A transfer that finishes while collapsed owes the user the ask, not a
+    stray bubble over a download that is already over."""
+    asked = []
+    monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
+                        staticmethod(lambda *a, **k: asked.append(a) or False))
+    dialog, _screen = _start_a_running_download(tray, monkeypatch)
+    QTest.keyClick(dialog, Qt.Key.Key_Escape)
+
+    tray._on_update_downloaded(r"C:\Temp\ShamsiTraySetup-1.4.1.exe", "1.4.1")
+
+    assert tray._download_bubble is None
+    assert not dialog.isVisible()
+    assert len(asked) == 1
+
+
+def test_a_failure_closes_the_bubble_before_its_retry_notice(tray, monkeypatch):
+    """The failure path offers the three-way retry card; a bubble left behind
+    would point at a card that is already gone."""
+    monkeypatch.setattr(controller_module.ConfirmDialog, "choose",
+                        staticmethod(lambda *a, **k: "باشه"))
+    dialog, _screen = _start_a_running_download(tray, monkeypatch)
+    QTest.keyClick(dialog, Qt.Key.Key_Escape)
+
+    tray._on_download_failed("timeout")
+
+    assert tray._download_bubble is None
+    assert not dialog.isVisible()
+    assert tray._download_dialog is None
+
+
+def test_a_collapse_with_no_screen_keeps_the_card_up(tray, monkeypatch):
+    """Never hide the card without the bubble: a download the user cannot see
+    is a download they cannot stop."""
+    dialog, _screen = _start_a_running_download(tray, monkeypatch)
+    monkeypatch.setattr(tray, "_tray_screen", lambda: None)
+
+    tray._collapse_download_dialog()
+
+    assert dialog.isVisible()
+    assert tray._download_bubble is None
+    tray._close_download_dialog()
+
+
+def test_a_second_collapse_is_a_no_op(tray, monkeypatch):
+    """A collapse on an already-collapsed download must not disturb the
+    bubble it left (or the transfer behind it)."""
+    dialog, _screen = _start_a_running_download(tray, monkeypatch)
+    tray._on_download_progress(70, 100)
+    QTest.keyClick(dialog, Qt.Key.Key_Escape)
+    bubble = tray._download_bubble
+
+    tray._collapse_download_dialog()
+
+    assert not dialog.isVisible()
+    assert tray._download_bubble is bubble and bubble.isVisible()
+    assert bubble.percent_label.text() == "۷۰٪"
+    tray._close_download_dialog()
 
 
 def test_update_downloaded_runs_installer_on_confirm(tray, monkeypatch):
@@ -3880,6 +4027,8 @@ def test_download_update_rejected_request_closes_dialog(tray, monkeypatch):
             self.pos = None
             self.canceled = type("Signal", (), {
                 "connect": staticmethod(lambda slot: canceled_slots.append(slot))})()
+            self.hide_requested = type("Signal", (), {
+                "connect": staticmethod(lambda slot: None)})()
 
         def adjustSize(self):
             pass

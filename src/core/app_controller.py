@@ -52,7 +52,8 @@ from ui.widgets.reminder_card import ReminderCard
 from ui.widgets.tray_menu import build_tray_menu
 from ui.widgets.menu_widgets import restyle_open_menus
 from ui.widgets.confirm_dialog import ConfirmDialog, pin_dialog_wrappers
-from ui.widgets.download_dialog import DownloadUpdateDialog, megabyte_text
+from ui.widgets.download_dialog import (DownloadProgressBubble,
+                                        DownloadUpdateDialog, megabyte_text)
 from core.update_checker import (
     APP_STATE_CURRENT,
     APP_STATE_FAILED,
@@ -143,6 +144,11 @@ UPDATE_CHECK_NOTICE_KEY = "update-check"
 # A refused portable apply re-words the notice already on screen rather than
 # stacking another window.
 PORTABLE_APPLY_NOTICE_KEY = "portable-apply"
+
+# The collapsed download's bubble keeps this much air from the work area's
+# bottom-right corner - the tray's own corner, where the icon it collapsed
+# from sits.
+DOWNLOAD_BUBBLE_EDGE_GAP_PX = 12
 
 # Windows broadcasts WM_TIMECHANGE to every top-level window, and the time
 # service can emit a burst of them while re-syncing. Coalescing them makes a
@@ -384,6 +390,13 @@ class SystemTrayIcon(QSystemTrayIcon):
         self._menu_deferral = None
         self._menu_deferral_payload = None
 
+        # A collapsed download's tray-corner bubble, and the last progress the
+        # controller saw: the bubble is created on the first collapse, so it
+        # has to be seeded from what the card already showed. Declared before
+        # the first _apply_theme() pass, which reaches an open bubble.
+        self._download_bubble = None
+        self._download_progress = (0, 0)
+
         self._load_settings()
         self._validate_and_apply_startup_setting()
         self._apply_theme()
@@ -490,6 +503,8 @@ class SystemTrayIcon(QSystemTrayIcon):
                 window.update_styles()
         if self.reminder_card is not None:
             self.reminder_card.update_styles()
+        if self._download_bubble is not None and self._download_bubble.isVisible():
+            self._download_bubble.update_styles()
         for dialog in QApplication.topLevelWidgets():
             if isinstance(dialog, (ConfirmDialog, DownloadUpdateDialog)) and dialog.isVisible():
                 dialog.update_styles()
@@ -1120,7 +1135,12 @@ class SystemTrayIcon(QSystemTrayIcon):
         dialog.adjustSize()
         center_on_screen(dialog, screen)
         dialog.canceled.connect(self.update_checker.cancel_download)
+        dialog.hide_requested.connect(self._collapse_download_dialog)
         self._download_dialog = dialog
+        self._download_progress = (0, 0)
+        # No bubble may outlive the transfer it described: a fresh card owns
+        # the corner now, and a leftover pill would point at the old one.
+        self._hide_download_bubble()
         dialog.show()
         logger.info(f"Downloading update {version} to {destination}")
         if not self.update_checker.download_update(asset_url, destination, sha256, version):
@@ -1131,22 +1151,109 @@ class SystemTrayIcon(QSystemTrayIcon):
             self._close_download_dialog()
 
     def _on_download_progress(self, received: int, total: int):
+        self._download_progress = (received, total)
         if self._download_dialog is not None:
             self._download_dialog.set_progress(received, total)
+        if self._download_bubble is not None and self._download_bubble.isVisible():
+            self._download_bubble.set_progress(received, total)
+            # The progress tick is the bubble's cheapest screen-change check:
+            # a taskbar or monitor move would otherwise leave the one way back
+            # to the card parked on a work area that no longer exists.
+            self._position_download_bubble()
+
+    def _collapse_download_dialog(self):
+        """Move the running download out of the way, leaving its bubble.
+
+        The card is hidden, not closed: the transfer keeps streaming and the
+        bubble in the tray corner is the way back to «لغو». A collapse with no
+        card on screen is a no-op (a second Esc while collapsed has nothing to
+        hide), and a collapse that cannot place the bubble is refused outright
+        - a hidden card with no bubble would be a download the user can no
+        longer see, let alone stop.
+        """
+        dialog = self._download_dialog
+        if dialog is None or not dialog.isVisible():
+            return
+        if not self._show_download_bubble():
+            return
+        dialog.hide()
+
+    def _show_download_bubble(self) -> bool:
+        """Park the collapsed download's bubble at the tray screen's corner.
+
+        Returns whether the bubble is up; the caller hides the card only when
+        it is."""
+        screen = self._tray_screen()
+        if screen is None:
+            logger.error("No screen available; leaving the download card on screen.")
+            return False
+        bubble = self._download_bubble
+        if bubble is None:
+            bubble = DownloadProgressBubble()
+            bubble.clicked.connect(self._restore_download_dialog)
+            self._download_bubble = bubble
+        bubble.set_progress(*self._download_progress)
+        self._position_download_bubble()
+        bubble.show()
+        bubble.raise_()
+        return True
+
+    def _position_download_bubble(self) -> None:
+        """Anchor the bubble at the tray screen's bottom-right corner.
+
+        Bottom-right is where Windows itself puts notifications and where the
+        tray icon the download collapsed from sits. The clamps keep the pill
+        inside the work area on all four edges - never assuming a bottom
+        taskbar - so a small or unusual desktop cannot park it off-screen,
+        where the only way back to the card would be invisible."""
+        bubble = self._download_bubble
+        if bubble is None:
+            return
+        screen = self._tray_screen()
+        if screen is None:
+            logger.error("No screen available; leaving the download bubble unpositioned.")
+            return
+        work = screen.availableGeometry()
+        x = max(work.left(), work.right() - bubble.width() - DOWNLOAD_BUBBLE_EDGE_GAP_PX)
+        x = min(x, work.right() - bubble.width())
+        y = max(work.top(), work.bottom() - bubble.height() - DOWNLOAD_BUBBLE_EDGE_GAP_PX)
+        y = min(y, work.bottom() - bubble.height())
+        bubble.move(int(x), int(y))
+
+    def _restore_download_dialog(self):
+        """Bring the collapsed download back: the bubble's whole job."""
+        if self._download_bubble is not None:
+            self._download_bubble.hide()
+        dialog = self._download_dialog
+        if dialog is None:
+            return
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def _close_download_dialog(self):
+        self._hide_download_bubble()
+        self._download_progress = (0, 0)
         if self._download_dialog is not None:
             dialog = self._download_dialog
             self._download_dialog = None  # clear first: close() re-enters reject paths
             # dismiss() skips the overridden reject(), so closing after a SUCCESS
-            # or a failure does not re-emit `canceled` (Qt's default
-            # closeEvent -> reject() chain would have fired it every time).
+            # or a failure neither re-emits `canceled` nor asks for a bubble.
             dialog.dismiss()
             # Every end of the card (success, failure, user cancel) funnels
             # here, so its native widgets are released at the next event-loop
             # turn - the pinned wrapper stays behind as the inert shell
             # pin_dialog_wrappers keeps for the teardown sweep.
             dialog.deleteLater()
+
+    def _hide_download_bubble(self):
+        """Take the collapsed download's bubble down for good."""
+        bubble = self._download_bubble
+        if bubble is None:
+            return
+        self._download_bubble = None
+        bubble.hide()
+        bubble.deleteLater()
 
     def _on_update_downloaded(self, path: str, version: str,
                               expected_sha256: str = ""):
@@ -2028,6 +2135,8 @@ class SystemTrayIcon(QSystemTrayIcon):
         Only a card that is up moves; a hidden one re-reads the screen when
         the next round surfaces it (a mismatch nobody could see anyway)."""
         self._retarget_reminder_card()
+        if self._download_bubble is not None and self._download_bubble.isVisible():
+            self._position_download_bubble()
 
     def _wire_reminder_card_screen(self, screen) -> None:
         """Point the card's work-area mover at ``screen``, the one it anchors on.
