@@ -42,7 +42,12 @@ MinVersion=10.0.17763
 ; Paths are relative to this script (build/): PyInstaller output and the repo tree.
 OutputDir=..\output
 OutputBaseFilename=ShamsiTraySetup-{#MyAppVersion}
-SetupIconFile=..\assets\images\icons\icon.ico
+; No SetupIconFile: Inno uses that one directive for BOTH Setup and the
+; uninstaller it writes (unins000.exe), so branding Setup with the app logo
+; also put the app's own icon on a file that is not the app - a copy sitting
+; in {app} that reads as a second ShamsiTray. The built-in Setup/Uninstall
+; icon keeps the two tools looking like tools; UninstallDisplayIcon above
+; still names the app for Add/Remove Programs and the Start Menu shortcut.
 SolidCompression=yes
 Compression=lzma2/ultra64
 WizardStyle=dynamic
