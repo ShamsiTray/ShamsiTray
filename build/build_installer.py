@@ -29,6 +29,7 @@ sys.path.insert(0, str(ROOT / "build"))
 import build_progress  # noqa: E402
 import package_portable as pkg  # noqa: E402
 import check_versions  # noqa: E402
+import setup_icon  # noqa: E402
 
 _ISS_SCRIPT = ROOT / "build" / "SetupScript.iss"
 
@@ -38,6 +39,7 @@ INSTALLER_PHASES = (
     ("packaging tree", 3),
     ("app tree gates", 2),
     ("inno setup", 8),
+    ("setup icon", 1),
 )
 
 
@@ -145,6 +147,20 @@ def _release(args: argparse.Namespace,
     if result.returncode != 0:
         raise pkg.PackagingError(
             f"ISCC exited {result.returncode}:\n{result.tail[-3000:]}")
+    bar.complete()
+
+    # The one thing Inno cannot express: the app's logo on Setup while
+    # unins000.exe keeps its tool icon (see build/setup_icon.py). A stamp that
+    # does not recognise the layout refuses the build rather than shipping a
+    # setup whose installer cannot find its payload.
+    bar.start("setup icon")
+    setup_exe = ROOT / "output" / f"ShamsiTraySetup-{version}.exe"
+    try:
+        stamped = setup_icon.stamp_setup_icon(setup_exe)
+    except (setup_icon.SetupIconError, OSError) as e:
+        raise pkg.PackagingError(f"the setup icon was not applied: {e}")
+    bar.log(f"setup icon      : {stamped.images} image(s), "
+            f"{stamped.size} bytes")
     bar.complete()
     print("the installer is under output/ (ShamsiTraySetup-<version>.exe)")
     return 0

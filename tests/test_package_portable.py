@@ -579,9 +579,17 @@ def test_the_installer_wrapper_accepts_an_explicit_iscc_path(
         return pkg.build_progress.CommandResult(returncode=0, tail="")
 
     monkeypatch.setattr(bi.build_progress, "run_streaming", fake_run)
+    stamped = {}
+    monkeypatch.setattr(
+        bi.setup_icon, "stamp_setup_icon",
+        lambda path, *a, **k: stamped.update(path=path) or
+        bi.setup_icon.StampedSetup(images=7, size=1234))
 
     assert bi.main(["--iscc", str(fake_iscc)]) == 0
     assert invoked["cmd"][0] == str(fake_iscc)
+    # The stamp's subject is the file ISCC was told to write: OutputDir +
+    # OutputBaseFilename in build/SetupScript.iss.
+    assert stamped["path"] == bi.ROOT / "output" / f"ShamsiTraySetup-{ZIP_VERSION}.exe"
 
     assert bi.main(["--iscc", str(tmp_path / "missing.exe")]) == 1
     assert "does not name a file" in capsys.readouterr().err
@@ -615,6 +623,32 @@ def test_the_installer_wrapper_refuses_to_compile_a_custom_dist(
     assert "--dist" in err
     assert bi.main(["--dist", str(custom), "--no-refresh",
                     "--check-only"]) == 0
+
+
+def test_the_installer_wrapper_refuses_a_setup_it_cannot_stamp(
+        tmp_path, monkeypatch, capsys):
+    """The icon stamp is part of the build, not an extra: a Setup layout it does
+    not recognise must stop the release rather than ship an installer whose
+    payload it has just re-pointed by guesswork."""
+    fake_iscc = tmp_path / "ISCC.exe"
+    fake_iscc.write_bytes(b"stub")
+    source = make_dist(tmp_path)
+    monkeypatch.setattr(pkg, "FROZEN_APP_TREE", source)
+    monkeypatch.setattr(pkg, "DEFAULT_PACKAGING_DIR",
+                        tmp_path / "output" / "ShamsiTray")
+    monkeypatch.setattr(bi.check_versions, "check_versions", lambda: 0)
+    monkeypatch.setattr(bi.check_versions, "app_version", lambda: ZIP_VERSION)
+    monkeypatch.setattr(bi.build_progress, "run_streaming",
+                        lambda *a, **k: pkg.build_progress.CommandResult(
+                            returncode=0, tail=""))
+
+    def refuse(path, *args, **kwargs):
+        raise bi.setup_icon.SetupIconError(f"{path.name}: not an Inno Setup build")
+
+    monkeypatch.setattr(bi.setup_icon, "stamp_setup_icon", refuse)
+
+    assert bi.main(["--iscc", str(fake_iscc)]) == 1
+    assert "the setup icon was not applied" in capsys.readouterr().err
 
 
 def test_the_installer_asset_name_is_what_the_update_checker_matches():
