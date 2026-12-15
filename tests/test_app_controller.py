@@ -3361,6 +3361,37 @@ def test_other_activation_reasons_ignored(tray, monkeypatch):
     assert shown == []
 
 
+# --- the calendar opens on today -----------------------------------------------------------
+
+
+def test_reopening_the_calendar_lands_on_today(tray):
+    """The popup is a flyout a stray click closes, so the month a previous open
+    was browsing must not survive: reopening where the user left off reads as
+    the calendar opening on the wrong month."""
+    tray.show_calendar()
+    tray.calendar_widget.go_to_date(1402, 3, 5)
+    assert tray.calendar_widget.display_date != jdatetime.date.today()
+
+    tray.calendar_widget.hide()
+    tray.show_calendar()
+
+    today = jdatetime.date.today()
+    assert tray.calendar_widget.display_date == today
+    assert tray.calendar_widget.selected_date == today
+
+
+def test_the_reminder_jump_still_lands_on_its_own_day(tray):
+    """The reopen reset runs before the jump's own navigation, so a reminder
+    opened from a hidden calendar still shows the occurrence it names."""
+    occurrence = jdatetime.date.fromgregorian(
+        date=datetime.date.today() + datetime.timedelta(days=40))
+    tray._jump_to_reminder_date("1404-01-01", occurrence)
+
+    assert (tray.calendar_widget.display_date.year,
+            tray.calendar_widget.display_date.month) == (occurrence.year, occurrence.month)
+    assert tray.calendar_widget.selected_date == occurrence
+
+
 # --- import / export flows -----------------------------------------------------------------
 
 
