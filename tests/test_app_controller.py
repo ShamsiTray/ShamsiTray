@@ -3011,9 +3011,12 @@ def test_tray_menu_rows_read_actions_before_settings(tray):
 
 # --- always-on-top toggle -------------------------------------------------------------------
 
-def test_calendar_is_pinned_by_default(tray):
-    assert tray.always_on_top is True
-    assert tray.calendar_widget.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+def test_calendar_is_unpinned_by_default(tray):
+    """A fresh install starts unpinned: the popup is a flyout that closes on
+    focus loss, and pinning it over the user's work is the surprising start
+    state. A stored True still pins (the test below)."""
+    assert tray.always_on_top is False
+    assert not tray.calendar_widget.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
 
 
 def test_toggle_always_on_top_applies_and_persists(tray):
@@ -3055,6 +3058,18 @@ def test_saved_unpinned_preference_applies_on_boot(user_data, qtbot, fake_startu
     assert not tray.calendar_widget.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
 
 
+def test_saved_pinned_preference_applies_on_boot(user_data, qtbot, fake_startup_registry):
+    """The new default never overrides a choice already made."""
+    from utils.json_settings import JsonSettings
+
+    settings = JsonSettings(APP_CONFIG.SETTINGS_FILE_PATH)
+    settings.setValue(APP_CONFIG.ALWAYS_ON_TOP_SETTING_KEY, True)
+    tray = SystemTrayIcon(settings=settings, startup_registry=fake_startup_registry)
+
+    assert tray.always_on_top is True
+    assert tray.calendar_widget.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+
+
 def _always_on_top_widget(tray):
     menu = tray.contextMenu()
     return next(w for w in menu.findChildren(IconCheckboxActionWidget)
@@ -3062,17 +3077,24 @@ def _always_on_top_widget(tray):
 
 
 def test_menu_row_shows_the_current_state(tray):
-    assert _always_on_top_widget(tray).isChecked() is True
-
-    tray._toggle_always_on_top(False)
-    tray._setup_context_menu()
-
     assert _always_on_top_widget(tray).isChecked() is False
 
+    tray._toggle_always_on_top(True)
+    tray._setup_context_menu()
 
-def test_clicking_the_menu_row_unpins_the_calendar(tray):
+    assert _always_on_top_widget(tray).isChecked() is True
+
+
+def test_clicking_the_menu_row_pins_and_unpins_the_calendar(tray):
     widget = _always_on_top_widget(tray)
     QTest.mouseClick(widget, Qt.MouseButton.LeftButton)
+
+    assert tray.always_on_top is True
+    assert tray.settings.value(APP_CONFIG.ALWAYS_ON_TOP_SETTING_KEY, None, type=bool) is True
+    assert tray.calendar_widget.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+
+    tray._setup_context_menu()
+    QTest.mouseClick(_always_on_top_widget(tray), Qt.MouseButton.LeftButton)
 
     assert tray.always_on_top is False
     assert tray.settings.value(APP_CONFIG.ALWAYS_ON_TOP_SETTING_KEY, None, type=bool) is False

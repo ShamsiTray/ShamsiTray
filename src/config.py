@@ -174,9 +174,11 @@ class Config:
     TUTORIAL_SHOWN_SETTING_KEY = "Tutorial/HasShown"
     # The legacy "UserData/Events" registry key is only read during the one-time
     # migration; it lives in utils.settings_migration now.
-    # Whether the calendar popup is kept above other windows. Read with a True
-    # default: a missing key means the preference was never set, and the popup
-    # stays pinned until the user says otherwise.
+    # Whether the calendar popup is kept above other windows. Read with a False
+    # default: the popup is a flyout that closes when it loses focus, and a
+    # pinned flyout on top of the user's real work is the more surprising
+    # start state. The tray row is one click away, and a stored True keeps
+    # pinning - an existing preference is never overridden.
     ALWAYS_ON_TOP_SETTING_KEY = "Calendar/AlwaysOnTop"
     # The event manager's «نمایش رویدادهای گذشته» filter. Read with a True
     # default and written the moment the box is ticked: listing everything is

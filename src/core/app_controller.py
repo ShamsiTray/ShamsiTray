@@ -477,7 +477,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         else:
             self.is_open_at_login = APP_CONFIG.AUTOSTART_FIRST_RUN_DEFAULT
 
-        self.always_on_top = self.settings.value(APP_CONFIG.ALWAYS_ON_TOP_SETTING_KEY, True, type=bool)
+        self.always_on_top = self.settings.value(APP_CONFIG.ALWAYS_ON_TOP_SETTING_KEY, False, type=bool)
         self.calendar_widget.set_always_on_top(self.always_on_top)
 
         choice = self._theme_choice()
