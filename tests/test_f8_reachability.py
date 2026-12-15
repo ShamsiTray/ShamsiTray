@@ -255,19 +255,24 @@ def test_escape_cancels_a_restored_calendar_draft(tray, qtbot):
 
 
 def test_download_enter_does_not_cancel(qtbot):
+    """Enter on a running card must not abort the transfer, and Esc only
+    collapses it: a collapse is not an abort either."""
     from ui.widgets.download_dialog import DownloadUpdateDialog
 
     dialog = DownloadUpdateDialog("1.2.3")
     qtbot.addWidget(dialog)
     dialog.show()
     _activate(dialog, qtbot)
-    canceled = []
+    canceled, hidden = [], []
     dialog.canceled.connect(lambda: canceled.append(True))
+    dialog.hide_requested.connect(lambda: hidden.append(True))
     for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
         QTest.keyClick(dialog.cancel_button, key)
         assert dialog.isVisible() and not canceled
     QTest.keyClick(dialog.cancel_button, Qt.Key.Key_Escape)
-    assert canceled == [True]
+    assert canceled == []
+    assert hidden == [True]
+    assert not dialog.isVisible()
 
 
 @pytest.mark.parametrize("key", [Qt.Key.Key_Escape, Qt.Key.Key_Return])

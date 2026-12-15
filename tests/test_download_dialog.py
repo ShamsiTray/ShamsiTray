@@ -2,11 +2,15 @@
 import pytest
 from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QColor
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from config import APP_CONFIG
 from tests.qt_mousing import release
-from ui.widgets.download_dialog import DownloadUpdateDialog, megabyte_text
+from ui.widgets.download_dialog import (DownloadProgressBubble,
+                                        DownloadUpdateDialog, megabyte_text)
+from utils.date_utils import to_persian_digits
+from utils.ui_helpers import legible_on
 
 _MB = 1024 * 1024
 _DASHES = ("\u2014", "\u2013")
@@ -16,7 +20,7 @@ def _card_texts(dialog):
     """Every string the card shows the user, in whatever state it is in."""
     return (dialog.windowTitle(), dialog.title_label.text(),
             dialog.message_label.text(), dialog.status_label.text(),
-            dialog.cancel_button.text())
+            dialog.hide_button.text(), dialog.cancel_button.text())
 
 
 def test_megabyte_text_persian_digits_one_decimal():
@@ -168,14 +172,109 @@ def test_dismiss_does_not_emit_canceled(qtbot):
     assert not dialog.isVisible()
 
 
-def test_reject_path_emits_canceled(qtbot):
-    """Esc / programmatic dismiss must abort the download too."""
+def test_dismiss_does_not_ask_for_the_bubble(qtbot):
+    """A download that is over has nothing to collapse: the programmatic
+    close must not leave a progress bubble behind."""
+    dialog = DownloadUpdateDialog("1.0.0")
+    hidden = []
+    dialog.hide_requested.connect(lambda: hidden.append(1))
+    dialog.show()
+    dialog.dismiss()
+    assert hidden == []
+
+
+def test_esc_collapses_the_card_instead_of_aborting(qtbot):
+    """Esc on a running card hides it and keeps the transfer alive.
+
+    Esc is the reflexive "get this out of my way" key; making it abort turned
+    one keystroke into a lost download. The controller answers the hide ask
+    with the tray-corner bubble, which is the way back."""
     dialog = DownloadUpdateDialog("1.4.0")
     qtbot.addWidget(dialog)
-    canceled = []
+    dialog.show()
+    QApplication.processEvents()
+    hidden, canceled = [], []
+    dialog.hide_requested.connect(lambda: hidden.append(1))
     dialog.canceled.connect(lambda: canceled.append(1))
-    dialog.reject()
+
+    QTest.keyClick(dialog, Qt.Key.Key_Escape)
+    QApplication.processEvents()
+
+    assert hidden == [1]
+    assert canceled == []
+    assert not dialog.isVisible()
+
+
+def test_alt_f4_aborts_the_running_download(qtbot):
+    """Alt+F4 is a deliberate close: it ends the transfer.
+
+    Qt's own ``QDialog.closeEvent`` routes into ``reject()``, which is the
+    collapse path now - so the close is handled on its own, and the two ways
+    out stay different acts."""
+    dialog = DownloadUpdateDialog("1.4.0")
+    qtbot.addWidget(dialog)
+    dialog.show()
+    QApplication.processEvents()
+    hidden, canceled = [], []
+    dialog.hide_requested.connect(lambda: hidden.append(1))
+    dialog.canceled.connect(lambda: canceled.append(1))
+
+    dialog.close()
+    QApplication.processEvents()
+
     assert canceled == [1]
+    assert hidden == []
+    assert not dialog.isVisible()
+
+
+def test_the_collapse_button_is_the_way_out_of_the_way(qtbot):
+    """«ادامه در پسزمینه» is the card's own collapse control: accent-filled
+    (the default read) beside the destructive «لغو», and it hides rather than
+    aborts."""
+    dialog = DownloadUpdateDialog("1.4.0")
+    qtbot.addWidget(dialog)
+    dialog.show()
+    QApplication.processEvents()
+    assert dialog.hide_button.text() == DownloadUpdateDialog.HIDE_CAPTION
+    assert dialog.hide_button.accessibleName() == DownloadUpdateDialog.HIDE_CAPTION
+    palette = APP_CONFIG.get_current_palette()
+    assert palette["ACCENT_COLOR"] in dialog.hide_button.styleSheet()
+    hidden, canceled = [], []
+    dialog.hide_requested.connect(lambda: hidden.append(1))
+    dialog.canceled.connect(lambda: canceled.append(1))
+
+    dialog.hide_button.click()
+
+    assert hidden == [1]
+    assert canceled == []
+    assert not dialog.isVisible()
+
+
+def test_the_two_buttons_share_one_line_with_the_collapse_at_the_reading_edge(qtbot):
+    """One row, the collapse on the RTL reading edge, and neither caption
+    squeezed below its own width at the design size."""
+    dialog = DownloadUpdateDialog("1.4.0")
+    qtbot.addWidget(dialog)
+    dialog.show()
+    QApplication.processEvents()
+    assert dialog.hide_button.y() == dialog.cancel_button.y()
+    assert dialog.hide_button.x() > dialog.cancel_button.x()
+    assert dialog.hide_button.width() >= dialog.hide_button.sizeHint().width()
+    assert dialog.cancel_button.width() >= dialog.cancel_button.sizeHint().width()
+
+
+def test_the_two_buttons_walk_with_the_arrow_keys(qtbot):
+    """The pair is one visual line: Left/Right move between them, the first
+    action on the right under RTL."""
+    dialog = DownloadUpdateDialog("1.4.0")
+    qtbot.addWidget(dialog)
+    dialog.show()
+    QApplication.processEvents()
+    dialog.hide_button.setFocus(Qt.FocusReason.OtherFocusReason)
+    QTest.keyClick(dialog.hide_button, Qt.Key.Key_Left)
+    assert dialog.cancel_button.hasFocus()
+    QTest.keyClick(dialog.cancel_button, Qt.Key.Key_Right)
+    assert dialog.hide_button.hasFocus()
 
 
 def _accent_box(image, colour: QColor, tolerance: int = 12):
@@ -404,3 +503,108 @@ def test_drag_from_blank_surface_moves_dialog(qtbot):
     # 1:1 cursor tracking; a ±1px tolerance absorbs offscreen frame rounding.
     assert abs((dialog.x() - start.x()) - 25) <= 1
     assert abs((dialog.y() - start.y()) - 15) <= 1
+
+
+# --- the collapsed download's tray-corner bubble -----------------------------------
+
+
+def test_bubble_is_a_compact_tray_corner_pill(qtbot):
+    """A collapse has to leave something behind: a small, focus-free,
+    always-on-top pill that never becomes a taskbar entry of its own."""
+    bubble = DownloadProgressBubble()
+    qtbot.addWidget(bubble)
+    assert (bubble.width(), bubble.height()) == (164, 42)
+    assert bubble.layoutDirection() == Qt.LayoutDirection.RightToLeft
+    flags = bubble.windowFlags()
+    assert bool(flags & Qt.WindowType.Tool)
+    assert bool(flags & Qt.WindowType.WindowStaysOnTopHint)
+    assert bool(flags & Qt.WindowType.WindowDoesNotAcceptFocus)
+    assert bubble.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+    assert bubble.cursor().shape() == Qt.CursorShape.PointingHandCursor
+
+
+def test_bubble_names_the_percentage_and_the_size(qtbot):
+    """The two facts a collapsed download owes: how far along it is and how
+    much of the asset that is - the same pair the card's bar and status line
+    show, in the same Persian digits."""
+    bubble = DownloadProgressBubble()
+    qtbot.addWidget(bubble)
+    received, total = int(29.4 * _MB), int(70.0 * _MB)
+    bubble.set_progress(received, total)
+    percent = received * 100 // total
+    assert bubble.percent_label.text() == f"{to_persian_digits(percent)}٪"
+    assert bubble.size_label.text() == (f"{megabyte_text(received)} از "
+                                        f"{megabyte_text(total)} مگابایت")
+    assert "درصد" in bubble.accessibleName()
+    assert megabyte_text(total) in bubble.accessibleName()
+
+
+def test_bubble_without_a_content_length_says_what_arrived(qtbot):
+    """No total: a percentage would be a guess, so the bubble shows the bytes
+    that have landed and a busy ellipsis, exactly like the card's busy bar."""
+    bubble = DownloadProgressBubble()
+    qtbot.addWidget(bubble)
+    bubble.set_progress(3 * _MB, -1)
+    assert bubble.percent_label.text() == "…"
+    assert "دریافت شد" in bubble.size_label.text()
+    assert megabyte_text(3 * _MB) in bubble.size_label.text()
+
+
+def test_bubble_rail_fills_from_the_right(qtbot):
+    """The rail is the card's own progress language: empty at zero, growing
+    from the right edge, and never taller than its 3px band."""
+    bubble = DownloadProgressBubble()
+    qtbot.addWidget(bubble)
+    bubble.show()
+    QApplication.processEvents()
+    accent = QColor(bubble._ink(APP_CONFIG.get_current_palette()))
+    # Below the text line, where the rail's band lives: the percent is painted
+    # in the same ink, so the whole pill would otherwise measure as a box.
+    rail_top = bubble.height() - bubble.PAD_BOTTOM - bubble.RAIL_HEIGHT - 2
+
+    def rail():
+        image = bubble.grab().toImage()
+        scale = image.devicePixelRatio()
+        top = round(rail_top * scale)
+        crop = image.copy(0, top, image.width(), image.height() - top)
+        return _accent_box(crop, accent), image, scale
+
+    bubble.set_progress(0, 100)
+    QApplication.processEvents()
+    assert rail()[0] is None
+
+    bubble.set_progress(50, 100)
+    QApplication.processEvents()
+    box, image, scale = rail()
+    assert box is not None
+    assert box.height() / scale <= bubble.RAIL_HEIGHT + 2
+    # Its end stands on the rail's own right end, inside the card's padding.
+    assert abs(box.right() / scale - (bubble.width() - bubble.PAD_X)) <= 2
+    # Half the track, not the whole of it.
+    assert box.width() / scale <= (bubble.width() - 2 * bubble.PAD_X) / 2 + 2
+
+
+def test_bubble_click_is_the_way_back(qtbot):
+    """The bubble carries no buttons on purpose - a stray click can never
+    cancel a download - so its whole surface is one ask: bring the card back."""
+    bubble = DownloadProgressBubble()
+    qtbot.addWidget(bubble)
+    bubble.show()
+    clicks = []
+    bubble.clicked.connect(lambda: clicks.append(1))
+    qtbot.mouseClick(bubble, Qt.MouseButton.LeftButton,
+                     pos=bubble.rect().center())
+    assert clicks == [1]
+
+
+def test_bubble_restyles_with_the_theme(qtbot):
+    """The percent ink is the palette's accent floored on the bubble's own
+    fill, so a theme pass has to reach the labels too."""
+    bubble = DownloadProgressBubble()
+    qtbot.addWidget(bubble)
+    palette = APP_CONFIG.get_current_palette()
+    bubble.update_styles()
+    assert bubble._ink(palette) in bubble.percent_label.styleSheet()
+    assert legible_on(palette["GREY_COLOR"], palette["BACKGROUND_COLOR"],
+                      4.5) in bubble.size_label.styleSheet()
+

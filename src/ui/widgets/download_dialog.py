@@ -15,21 +15,28 @@ Design notes:
   Content-Length) and busy (indeterminate) modes automatically.
 - Percent and megabyte counters render with Persian digits; a total of -1 or
   0 (unknown size) keeps the bar busy and shows only received megabytes.
-- Cancel emits ``canceled``; the controller wires that to
-  ``UpdateChecker.cancel_download`` which aborts the reply (the subsequent
-  ``download_failed("canceled")`` is already handled quietly there). Esc and
-  the close path go through ``reject`` so they cancel the download too.
+- The two ways out are deliberately different acts. «لغو» and Alt+F4 abort
+  the transfer (``canceled``, wired by the controller to
+  ``UpdateChecker.cancel_download``; the subsequent
+  ``download_failed("canceled")`` is handled quietly there). Esc and
+  «ادامه در پسزمینه» collapse the card instead: the card is hidden, the
+  transfer keeps streaming, and ``hide_requested`` lets the controller park a
+  ``DownloadProgressBubble`` in the tray corner until the user clicks it.
+  Esc used to abort, which made the one reflexive key on a window lose a
+  download the user only wanted out of the way.
 - Draggable from blank surfaces, like every other frameless card.
 """
 from PySide6.QtCore import QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QFont, QIcon, QPainter, QPainterPath, QPen)
 from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QProgressBar,
-                             QVBoxLayout)
+                             QVBoxLayout, QWidget)
 
 from config import APP_CONFIG
+from ui.widgets.arrow_navigation import ArrowRow, install_arrow_rows
 from utils.date_utils import to_persian_digits
 from utils.ui_helpers import (FocusRingButton, FramelessDragMixin, HoverDriverMixin,
-                              contrast_ratio, danger_button_stylesheet, legible_on,
+                              accent_button_stylesheet, contrast_ratio,
+                              danger_button_stylesheet, legible_on,
                               paint_rounded_card)
 
 _MB = 1024.0 * 1024.0
@@ -202,6 +209,141 @@ class DownloadProgressBar(QProgressBar):
         painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, text)
 
 
+class DownloadProgressBubble(QWidget):
+    """The collapsed download, parked in the tray corner.
+
+    A hidden card must not lose its download: this bubble stays at the edge of
+    the tray's screen and says how far the transfer has got. It carries no
+    buttons on purpose - a click brings the card back, and «لغو» lives there -
+    so a stray click can never cancel a download, and a collapsed download can
+    never become unreachable either. The percent and the size share one line
+    (the percent in the accent ink at the reading edge, the megabytes muted at
+    the other) over a rail that fills from the right, the direction the card's
+    own bar fills under RTL; a fill narrower than the rail still reads as a
+    nub instead of a sliver.
+    """
+
+    clicked = Signal()
+
+    WIDTH = 164
+    HEIGHT = 42
+    RADIUS = 12
+    RAIL_HEIGHT = 3
+    PAD_X = 13
+    PAD_TOP = 9
+    PAD_BOTTOM = 10
+
+    def __init__(self, parent=None):
+        super().__init__(parent, Qt.WindowType.Tool
+                         | Qt.WindowType.FramelessWindowHint
+                         | Qt.WindowType.WindowStaysOnTopHint
+                         | Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        # Never steals the focus of whatever the user moved on to: the whole
+        # point of collapsing is to get the download out of the way.
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedSize(self.WIDTH, self.HEIGHT)
+        self._fraction = 0.0
+
+        layout = QVBoxLayout(self)
+        # The bottom margin leaves the rail its band below the text line, so
+        # the two never meet.
+        layout.setContentsMargins(self.PAD_X, self.PAD_TOP, self.PAD_X,
+                                  self.PAD_BOTTOM + self.RAIL_HEIGHT + 4)
+        layout.setSpacing(0)
+
+        line = QHBoxLayout()
+        line.setSpacing(6)
+        self.percent_label = QLabel("۰٪")
+        self.size_label = QLabel("")
+        line.addWidget(self.percent_label)
+        line.addStretch()
+        line.addWidget(self.size_label)
+        layout.addLayout(line)
+        layout.addStretch()
+
+        self.update_styles()
+
+    # --- state ------------------------------------------------------------------
+
+    @staticmethod
+    def _ink(palette) -> str:
+        """The accent, floored against the bubble's own card fill."""
+        return legible_on(palette['ACCENT_COLOR'], palette['BACKGROUND_COLOR'], 4.5)
+
+    def set_progress(self, received: int, total: int):
+        """Mirror a download_progress(received, total) signal (-1/0 = unknown)."""
+        received = max(0, received)
+        if total > 0:
+            received = min(received, total)
+            self._fraction = received / total
+            percent = received * 100 // total
+            self.percent_label.setText(f"{to_persian_digits(percent)}٪")
+            self.size_label.setText(
+                f"{megabyte_text(received)} از {megabyte_text(total)} مگابایت")
+            self.setAccessibleName(
+                f"پیشرفت دانلود بروزرسانی، {to_persian_digits(percent)} درصد، "
+                f"{megabyte_text(received)} از {megabyte_text(total)} مگابایت")
+        else:
+            # No Content-Length: the card shows its busy bar, and the bubble
+            # says what has arrived so far instead of a percentage it lacks.
+            self._fraction = 0.0
+            self.percent_label.setText("…")
+            self.size_label.setText(f"{megabyte_text(received)} مگابایت دریافت شد")
+            self.setAccessibleName(
+                f"پیشرفت دانلود بروزرسانی، {megabyte_text(received)} مگابایت "
+                "دریافت شد")
+        self.update()
+
+    # --- look -------------------------------------------------------------------
+
+    def paintEvent(self, event):
+        palette = APP_CONFIG.get_current_palette()
+        painter = QPainter(self)
+        card = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        paint_rounded_card(painter, card, palette['BACKGROUND_COLOR'],
+                           palette['MENU_BORDER_COLOR'], self.RADIUS)
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        track = QRectF(self.PAD_X,
+                       self.height() - self.PAD_BOTTOM - self.RAIL_HEIGHT,
+                       self.width() - 2 * self.PAD_X,
+                       self.RAIL_HEIGHT)
+        painter.setBrush(QColor(palette['INPUT_BG_COLOR']))
+        painter.drawRoundedRect(track, self.RAIL_HEIGHT / 2, self.RAIL_HEIGHT / 2)
+        if self._fraction > 0:
+            fill = QRectF(track)
+            width = max(self.RAIL_HEIGHT, track.width() * self._fraction)
+            fill.setLeft(track.right() - width)
+            fill.setWidth(width)
+            painter.setBrush(QColor(self._ink(palette)))
+            painter.drawRoundedRect(fill, self.RAIL_HEIGHT / 2,
+                                    self.RAIL_HEIGHT / 2)
+
+    def update_styles(self):
+        palette = APP_CONFIG.get_current_palette()
+        self.percent_label.setStyleSheet(
+            f"color: {self._ink(palette)}; font-family: '{APP_CONFIG.FONT_FAMILY}';"
+            " font-size: 12px; font-weight: bold; background: transparent;"
+            " border: none;")
+        self.size_label.setStyleSheet(
+            f"color: {legible_on(palette['GREY_COLOR'], palette['BACKGROUND_COLOR'], 4.5)};"
+            f" font-family: '{APP_CONFIG.FONT_FAMILY}'; font-size: 10px;"
+            " background: transparent; border: none;")
+        self.update()
+
+    # --- the one ask --------------------------------------------------------------
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
 class DownloadUpdateDialog(HoverDriverMixin, FramelessDragMixin, QDialog):
     """Frameless themed progress card for the installer download.
 
@@ -209,6 +351,11 @@ class DownloadUpdateDialog(HoverDriverMixin, FramelessDragMixin, QDialog):
     (``HoverDriverMixin``), so its cancel button reacts before any click."""
 
     canceled = Signal()
+    # A collapse, not a cancel: the card asks to be hidden while the download
+    # keeps running (Esc, «ادامه در پسزمینه»). Alt+F4 and «لغو» still abort.
+    hide_requested = Signal()
+
+    HIDE_CAPTION = "ادامه در پسزمینه"
 
     # The card's designed width; the layout's horizontal margins (20 + 20) are
     # the least a narrowed card keeps, so inner widgets never clip.
@@ -218,7 +365,7 @@ class DownloadUpdateDialog(HoverDriverMixin, FramelessDragMixin, QDialog):
     def _card_width(screen) -> int:
         """The fixed width: the designed 340px, narrowed on a work area
         narrower than the card so the progress bar never rides outside it.
-        The labels word-wrap and the footer is one centered button, so the
+        The labels word-wrap and the footer is one centered row, so the
         layout survives the squeeze; ``screen`` is the tray's screen."""
         if screen is None:
             return DownloadUpdateDialog.CARD_WIDTH
@@ -276,6 +423,16 @@ class DownloadUpdateDialog(HoverDriverMixin, FramelessDragMixin, QDialog):
         main_layout.addSpacing(6)
 
         button_row = QHBoxLayout()
+        # The collapse control is added first, so under RTL it sits at the
+        # reading edge with the destructive «لغو» beside it: the way out of
+        # the way is the default read, the abort is the second look.
+        self.hide_button = FocusRingButton(self.HIDE_CAPTION)
+        self.hide_button.setAccessibleName(self.HIDE_CAPTION)
+        self.hide_button.activate_on_return = False
+        self.hide_button.setAutoDefault(False)
+        self.hide_button.setDefault(False)
+        self.hide_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.hide_button.clicked.connect(self.reject)
         self.cancel_button = FocusRingButton("لغو")
         self.cancel_button.activate_on_return = False
         self.cancel_button.setAutoDefault(False)
@@ -283,12 +440,29 @@ class DownloadUpdateDialog(HoverDriverMixin, FramelessDragMixin, QDialog):
         self.cancel_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.cancel_button.clicked.connect(self._cancel)
         button_row.addStretch()
+        button_row.addWidget(self.hide_button)
         button_row.addWidget(self.cancel_button)
         button_row.addStretch()
         main_layout.addLayout(button_row)
+        # The pair is one visual line; the first-added
+        # button is the RTL right edge, so the left-to-right walk is the add
+        # order reversed.
+        install_arrow_rows(self, [ArrowRow(self.cancel_button, self.hide_button)])
 
         self.update_styles()
         self._pin_message_height()
+        self._equalize_button_heights()
+
+    def _equalize_button_heights(self):
+        """Put both buttons on one line, exactly.
+
+        The accent and the destructive recipes carry different paddings, so
+        their own hints differ by a pixel and Qt centres each in the row cell -
+        a pair that reads as a misaligned row at 125% scaling."""
+        height = max(self.hide_button.sizeHint().height(),
+                     self.cancel_button.sizeHint().height())
+        for button in (self.hide_button, self.cancel_button):
+            button.setFixedHeight(height)
 
     def _pin_message_height(self):
         """Fit the message label exactly around its wrapped text.
@@ -325,22 +499,41 @@ class DownloadUpdateDialog(HoverDriverMixin, FramelessDragMixin, QDialog):
             self.status_label.setText(f"{megabyte_text(max(received, 0))} مگابایت دریافت شد")
 
     def _cancel(self):
-        # reject() emits `canceled` before closing, so the button and Esc
-        # share one path and the signal is never emitted twice.
-        self.reject()
+        # «لغو» is the deliberate abort: it emits `canceled` (the controller
+        # aborts the reply) and closes through the base reject, so the close
+        # itself never asks for the bubble the way a collapse does.
+        self.canceled.emit()
+        QDialog.reject(self)
 
     def reject(self):
-        # Esc and any other dismiss path must abort the transfer as well.
-        self.canceled.emit()
+        """Esc and «ادامه در پسزمینه»: collapse, never abort.
+
+        The transfer keeps streaming; the controller answers ``hide_requested``
+        by hiding this card and parking the tray-corner bubble, which is the
+        way back. Esc staying a plain revert (as in every other dialog) is why
+        it asks to hide rather than to close: a download is not a question the
+        card's Esc is entitled to answer.
+        """
+        self.hide_requested.emit()
         super().reject()
 
+    def closeEvent(self, event):
+        """Alt+F4 is the deliberate close of a download window: it aborts.
+
+        Qt's own ``QDialog.closeEvent`` routes into ``reject()``, which is now
+        the collapse path - so the close is handled here instead of being
+        allowed to hide a transfer the user meant to stop.
+        """
+        self.canceled.emit()
+        event.accept()
+
     def dismiss(self):
-        """Close WITHOUT emitting ``canceled``.
+        """Close WITHOUT emitting ``canceled`` or ``hide_requested``.
 
         The controller closes the dialog programmatically after the download
         succeeded or failed; Qt's default closeEvent -> reject() chain would
-        route through the overridden reject() and re-emit ``canceled`` for a
-        transfer the user never cancelled. Bypasses the override directly.
+        route through the overridden reject() and ask for a bubble over a
+        transfer that is over. Bypasses the override directly.
         """
         QDialog.reject(self)
 
@@ -372,6 +565,7 @@ class DownloadUpdateDialog(HoverDriverMixin, FramelessDragMixin, QDialog):
         self.status_label.setStyleSheet(
             f"color: {palette['ACCENT_COLOR']}; font-family: '{APP_CONFIG.FONT_FAMILY}'; "
             f"font-size: 12px; font-weight: bold; background: transparent; border: none;")
+        self.hide_button.setStyleSheet(accent_button_stylesheet(palette))
         self.cancel_button.setStyleSheet(danger_button_stylesheet(palette))
         self.update()
 
