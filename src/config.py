@@ -185,6 +185,12 @@ class Config:
     UPDATE_CHECK_ENABLED_SETTING_KEY = "Updates/CheckEnabled"
     LAST_UPDATE_CHECK_SETTING_KEY = "Updates/LastCheckMs"
     IGNORED_UPDATE_VERSION_SETTING_KEY = "Updates/IgnoredVersion"
+    # The version this store last booted. A boot that finds a different one is
+    # an update whose proof no app-driven flow carries - a setup the user ran by
+    # hand writes no installer record, and a portable tree copied into place
+    # writes no handoff note - so the boot itself is the only witness. Absent
+    # (a first run, or a store predating this key) says nothing.
+    LAST_RUN_VERSION_SETTING_KEY = "Updates/LastRunVersion"
     # Facts that must outlive a restart. GitHub's pause is the one that bit: a
     # refusal held only in memory let the next boot ask again inside it, which
     # is the shape that escalates a pause into a ban. The ETag and the release
