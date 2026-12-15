@@ -107,7 +107,8 @@ pytest
 | `build/freeze_app.py` | The freeze step without the GUI: translates `build/PyinstallerConfig.json` into PyInstaller's command line (refusing an option it does not know, or hand-written `manualArguments` a script cannot honour), runs the 4-way version gate first, and writes `output\ShamsiTray` - so a CI release and the auto-py-to-exe button freeze the same tree by construction |
 | `tools/make_update_test_repo.py` | Generates the derived repository that rehearses updates end to end: `git archive HEAD` into a folder, then the endpoint slug and app identity rewritten through counted exact-text substitutions (a pattern that no longer matches fails loudly), an initial commit on `main`, and optionally `gh repo create --push` |
 | `.github/workflows/windows.yml` | The one build pipeline, reusable: `checks` (4-way version gate, ruff, pytest) and `package` (freeze, both artifacts, a silent install/boot/uninstall round trip, a portable extract/boot check, sha256 digests, artifact upload). `ci.yml` calls it with `package: false`; `release.yml` calls it whole |
-| `.github/workflows/release.yml` | The tag-driven release: `v*` push builds, verifies the tag names `APP_VERSION`, and publishes both assets with `SHA256SUMS.txt` and GitHub's generated notes; a `workflow_dispatch` dry run builds and smoke-tests without publishing |
+| `.github/workflows/release.yml` | The tag-driven release: `v*` push builds, verifies the tag names `APP_VERSION`, and publishes both assets with the matching `CHANGELOG.md` section at the tag as the release notes (falling back to GitHub's generated notes when the tag has no section); a `workflow_dispatch` dry run builds and smoke-tests without publishing |
+| `CHANGELOG.md` | The release notes, newest first: each `## [X.Y.Z] - YYYY-MM-DD` section is published as the body of tag `vX.Y.Z` (and thus the app's update card) |
 | `README.md` / `README.fa.md` | User-facing docs (English / Farsi) |
 | `pytest.ini` | Test config: `testpaths = tests`, `pythonpath = src` |
 | `requirements.txt` | Pinned runtime deps (PySide6, jdatetime, pywin32) |
@@ -125,9 +126,9 @@ pytest
 - MAJOR (`2.0.0`) — breaking change
 
 **Releasing: the tag does it** (`.github/workflows/release.yml`):
-1. Bump the four version sources (below) and commit
+1. Write the release notes under the matching `## [X.Y.Z] - YYYY-MM-DD` heading in `CHANGELOG.md`, bump the four version sources (below) and commit
 2. `git tag -a vX.Y.Z -m "Release X.Y.Z" && git push && git push origin vX.Y.Z`
-3. The tag push runs `.github/workflows/windows.yml` whole - the gates, the freeze, both artifacts, and a smoke test of each - and then publishes the release: GitHub's own generated notes, a `SHA256SUMS.txt`, and both assets. The release job runs `--verify-tag`, so a release can never describe a tag other than the one pushed
+3. The tag push runs `.github/workflows/windows.yml` whole - the gates, the freeze, both artifacts, and a smoke test of each - and then publishes the release: its notes are the `CHANGELOG.md` section whose heading names the tag's version, read at the tag through the contents API (a missing/empty section falls back to GitHub's generated commit/contributor notes; no SHA256 or Updating blocks are appended - asset digests ride GitHub's own asset `digest` field), and both assets are attached. The release job runs `--verify-tag`, so a release can never describe a tag other than the one pushed
 4. A manual dispatch of `release.yml` on a branch is the dry run: it builds and smoke-tests exactly what a tag would publish, publishes nothing (the `dry_run` input defaults to on)
 
 **The smoke tests are the point of the workflow**: the installer is silently installed into a temp folder, its exe run with `--self-check` (assets, fonts, settings store, data dir - and no tray, because a runner has no notification area), then silently uninstalled leaving nothing behind; the portable bundle is extracted and its exe run the same way, plus one assertion no installed copy can make - `Data\` appears beside the exe, which is the proof the tree resolved as the portable flavor. `UpdateChecker`'s asset-shape rules still have to hold on both, so a renamed artifact fails here rather than at a user's update check.
@@ -143,7 +144,7 @@ pytest
 7. Outputs: `output/ShamsiTraySetup-X.Y.Z.exe` and `output/ShamsiTrayPortable-X.Y.Z.zip`
 8. Create annotated tag: `git tag -a vX.Y.Z -m "Release X.Y.Z"`
 9. Push: `git push && git push --tags`
-10. Attach BOTH release assets plus their sha256 digests to the GitHub release: the installer (an installed copy updates by running it) and the portable bundle (a portable copy stages and swaps it). The digest should ride the asset's GitHub `digest` field - the portable updater reads it through releases API
+10. Attach BOTH release assets to the GitHub release: the installer (an installed copy updates by running it) and the portable bundle (a portable copy stages and swaps it); the release body is the tag's `CHANGELOG.md` section. Their digests ride the assets' own GitHub `digest` field - no sums file is attached, because a client reads the digest from the API
 
 **Rehearsing an update without touching this repository** (`tools/make_update_test_repo.py`):
 The update check is pinned to GitHub over TLS (`core/update_checker.is_safe_download_url`), so a local mock server can never exercise a download - the only honest rehearsal is a real repository with real release assets. The generator derives one from a commit (`git archive HEAD`):
