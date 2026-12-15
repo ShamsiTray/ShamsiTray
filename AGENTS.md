@@ -165,6 +165,7 @@ Release asset names stay `ShamsiTraySetup-*` / `ShamsiTrayPortable-*`, so `updat
 - **Autostart is NOT written by the installer** — the installer deliberately does NOT touch the `HKCU\...\CurrentVersion\Run` key; the app manages autostart itself.
 - On install it seeds `%LOCALAPPDATA%\ShamsiTray\holidays.json` from the bundle with `onlyifdoesntexist` (reinstall never clobbers an updated holiday file).
 - On uninstall (when "Remove user settings" is checked) it deletes `%LOCALAPPDATA%\ShamsiTray` and the legacy `HKCU\Software\ShamsiTray` key.
+- **The installer and the uninstaller carry no app icon.** Inno's `SetupIconFile` is the one directive for both Setup and the `unins000.exe` it writes, so branding Setup with the app logo also put that logo on a file inside `{app}` that is not the app - a second, identical-looking ShamsiTray the user could double-click. Leaving the directive out gives both the built-in Setup/Uninstall icon; `UninstallDisplayIcon` still names the app for Add/Remove Programs and the Start Menu shortcut
 
 ---
 
