@@ -31,6 +31,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import urllib.parse
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
@@ -55,6 +56,18 @@ logger = setup_logging(__name__)
 
 NETWORK_TIMEOUT_MS = 20000  # slow GitHub routes timed out at 15s too often
 DOWNLOAD_INACTIVITY_TIMEOUT_MS = 30000  # stalled-transfer watchdog
+# Six parallel range requests beat one on the link this was measured on: six
+# streams ran 1.35-1.7x the single-stream median with no run slower than the
+# single stream's best, while two and four bought almost nothing. One number
+# to tune.
+DOWNLOAD_SEGMENTS = 6
+# Below this the extra round trips cost more than the parallelism buys.
+DOWNLOAD_SEGMENT_MIN_BYTES = 4 * 1024 * 1024
+# Six streams answering in ~25 KB chunks reached 2200 progress emissions for a
+# 52 MB asset (420 a second), and every one of them re-lays the download card's
+# counters. The counter is read by a person, so it is told at a human rate; a
+# single stream never needed this because its chunks were already large.
+DOWNLOAD_PROGRESS_INTERVAL_MS = 100
 # The release asset each flavor consumes: an installed copy updates by running
 # the Inno installer; a portable copy replaces itself from the self-contained
 # zip (staged and swapped by the updater). A release carries both, so each
@@ -407,6 +420,31 @@ def update_download_path(asset_url: str) -> Path:
     """
     return Path(tempfile.gettempdir()) / Path(
         urllib.parse.urlparse(asset_url).path).name
+
+
+def _has_part_prefix(part_path: str) -> bool:
+    """Is there a resumable part on disk already?
+
+    A prefix rules the parallel split out, because continuing one is exactly
+    what the single-stream path knows how to do.
+    """
+    try:
+        return os.path.getsize(part_path) > 0
+    except OSError:
+        return False
+
+
+def _content_length(reply: QNetworkReply) -> int:
+    """The body size a reply declared, or 0 when it named none.
+
+    ``rawHeader`` is asked with a ``str`` in PySide6; it rejects ``bytes``.
+    """
+    raw = bytes(reply.rawHeader("Content-Length") or b"")
+    try:
+        value = int(raw.decode("latin-1").strip())
+    except (ValueError, UnicodeDecodeError):
+        return 0
+    return value if value > 0 else 0
 
 
 def _content_range_start(raw: bytes) -> Optional[int]:
@@ -893,6 +931,11 @@ class UpdateChecker(QObject):
         self._holidays_applied = False
         self._holidays_failed = False
         self._download_reply: Optional[QNetworkReply] = None
+        # The segment replies of a parallel download (empty for the single
+        # stream). ``_download_reply`` stays the single-stream handle and the
+        # probe's, so cancel and "is a download running" cover both without
+        # either side having to know which shape is live.
+        self._download_replies: list = []
 
     def _restored_pause(self) -> Optional["datetime.datetime"]:
         """The pause a previous session stored, dropped once it has expired."""
@@ -1006,9 +1049,19 @@ class UpdateChecker(QObject):
         return True
 
     def cancel_download(self):
+        """Abort whatever is in flight - the probe, the single stream, or every
+        segment of a parallel transfer - and forget the handles."""
+        replies = list(self._download_replies)
+        self._download_replies = []
         if self._download_reply is not None:
-            self._download_reply.abort()
+            replies.append(self._download_reply)
             self._download_reply = None
+        seen = set()
+        for reply in replies:
+            if id(reply) in seen:
+                continue
+            seen.add(id(reply))
+            reply.abort()
 
     def is_downloading(self) -> bool:
         """True while an update download is in flight.
@@ -1017,7 +1070,7 @@ class UpdateChecker(QObject):
         progress dialog, so a repeated «دانلود» can never spawn an orphaned,
         frozen dialog next to the live one.
         """
-        return self._download_reply is not None
+        return self._download_reply is not None or bool(self._download_replies)
 
     def _get(self, url: str, handler, extra_headers: Optional[dict] = None):
         """Start one GET. ``extra_headers`` carries the conditional request's
@@ -1462,11 +1515,41 @@ class UpdateChecker(QObject):
         ``download_failed`` for it would close the live download dialog and
         display "download failed" while the first transfer is still running
         fine in the background.
+
+        A FRESH transfer (no part on disk) asks the asset for its size and
+        range support in one HEAD first, because that is the only way to know
+        whether splitting it is possible at all. A small asset, a server that
+        offers no ranges and a probe that cannot answer all take the single
+        stream, so the split is an accelerator rather than a new failure mode
+        (``_download_segments`` says what it does and what it costs).
         """
-        if self._download_reply is not None:
+        if self._download_reply is not None or self._download_replies:
             logger.warning("Update download ignored: another download is already in progress.")
             return False
+        destination_path = os.fspath(destination)
+        part_path = destination_path + ".part"
+        # Fail before touching the network: an unwritable destination is the
+        # user's own disk, and a probe round trip would only delay the report.
+        # The file this creates is empty, so it is no prefix and changes nothing
+        # for either path below.
+        try:
+            with open(part_path, "ab"):
+                pass
+        except OSError as e:
+            logger.error(f"Update download failed: cannot write {part_path}: {e}")
+            self.download_failed.emit(str(e))
+            return False
+        if _restart_depth == 0 and not _has_part_prefix(part_path):
+            if self._begin_probe(url, destination_path, part_path,
+                                 expected_sha256, version):
+                return True
+        return self._download_single(url, destination_path, expected_sha256,
+                                     version, _restart_depth=_restart_depth)
 
+    def _download_single(self, url: str, destination, expected_sha256: str = '',
+                         version: str = '', *, _restart_depth: int = 0) -> bool:
+        """The one-stream transfer: resume, streaming and watchdog, described
+        in ``download_update``'s contract that both paths share."""
         request = QNetworkRequest(QUrl(url))
         request.setTransferTimeout(0)
         request.setAttribute(
@@ -1574,7 +1657,7 @@ class UpdateChecker(QObject):
             if not attempted_resume:
                 return True
             status = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
-            start = _content_range_start(bytes(reply.rawHeader(b"Content-Range")))
+            start = _content_range_start(bytes(reply.rawHeader("Content-Range")))
             if status == 206 and start == offset:
                 return True
             if status == 206:
@@ -1727,4 +1810,405 @@ class UpdateChecker(QObject):
         reply.readyRead.connect(on_ready_read)
         reply.downloadProgress.connect(on_progress)
         reply.finished.connect(on_finished)
+        return True
+
+    def _begin_probe(self, url: str, destination_path: str, part_path: str,
+                     expected_sha256: str, version: str) -> bool:
+        """Ask the asset for its size and range support, then split it or not.
+
+        Returns True when the question is in flight: the probe either starts
+        the parallel transfer or hands the whole job to the single stream.
+        False means the request could not even be made, so the caller fetches
+        the asset whole, exactly as it always did.
+        """
+        request = QNetworkRequest(QUrl(url))
+        request.setTransferTimeout(NETWORK_TIMEOUT_MS)
+        request.setAttribute(
+            QNetworkRequest.Attribute.RedirectPolicyAttribute,
+            QNetworkRequest.RedirectPolicy.NoLessSafeRedirectPolicy)
+        request.setRawHeader(
+            b"User-Agent",
+            f"{APP_CONFIG.APP_NAME}/{APP_CONFIG.APP_VERSION}".encode())
+        try:
+            reply = self._manager.head(request)
+        except Exception as e:
+            logger.info(f"Update download: the size probe could not start ({e}).")
+            return False
+        self._download_reply = reply
+        settled = [False]
+
+        def release():
+            if self._download_reply is reply:
+                self._download_reply = None
+            try:
+                reply.finished.disconnect(on_finished)
+            except TypeError:
+                pass
+            reply.deleteLater()
+
+        def on_finished():
+            # One shot: the probe answers once, and a cancel abandons it.
+            if settled[0]:
+                return
+            settled[0] = True
+            try:
+                error = reply.error()
+                status = reply.attribute(
+                    QNetworkRequest.Attribute.HttpStatusCodeAttribute)
+                size = _content_length(reply)
+                ranges = (bytes(reply.rawHeader("Accept-Ranges") or b"")
+                          .strip().lower() == b"bytes")
+                message = (self._error_text(reply)
+                           if error != QNetworkReply.NetworkError.NoError else "")
+            except Exception:
+                logger.exception("Update download probe handler raised; containing the error.")
+                release()
+                self._download_single(url, destination_path, expected_sha256, version)
+                return
+            release()
+            try:
+                if error == QNetworkReply.NetworkError.OperationCanceledError:
+                    logger.info("Update download canceled.")
+                    try:
+                        os.remove(part_path)  # the empty one this call made
+                    except OSError:
+                        pass
+                    self.download_failed.emit("canceled")
+                    return
+                if (error != QNetworkReply.NetworkError.NoError
+                        or status is None or not 200 <= status < 300):
+                    logger.info(f"Update download: the size probe failed "
+                                f"({message}); fetching it as one stream.")
+                elif not ranges:
+                    logger.info("Update download: the server offers no ranges; "
+                                "fetching it as one stream.")
+                elif size < DOWNLOAD_SEGMENT_MIN_BYTES:
+                    logger.info(f"Update download: {size} bytes is under the "
+                                f"{DOWNLOAD_SEGMENT_MIN_BYTES}-byte segment floor; "
+                                "fetching it as one stream.")
+                else:
+                    self._download_segments(url, destination_path, part_path, size,
+                                            expected_sha256, version)
+                    return
+                self._download_single(url, destination_path, expected_sha256, version)
+            except Exception:
+                logger.exception("Update download probe fallback raised; containing the error.")
+
+        reply.finished.connect(on_finished)
+        return True
+
+    def _download_segments(self, url: str, destination_path: str, part_path: str,
+                           size: int, expected_sha256: str, version: str) -> bool:
+        """Fetch ``size`` bytes as DOWNLOAD_SEGMENTS parallel byte ranges.
+
+        Measured rather than assumed: six streams ran 1.35-1.7x the
+        single-stream median on the link this was sized on, with no six-stream
+        run slower than the single stream's best, so the split is the
+        difference between a 52 MB bundle arriving in ten seconds and in seven.
+
+        A server can advertise ``Accept-Ranges: bytes`` on the HEAD probe and
+        still answer range GETs with 200 and the whole body. That is detected
+        before any byte is trusted, and the transfer falls back once to the
+        ordinary single stream rather than corrupting the assembled file.
+
+        The part file is preallocated to the whole size and every segment seeks
+        to its own offset, so each byte has exactly one owner and the segments
+        cannot interleave. Progress sums them, which keeps the dialog's counter
+        naming the whole asset.
+
+        The promise the split cannot keep is cross-run resume, because a
+        half-filled preallocated file is a prefix of nothing. A dropped link
+        therefore keeps only the CONTIGUOUS prefix its segments managed to
+        fill - the run of complete ranges from zero - and truncates the rest
+        away, which is exactly the prefix the ordinary single-stream resume
+        continues from on the retry. A cancel and a bad digest drop the file,
+        the same as they always did.
+        """
+        try:
+            file_handle = open(part_path, "w+b")
+            file_handle.truncate(size)
+        except OSError as e:
+            logger.error(f"Update download failed: cannot write {part_path}: {e}")
+            self.download_failed.emit(str(e))
+            return False
+
+        step = size // DOWNLOAD_SEGMENTS
+        segments = []
+        for index in range(DOWNLOAD_SEGMENTS):
+            start = index * step
+            end = size - 1 if index == DOWNLOAD_SEGMENTS - 1 else start + step - 1
+            segments.append({"start": start, "end": end,
+                             "length": end - start + 1,
+                             "received": 0, "done": False, "reply": None})
+
+        received_total = [0]
+        settled = [False]
+        last_report = [0.0]
+        # One watchdog for the lot: a stalled segment and a stalled transfer
+        # are the same condition, and six replies would only say it six times.
+        watchdog = QTimer(self)
+        watchdog.setSingleShot(True)
+        watchdog.setInterval(DOWNLOAD_INACTIVITY_TIMEOUT_MS)
+
+        def _close():
+            nonlocal file_handle
+            if file_handle is not None:
+                try:
+                    file_handle.close()
+                except OSError:
+                    pass
+                file_handle = None
+
+        def _stop_watchdog():
+            try:
+                watchdog.timeout.disconnect(on_timeout)
+            except (TypeError, RuntimeError):
+                pass
+            watchdog.stop()
+            watchdog.deleteLater()
+
+        # A wasted bandwidth guard for the 200-on-range fallback below: once
+        # the server has answered one range request ignoring Range, all six
+        # would otherwise stream the whole asset to the wrong offsets.
+        fallback_started = [False]
+
+        def _release(seg):
+            reply = seg["reply"]
+            if reply is None:
+                return
+            seg["reply"] = None
+            for signal in (reply.finished, reply.readyRead):
+                try:
+                    signal.disconnect()
+                except (TypeError, RuntimeError):
+                    pass
+            self._download_replies = [item for item in self._download_replies
+                                      if item is not reply]
+            reply.deleteLater()
+
+        def _abort_all():
+            for seg in segments:
+                if seg["reply"] is not None:
+                    try:
+                        seg["reply"].abort()
+                    except RuntimeError:
+                        pass
+
+        def _store(seg, data: bytes):
+            """Write a segment's next bytes at its own offset, then report.
+
+            The write happens per chunk, but the report is rate-limited: six
+            streams would otherwise re-lay the dialog's counters hundreds of
+            times a second for numbers no eye can read. The completion path
+            emits the final (size, size) regardless."""
+            file_handle.seek(seg["start"] + seg["received"])
+            file_handle.write(data)
+            seg["received"] += len(data)
+            received_total[0] += len(data)
+            now = time.monotonic()
+            if (now - last_report[0]) * 1000 >= DOWNLOAD_PROGRESS_INTERVAL_MS:
+                last_report[0] = now
+                self.download_progress.emit(received_total[0], size)
+
+        def _contiguous_prefix() -> int:
+            """How much of the file, from byte zero, is really there."""
+            filled = 0
+            for seg in segments:
+                if seg["done"]:
+                    filled += seg["length"]
+                    continue
+                filled += seg["received"]
+                break
+            return filled
+
+        def _fail(message: str, keep_prefix: bool = False):
+            if settled[0]:
+                return
+            settled[0] = True
+            _stop_watchdog()
+            _abort_all()
+            prefix = _contiguous_prefix() if keep_prefix else 0
+            _close()
+            for seg in segments:
+                _release(seg)
+            if prefix:
+                try:
+                    with open(part_path, "r+b") as trimmed:
+                        trimmed.truncate(prefix)
+                    logger.info(f"Update download kept {prefix} bytes for the retry.")
+                except OSError:
+                    prefix = 0
+            if not prefix:
+                try:
+                    os.remove(part_path)
+                except OSError:
+                    pass
+            logger.error(f"Update download failed: {message}")
+            self.download_failed.emit(message)
+
+        def _finish():
+            if settled[0]:
+                return
+            settled[0] = True
+            _stop_watchdog()
+            _close()
+            for seg in segments:
+                _release(seg)
+            self.download_progress.emit(size, size)
+            try:
+                digest = hashlib.sha256()
+                with open(part_path, "rb") as assembled:
+                    for chunk in iter(lambda: assembled.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                if expected_sha256 and digest.hexdigest() != expected_sha256.lower():
+                    raise RuntimeError(
+                        "Downloaded update failed the sha256 check; it was not saved.")
+                os.replace(part_path, destination_path)
+                logger.info(f"Update file saved to {destination_path} (sha256 verified).")
+                self.update_downloaded.emit(destination_path, version,
+                                            expected_sha256.lower())
+            except Exception as e:
+                try:
+                    os.remove(part_path)
+                except OSError:
+                    pass
+                logger.error(f"Update download failed: {e}")
+                self.download_failed.emit(str(e))
+
+        def on_timeout():
+            _fail(f"no data for {DOWNLOAD_INACTIVITY_TIMEOUT_MS // 1000}s; "
+                  "connection stalled", keep_prefix=True)
+
+        def _fall_back_to_single(reason: str):
+            """A range request answered 200: drop the split and stream whole.
+
+            The HEAD probe advertised ranges, but the GET ignored the Range
+            header and sent the whole asset. The bytes already read belong to
+            one offset, not their segments', so the file is discarded and the
+            ordinary single stream fetches it from zero.
+            """
+            if settled[0]:
+                return
+            settled[0] = True
+            _stop_watchdog()
+            _abort_all()
+            _close()
+            for seg in segments:
+                _release(seg)
+            self._download_replies = []
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+            logger.warning(f"Update download: {reason}; fetching it as one stream.")
+            self._download_single(url, destination_path, expected_sha256, version)
+
+        def on_ready(seg):
+            if settled[0]:
+                return
+            try:
+                watchdog.start()  # data flowed: restart the inactivity window
+                reply = seg["reply"]
+                if reply is None:
+                    return
+                status = reply.attribute(
+                    QNetworkRequest.Attribute.HttpStatusCodeAttribute)
+                if status == 200:
+                    fallback_started[0] = True
+                    _fall_back_to_single(
+                        "a parallel range was answered with 200 instead of 206")
+                    return
+                data = bytes(reply.readAll())
+                if data:
+                    _store(seg, data)
+            except OSError as e:
+                _release(seg)
+                _fail(str(e), keep_prefix=True)
+            except Exception:
+                logger.exception("Update download segment read raised; containing the error.")
+
+        def on_segment_finished(seg):
+            reply = seg["reply"]
+            if reply is None:
+                return
+            if settled[0]:
+                _release(seg)
+                return
+            error = QNetworkReply.NetworkError.NoError
+            status = None
+            message = ""
+            try:
+                error = reply.error()
+                status = reply.attribute(
+                    QNetworkRequest.Attribute.HttpStatusCodeAttribute)
+                if error != QNetworkReply.NetworkError.NoError:
+                    message = self._error_text(reply)
+                if (error == QNetworkReply.NetworkError.NoError
+                        and status == 200 and not fallback_started[0]):
+                    fallback_started[0] = True
+                    _release(seg)
+                    _fall_back_to_single(
+                        "a parallel range was answered with 200 instead of 206")
+                    return
+                if reply.bytesAvailable():
+                    tail = bytes(reply.readAll())
+                    if tail:
+                        _store(seg, tail)
+            except OSError as e:
+                _release(seg)
+                _fail(str(e), keep_prefix=True)
+                return
+            except Exception:
+                logger.exception("Update download segment handler raised; containing the error.")
+                error = QNetworkReply.NetworkError.UnknownNetworkError
+            _release(seg)
+            if error == QNetworkReply.NetworkError.OperationCanceledError:
+                _fail("canceled")
+                return
+            if error != QNetworkReply.NetworkError.NoError:
+                _fail(message, keep_prefix=True)
+                return
+            if status != 206:
+                _fail(f"a parallel range was answered with {status} instead of 206",
+                      keep_prefix=True)
+                return
+            if seg["received"] != seg["length"]:
+                _fail(f"a parallel range came up short ({seg['received']} of "
+                      f"{seg['length']} bytes)", keep_prefix=True)
+                return
+            seg["done"] = True
+            # A finished segment is a milestone, not a chunk: report it even
+            # inside the throttle window, so the counter always shows the last
+            # whole range boundary it reached.
+            last_report[0] = time.monotonic()
+            self.download_progress.emit(received_total[0], size)
+            if all(item["done"] for item in segments):
+                _finish()
+
+        self._download_replies = []
+        for seg in segments:
+            request = QNetworkRequest(QUrl(url))
+            request.setTransferTimeout(0)
+            request.setAttribute(
+                QNetworkRequest.Attribute.RedirectPolicyAttribute,
+                QNetworkRequest.RedirectPolicy.NoLessSafeRedirectPolicy)
+            # HTTP/2 would multiplex every range onto ONE connection, and six
+            # streams sharing one congestion window download slower than one
+            # stream (measured: 9.8 s against the single stream's 4.0 s). The
+            # split only pays when each range gets its own connection.
+            request.setAttribute(
+                QNetworkRequest.Attribute.Http2AllowedAttribute, False)
+            request.setRawHeader(
+                b"User-Agent",
+                f"{APP_CONFIG.APP_NAME}/{APP_CONFIG.APP_VERSION}".encode())
+            request.setRawHeader(
+                b"Range", f"bytes={seg['start']}-{seg['end']}".encode())
+            reply = self._manager.get(request)
+            seg["reply"] = reply
+            self._download_replies.append(reply)
+            reply.readyRead.connect(lambda seg=seg: on_ready(seg))
+            reply.finished.connect(lambda seg=seg: on_segment_finished(seg))
+        watchdog.timeout.connect(on_timeout)
+        watchdog.start()
+        self.download_progress.emit(0, size)
         return True
