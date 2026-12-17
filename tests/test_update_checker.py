@@ -2,9 +2,11 @@
 behaviour against a local HTTP server (check round-trips, streaming installer
 download, sha256 verification, cancel, truncated transfers, error paths).
 """
+import builtins
 import hashlib
 import json
 import logging
+import os
 import threading
 import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,6 +19,7 @@ from config import APP_CONFIG
 from core.update_checker import (APP_STATE_CURRENT, APP_STATE_FAILED,
                                  APP_STATE_LIMITED, APP_STATE_SKIPPED,
                                  APP_STATE_UNAVAILABLE, APP_STATE_UPDATE_FOUND,
+                                 DOWNLOAD_SEGMENTS,
                                  FAILURE_SERVER, FAILURE_SLOW, FAILURE_UNREACHABLE,
                                  HOLIDAYS_STATE_CURRENT, HOLIDAYS_STATE_FAILED,
                                  HOLIDAYS_STATE_UPDATED, HOLIDAYS_URL_ENV,
@@ -340,9 +343,42 @@ class _RouteHandler(BaseHTTPRequestHandler):
     routes: dict = {}      # class attr replaced per server instance
     hits: dict = {}        # path -> request count
     slow_gate = None       # optional threading.Event gate before answering
-    range_support = False  # answer a ``Range: bytes=N-`` with 206 + that slice
+    range_support = False  # answer a ``Range`` with 206 + that slice, and
+                           # advertise ``Accept-Ranges: bytes`` on a HEAD
+    ignore_range = False   # answer Range GETs with 200 + the whole body
     range_status = None    # or with this status, to refuse the range
+    head_status = None     # answer every HEAD with this status instead
+    head_gate = None       # or hold every HEAD until this Event is set
     request_headers: list = []
+    heads: list = []            # request headers of every HEAD (the size probe)
+    hold_range_start = None     # hold the answer to this range...
+    hold_release = None         # ...until this Event is set
+    hold_status = 500           # ...then answer it with this status
+
+    def do_HEAD(self):
+        # Not counted in ``hits``: a probe is not a body request, and every
+        # download assertion counts bodies.
+        self.heads.append(dict(self.headers.items()))
+        if self.head_gate is not None:
+            self.head_gate.wait(timeout=10)
+        if self.head_status:
+            self.send_response(self.head_status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        route = self.routes.get(self.path)
+        if route is None:
+            self.send_error(404)
+            return
+        status, headers, body = route
+        self.send_response(status)
+        for key, value in headers.items():
+            if key.lower() != "content-length":
+                self.send_header(key, value)
+        self.send_header("Content-Length", str(len(body)))
+        if self.range_support:
+            self.send_header("Accept-Ranges", "bytes")
+        self.end_headers()
 
     def do_GET(self):
         # NOTE: self.routes/self.hits resolve to the per-fixture subclass
@@ -358,20 +394,30 @@ class _RouteHandler(BaseHTTPRequestHandler):
             # Block until released (capped: never wedge the suite).
             self.slow_gate.wait(timeout=5)
         range_header = (self.headers.get("Range") or "").strip()
-        if range_header and (self.range_support or self.range_status):
+        if (range_header and not self.ignore_range
+                and (self.range_support or self.range_status)):
             if self.range_status:
                 self.send_response(self.range_status)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            start = _range_start(range_header, len(body))
-            if start:
+            span = _range_span(range_header, len(body))
+            if span:
+                start, end = span
+                if (self.hold_range_start is not None
+                        and start == self.hold_range_start):
+                    if self.hold_release is not None:
+                        self.hold_release.wait(timeout=10)
+                    self.send_response(self.hold_status)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 self.send_response(206)
-                self.send_header(
-                    "Content-Range", f"bytes {start}-{len(body) - 1}/{len(body)}")
-                self.send_header("Content-Length", str(len(body) - start))
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(body)}")
+                self.send_header("Content-Length", str(end - start + 1))
+                self.send_header("Accept-Ranges", "bytes")
                 self.end_headers()
-                self.wfile.write(body[start:])
+                self.wfile.write(body[start:end + 1])
                 return
         self.send_response(status)
         for key, value in headers.items():
@@ -384,16 +430,28 @@ class _RouteHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def handle_error(self, request, client_address):
+        # A cancelled or timed-out transfer closes its socket mid-body by
+        # design; the default traceback is noise from the test double.
+        pass
 
-def _range_start(range_header: str, size: int):
-    """The first byte a ``bytes=N-`` request asks for, or None."""
-    if not range_header.lower().startswith("bytes=") or not range_header.endswith("-"):
+
+def _range_span(range_header: str, size: int):
+    """The (start, end) a ``bytes=N-`` or ``bytes=N-M`` request asks for."""
+    if not range_header.lower().startswith("bytes="):
         return None
+    first, _, last = range_header[len("bytes="):].strip().partition("-")
     try:
-        start = int(range_header[len("bytes="):-1])
+        start = int(first)
+        end = int(last) if last else size - 1
     except ValueError:
         return None
-    return start if 0 < start < size else None
+    if not 0 <= start < size:
+        return None
+    end = min(end, size - 1)
+    if end < start:
+        return None
+    return start, end
 
 
 @pytest.fixture
@@ -403,6 +461,11 @@ def http_server():
     handler.routes = {}
     handler.hits = {}
     handler.request_headers = []
+    handler.heads = []
+    handler.hold_range_start = None
+    handler.hold_release = None
+    handler.ignore_range = False
+    handler.head_gate = None
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -1265,6 +1328,285 @@ def test_download_restart_happens_only_once(http_server, checker, qtbot, tmp_pat
     assert handler.hits["/installer.exe"] == 2
 
 
+# --- parallel transfer: the fresh-download fast path -------------------------
+
+_SEGMENT_SPAN = 700_000
+# Over DOWNLOAD_SEGMENT_MIN_BYTES, and exactly six equal spans of _SEGMENT_SPAN.
+_SEGMENTED_SIZE = DOWNLOAD_SEGMENTS * _SEGMENT_SPAN
+
+
+def _segmented_payload(size: int = _SEGMENTED_SIZE) -> bytes:
+    return b"0123456789abcdef" * (size // 16) + b"x" * (size % 16)
+
+
+def _segment_spans(request_headers):
+    return (sorted(_range_span(h["Range"], _SEGMENTED_SIZE)
+                   for h in request_headers if h.get("Range")))
+
+
+def test_download_splits_a_large_asset_into_parallel_ranges(http_server, checker, qtbot, tmp_path):
+    """A fresh transfer over the floor is fetched as six byte ranges in one
+    pass, and the assembled file still has to pass the digest."""
+    handler, base = http_server
+    handler.range_support = True
+    payload = _segmented_payload()
+    handler.routes["/installer.exe"] = (200, {}, payload)
+    destination = tmp_path / "ShamsiTraySetup-99.0.0.exe"
+    part = destination.with_name(destination.name + ".part")
+
+    progress = []
+    checker.download_progress.connect(lambda r, t: progress.append((r, t)))
+    with qtbot.waitSignal(checker.update_downloaded, timeout=20000) as blocker:
+        checker.download_update(f"{base}/installer.exe", destination,
+                                hashlib.sha256(payload).hexdigest(), "99.0.0")
+
+    assert blocker.args == [str(destination), "99.0.0",
+                            hashlib.sha256(payload).hexdigest()]
+    assert destination.read_bytes() == payload
+    assert not part.exists()
+    assert len(handler.heads) == 1                    # one probe, once
+    spans = _segment_spans(handler.request_headers)
+    assert len(spans) == DOWNLOAD_SEGMENTS
+    assert spans[0][0] == 0
+    assert all(left[1] + 1 == right[0] for left, right in zip(spans, spans[1:]))
+    assert spans[-1][1] == len(payload) - 1
+    assert progress[-1] == (len(payload), len(payload))
+
+
+def test_download_keeps_one_stream_when_the_server_offers_no_ranges(http_server, checker, qtbot, tmp_path):
+    """A probe that comes back without range support takes the old path."""
+    handler, base = http_server
+    payload = _segmented_payload()
+    handler.routes["/installer.exe"] = (200, {}, payload)
+    destination = tmp_path / "ShamsiTraySetup-99.0.0.exe"
+
+    with qtbot.waitSignal(checker.update_downloaded, timeout=20000) as blocker:
+        checker.download_update(f"{base}/installer.exe", destination,
+                                hashlib.sha256(payload).hexdigest())
+
+    assert blocker.args == [str(destination), "",
+                            hashlib.sha256(payload).hexdigest()]
+    assert destination.read_bytes() == payload
+    assert len(handler.heads) == 1
+    assert handler.hits["/installer.exe"] == 1
+    assert all("Range" not in h for h in handler.request_headers)
+
+
+def test_download_falls_back_to_one_stream_when_range_gets_get_200(
+        http_server, checker, qtbot, tmp_path):
+    """A server can advertise Accept-Ranges on HEAD and still ignore Range on
+    GET; the split is dropped and the asset fetched whole, never spliced into
+    segment offsets."""
+    handler, base = http_server
+    handler.range_support = True
+    handler.ignore_range = True
+    payload = _segmented_payload()
+    handler.routes["/installer.exe"] = (200, {}, payload)
+    destination = tmp_path / "ShamsiTraySetup-99.0.0.exe"
+    part = destination.with_name(destination.name + ".part")
+
+    failed = []
+    checker.download_failed.connect(lambda reason: failed.append(reason))
+    with qtbot.waitSignal(checker.update_downloaded, timeout=20000) as blocker:
+        checker.download_update(f"{base}/installer.exe", destination,
+                                hashlib.sha256(payload).hexdigest(), "99.0.0")
+
+    assert failed == []
+    assert blocker.args == [str(destination), "99.0.0",
+                            hashlib.sha256(payload).hexdigest()]
+    assert destination.read_bytes() == payload
+    assert not part.exists()
+    plain = [h for h in handler.request_headers if h.get("Range") is None]
+    assert len(plain) == 1                 # the single-stream fallback
+    assert any(h.get("Range") for h in handler.request_headers)
+
+
+def test_cancel_download_during_the_size_probe(http_server, checker, qtbot, tmp_path):
+    """Cancel before HEAD answers aborts the probe and leaves no .part."""
+    handler, base = http_server
+    handler.range_support = True
+    handler.head_gate = threading.Event()
+    payload = _segmented_payload()
+    handler.routes["/installer.exe"] = (200, {}, payload)
+    destination = tmp_path / "ShamsiTraySetup-99.0.0.exe"
+    part = destination.with_name(destination.name + ".part")
+
+    failed = []
+    checker.download_failed.connect(lambda reason: failed.append(reason))
+    try:
+        assert checker.download_update(f"{base}/installer.exe", destination,
+                                       hashlib.sha256(payload).hexdigest()) is True
+        qtbot.waitUntil(lambda: bool(handler.heads), timeout=5000)
+        assert checker.is_downloading()
+        checker.cancel_download()
+        assert not checker.is_downloading()
+        handler.head_gate.set()
+        qtbot.waitUntil(lambda: bool(failed), timeout=10000)
+    finally:
+        handler.head_gate.set()
+
+    assert failed == ["canceled"]
+    assert not destination.exists()
+    assert not part.exists()
+    assert handler.hits.get("/installer.exe", 0) == 0
+
+
+def test_a_disk_write_failure_mid_download_fails_cleanly(
+        http_server, checker, qtbot, tmp_path, monkeypatch):
+    """An OSError while storing a segment must surface as download_failed, not
+    escape a Qt slot and abort the process."""
+    handler, base = http_server
+    handler.range_support = True
+    payload = _segmented_payload()
+    handler.routes["/installer.exe"] = (200, {}, payload)
+    destination = tmp_path / "ShamsiTraySetup-99.0.0.exe"
+    part = destination.with_name(destination.name + ".part")
+    part_path = os.fspath(part)
+
+    class _FailWrite:
+        def __init__(self, wrapped):
+            self._wrapped = wrapped
+
+        def write(self, data):
+            raise OSError("disk full")
+
+        def __getattr__(self, name):
+            return getattr(self._wrapped, name)
+
+    real_open = builtins.open
+
+    def failing_open(file, mode="r", *args, **kwargs):
+        handle = real_open(file, mode, *args, **kwargs)
+        try:
+            path = os.fspath(file)
+        except TypeError:
+            return handle
+        if path == part_path and "w+" in mode:
+            return _FailWrite(handle)
+        return handle
+
+    monkeypatch.setattr(builtins, "open", failing_open)
+    failed = []
+    checker.download_failed.connect(lambda reason: failed.append(reason))
+    checker.download_update(f"{base}/installer.exe", destination,
+                            hashlib.sha256(payload).hexdigest())
+    qtbot.waitUntil(lambda: bool(failed), timeout=15000)
+
+    assert failed == ["disk full"]
+    assert not destination.exists()
+    assert not part.exists()
+    assert not checker.is_downloading()
+
+
+def test_download_keeps_one_stream_for_an_asset_under_the_floor(http_server, checker, qtbot, tmp_path):
+    """Splitting a small asset costs more round trips than it saves."""
+    handler, base = http_server
+    handler.range_support = True
+    payload = b"small installer bytes" * 2000
+    handler.routes["/installer.exe"] = (200, {}, payload)
+    destination = tmp_path / "ShamsiTraySetup-99.0.0.exe"
+
+    with qtbot.waitSignal(checker.update_downloaded, timeout=15000) as blocker:
+        checker.download_update(f"{base}/installer.exe", destination,
+                                hashlib.sha256(payload).hexdigest())
+
+    assert blocker.args == [str(destination), "",
+                            hashlib.sha256(payload).hexdigest()]
+    assert destination.read_bytes() == payload
+    assert handler.hits["/installer.exe"] == 1
+    assert all("Range" not in h for h in handler.request_headers)
+
+
+def test_download_falls_back_when_the_size_probe_is_refused(http_server, checker, qtbot, tmp_path):
+    """A server that will not answer a HEAD still gets the asset fetched."""
+    handler, base = http_server
+    handler.range_support = True
+    handler.head_status = 405
+    payload = _segmented_payload()
+    handler.routes["/installer.exe"] = (200, {}, payload)
+    destination = tmp_path / "ShamsiTraySetup-99.0.0.exe"
+
+    with qtbot.waitSignal(checker.update_downloaded, timeout=20000) as blocker:
+        checker.download_update(f"{base}/installer.exe", destination,
+                                hashlib.sha256(payload).hexdigest())
+
+    assert blocker.args == [str(destination), "",
+                            hashlib.sha256(payload).hexdigest()]
+    assert destination.read_bytes() == payload
+    assert len(handler.heads) == 1
+    assert handler.hits["/installer.exe"] == 1
+    assert all("Range" not in h for h in handler.request_headers)
+
+
+def test_cancel_download_stops_every_segment(http_server, checker, qtbot, tmp_path):
+    """Cancel covers the whole pool: nothing saved and no spent .part left."""
+    handler, base = http_server
+    handler.range_support = True
+    hold = threading.Event()
+    handler.hold_release = hold
+    handler.hold_range_start = 5 * _SEGMENT_SPAN      # hold the last segment
+    payload = _segmented_payload()
+    handler.routes["/installer.exe"] = (200, {}, payload)
+    destination = tmp_path / "ShamsiTraySetup-99.0.0.exe"
+    part = destination.with_name(destination.name + ".part")
+
+    progress = []
+    failed = []
+    checker.download_progress.connect(lambda r, t: progress.append((r, t)))
+    checker.download_failed.connect(lambda reason: failed.append(reason))
+    checker.download_update(f"{base}/installer.exe", destination,
+                            hashlib.sha256(payload).hexdigest())
+    qtbot.waitUntil(lambda: bool(progress) and progress[-1][0] >= 5 * _SEGMENT_SPAN,
+                    timeout=20000)
+    checker.cancel_download()
+    qtbot.waitUntil(lambda: bool(failed), timeout=10000)
+    hold.set()
+
+    assert failed == ["canceled"]
+    assert not destination.exists()
+    assert not part.exists()
+
+
+def test_a_failed_segment_keeps_the_contiguous_prefix_a_retry_resumes(http_server, checker, qtbot, tmp_path):
+    """A preallocated file is no prefix, so the retry gets only the run of
+    complete ranges from zero - and continues that as one stream."""
+    handler, base = http_server
+    handler.range_support = True
+    hold = threading.Event()
+    handler.hold_release = hold
+    handler.hold_range_start = 5 * _SEGMENT_SPAN      # the last range fails
+    payload = _segmented_payload()
+    handler.routes["/installer.exe"] = (200, {}, payload)
+    destination = tmp_path / "ShamsiTraySetup-99.0.0.exe"
+    part = destination.with_name(destination.name + ".part")
+
+    progress = []
+    failed = []
+    checker.download_progress.connect(lambda r, t: progress.append((r, t)))
+    checker.download_failed.connect(lambda reason: failed.append(reason))
+    checker.download_update(f"{base}/installer.exe", destination,
+                            hashlib.sha256(payload).hexdigest())
+    qtbot.waitUntil(lambda: bool(progress) and progress[-1][0] >= 5 * _SEGMENT_SPAN,
+                    timeout=20000)
+    hold.set()
+    qtbot.waitUntil(lambda: bool(failed), timeout=20000)
+
+    assert not destination.exists()
+    assert part.exists()
+    assert part.stat().st_size == 5 * _SEGMENT_SPAN
+    assert part.read_bytes() == payload[:5 * _SEGMENT_SPAN]
+
+    handler.hold_range_start = None
+    with qtbot.waitSignal(checker.update_downloaded, timeout=20000) as blocker:
+        checker.download_update(f"{base}/installer.exe", destination,
+                                hashlib.sha256(payload).hexdigest())
+    assert blocker.args == [str(destination), "",
+                            hashlib.sha256(payload).hexdigest()]
+    assert destination.read_bytes() == payload
+    assert not part.exists()
+    assert handler.request_headers[-1].get("Range") == f"bytes={5 * _SEGMENT_SPAN}-"
+
+
 def test_cancel_download_aborts_and_cleans_up(http_server, checker, qtbot, tmp_path):
     """A cancel while the server is stalled yields download_failed('canceled'),
     no destination file and no stray .part."""
@@ -1299,7 +1641,9 @@ def test_cancel_download_aborts_and_cleans_up(http_server, checker, qtbot, tmp_p
 
         checker.download_update(f"http://127.0.0.1:{server2.server_address[1]}/exe",
                                    destination, "")
-        assert gate.wait(timeout=5), "server never saw the request"
+        # A fresh transfer asks the server for its size first, so the body
+        # request arrives a turn later than the call that started it.
+        qtbot.waitUntil(gate.is_set, timeout=5000)
         checker.cancel_download()
         qtbot.waitUntil(lambda: bool(failed), timeout=10000)
         assert failed == ["canceled"]
