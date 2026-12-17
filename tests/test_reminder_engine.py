@@ -973,3 +973,49 @@ def test_allowed_snooze_kinds_far_from_the_event():
     fire_at = NOON.replace(hour=9)
     assert engine.allowed_snooze_kinds(
         TODAY + timedelta(days=7), fire_at, NOON) == engine.SNOOZE_KINDS
+
+
+# --- the custom ask's target rules ------------------------------------------------
+
+def test_snooze_target_for_clock_resolves_today_while_ahead():
+    """A clock still ahead of now lands today; the resolved target is
+    strictly in the future, so a resurface equal to now is never 'honest'."""
+    assert (engine.snooze_target_for_clock("12:30", NOON)
+            == datetime(2025, 10, 10, 12, 30))
+    assert engine.snooze_target_for_clock("12:00", NOON) == datetime(
+        2025, 10, 11, 12, 0)  # not ahead today, so tomorrow
+    assert engine.snooze_target_for_clock("11:59", NOON) == datetime(
+        2025, 10, 11, 11, 59)
+
+
+def test_snooze_target_for_clock_rejects_a_torn_clock():
+    for clock in (None, "", "12", "12:60", "24:00", "ab:cd", "12:00:00"):
+        assert engine.snooze_target_for_clock(clock, NOON) is None
+
+
+def test_snooze_target_allowed_is_ahead_and_on_or_before_the_event_day():
+    """One honesty rule for a kind and a custom clock alike: the target must
+    still be ahead of now (an arrived one is already due) and land on or
+    before the occurrence's own date, or the row could never come back."""
+    assert engine.snooze_target_allowed(
+        TODAY, NOON + timedelta(minutes=1), NOON)
+    assert engine.snooze_target_allowed(
+        TODAY, datetime(2025, 10, 10, 23, 59), NOON)
+    assert not engine.snooze_target_allowed(
+        TODAY, datetime(2025, 10, 11, 0, 1), NOON)  # past the event day
+    assert not engine.snooze_target_allowed(TODAY, NOON, NOON)  # already due
+    assert not engine.snooze_target_allowed(
+        TODAY, NOON - timedelta(minutes=1), NOON)
+
+
+def test_custom_snooze_available_keeps_todays_last_clock():
+    """The custom row has a target while today still has a minute ahead of
+    now; at 23:59 only tomorrow would remain, which the event day forbids."""
+    assert engine.custom_snooze_available(TODAY, NOON)
+    assert engine.custom_snooze_available(
+        TODAY, NOON.replace(hour=23, minute=58))
+    assert not engine.custom_snooze_available(
+        TODAY, NOON.replace(hour=23, minute=59))
+    # A day before the event, tomorrow's clocks are still honest.
+    assert engine.custom_snooze_available(
+        TODAY + timedelta(days=1), NOON.replace(hour=23, minute=59))

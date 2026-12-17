@@ -639,6 +639,11 @@ SNOOZE_HOUR_KIND = "1h"
 SNOOZE_DAY_KIND = "day"
 SNOOZE_KINDS = (SNOOZE_MINUTES_KIND, SNOOZE_HOUR_KIND, SNOOZE_DAY_KIND)
 
+# The «زمان دلخواه…» row's id. Deliberately not a member of SNOOZE_KINDS: a
+# kind names a fixed resurface rule, while this one names an ask - the user
+# picks the clock, so the target rides the ask instead.
+SNOOZE_CUSTOM_KIND = "at"
+
 SNOOZE_MINUTES = 10
 
 
@@ -661,6 +666,54 @@ def snooze_until(kind: str, now: datetime, fire_at: datetime) -> datetime:
     raise ValueError(f"unknown snooze kind {kind!r}")
 
 
+def snooze_target_for_clock(clock: str, now: datetime) -> Optional[datetime]:
+    """The next datetime at ``clock`` ("HH:MM"): today when that time is
+    still ahead of ``now``, tomorrow when it is not.
+
+    A target has to be strictly ahead of the clock it is measured against: a
+    resurface time equal to ``now`` is already due, so it would come back at
+    once and read as if the snooze never happened. None for anything that is
+    not a whole time of day.
+    """
+    try:
+        hour_text, minute_text = str(clock).split(":")
+        hour, minute = int(hour_text), int(minute_text)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    target = datetime.combine(now.date(), time(hour, minute))
+    if target > now:
+        return target
+    return target + timedelta(days=1)
+
+
+def snooze_target_allowed(occurrence: jdatetime.date, until: datetime,
+                          now: datetime) -> bool:
+    """Whether a resurface time is honest for this row.
+
+    A target is honest exactly when it is still ahead of the clock - an
+    arrived target is already due, so storing it would do nothing - and lands
+    on or before the occurrence's own date: a snooze past the event day could
+    never surface its row again, because :func:`due_reminders` skips passed
+    occurrences. One rule for both a kind's computed resurface and a target
+    the user named.
+    """
+    return until > now and until.date() <= occurrence.togregorian()
+
+
+def custom_snooze_available(occurrence: jdatetime.date, now: datetime) -> bool:
+    """Whether the «زمان دلخواه…» row has any honest target left.
+
+    Today's last clock (23:59) is reachable while it is still ahead of
+    ``now``; once the day has spent it only tomorrow's clocks remain, and
+    those are honest only while tomorrow is still on or before the event day.
+    """
+    if now < datetime.combine(now.date(), time(23, 59)):
+        return True
+    return now.date() + timedelta(days=1) <= occurrence.togregorian()
+
+
 def prune_snoozes(snoozes: Dict[str, datetime],
                   now: datetime) -> Dict[str, datetime]:
     """The stored snooze map reduced to what still holds a row back.
@@ -678,11 +731,11 @@ def allowed_snooze_kinds(occurrence: jdatetime.date, fire_at: datetime,
     """The «بعداً» kinds that may still be offered for this row, in
     :data:`SNOOZE_KINDS` order.
 
-    A kind is allowed exactly when :func:`snooze_until`'s resurface lands
-    on or before the occurrence's own date: a snooze past the event day
-    could never surface its row again (``due_reminders`` skips passed
-    occurrences), so offering it would promise a return the evaluate could
-    never keep. On the event day the relative kinds die as midnight
+    A kind is allowed exactly when :func:`snooze_until`'s resurface is an
+    honest target for the row (:func:`snooze_target_allowed`): a snooze past
+    the event day could never surface its row again (``due_reminders`` skips
+    passed occurrences), so offering it would promise a return the evaluate
+    could never keep. On the event day the relative kinds die as midnight
     approaches - ten minutes stops at 23:50, the hour at 23:00 - and «فردا»
     is gone all day; a day before, all three still hold, since a «فردا»
     landing on the event day at the reminder's own clock is still on time.
@@ -692,7 +745,7 @@ def allowed_snooze_kinds(occurrence: jdatetime.date, fire_at: datetime,
     allowed = []
     for kind in SNOOZE_KINDS:
         resurface = snooze_until(kind, now, fire_at)
-        if resurface.date() <= occurrence.togregorian():
+        if snooze_target_allowed(occurrence, resurface, now):
             allowed.append(kind)
     return tuple(allowed)
 

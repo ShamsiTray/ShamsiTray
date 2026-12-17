@@ -30,15 +30,18 @@ from portable_common import (AutostartBusyError, app_folder_in_temp,
                              autostart_run_lock, normalize_version,
                              version_fits_file_resource)
 from core.reminder_engine import (
+    SNOOZE_CUSTOM_KIND,
     SNOOZE_KINDS,
     allowed_snooze_kinds,
     collapse_due,
+    custom_snooze_available,
     due_reminders,
     newly_armed_past,
     parse_ack_id,
     prune_ack_ids,
     prune_snoozes,
     reminder_map,
+    snooze_target_allowed,
     snooze_until,
 )
 from ui.windows.calendar_window import PersianCalendarWidget
@@ -2014,9 +2017,10 @@ class SystemTrayIcon(QSystemTrayIcon):
             key,
             {value: until.isoformat() for value, until in snoozes.items()})
 
-    def _snooze_reminder(self, ack_ids: list, kind: str) -> None:
+    def _snooze_reminder(self, ack_ids: list, kind: str,
+                         target: Optional[datetime.datetime] = None) -> None:
         """Snooze one card row's id group: the rows leave the card now and
-        return at the kind's resurface time.
+        return at the choice's resurface time.
 
         A collapsed row stands for every accumulated due day of its event
         (the row's ``ids``), so the ask carries the whole group and each day
@@ -2026,16 +2030,25 @@ class SystemTrayIcon(QSystemTrayIcon):
         now an honest stored snooze rather than the acknowledgment it used
         to be.
 
+        ``kind`` is one of the engine's fixed spans, or ``SNOOZE_CUSTOM_KIND``
+        for the «زمان دلخواه» row: that ask names no span, so the card turns
+        into its clock strip (``begin_custom_snooze``) with ``target`` None,
+        and the clock the user commits comes back through
+        ``_apply_custom_snooze`` - a fresh re-check, since the minute can
+        move while the strip sits open.
+
         The ask re-checks the facts it was shown against the live store
         (the ``ask_is_stale`` rule): the row must still be on the card and
         each id still due before anything is stored - stale ids are dropped
         from the group, and a group with nothing left changes nothing. A
-        kind whose resurface would land past the event day is refused the
-        same way: the menu never offered it, the event loop an open menu
-        runs can still move the minute underneath it, and a
-        stored-but-never-surfacing snooze is the dishonest outcome
-        (:func:`allowed_snooze_kinds`)."""
-        if kind not in SNOOZE_KINDS or self.reminder_card is None:
+        resurface that is not an honest target is refused the same way: the
+        menu never offered an impossible kind, but it runs its own event loop
+        and the minute can move under it, so a target that stopped being
+        honest is never stored (:func:`snooze_target_allowed`)."""
+        is_custom = kind == SNOOZE_CUSTOM_KIND
+        if not is_custom and kind not in SNOOZE_KINDS:
+            return
+        if self.reminder_card is None:
             return
         row = next((item for item in self.reminder_card._rows
                     if list(item.ids) == list(ack_ids)), None)
@@ -2049,9 +2062,49 @@ class SystemTrayIcon(QSystemTrayIcon):
         ids = [value for value in row.ids if value in due]
         if not ids:
             return
-        if kind not in allowed_snooze_kinds(row.occurrence, row.fire_at, now):
+        if is_custom:
+            if target is None:
+                # The clock is the user's to name, so the card itself turns
+                # into the strip - no dialog, no second surface to find.
+                self.reminder_card.begin_custom_snooze(
+                    ids, row.occurrence, now, row.fire_at.strftime("%H:%M"))
+                return
+            if not snooze_target_allowed(row.occurrence, target, now):
+                return
+            until = target
+        else:
+            if kind not in allowed_snooze_kinds(row.occurrence, row.fire_at, now):
+                return
+            until = snooze_until(kind, now, row.fire_at)
+        self._store_snooze(ids, until, now)
+
+    def _apply_custom_snooze(self, ack_ids: list, target,
+                             occurrence) -> None:
+        """The strip's clock was committed: store the explicit target.
+
+        The strip runs no event loop of its own (it is the card's surface),
+        but a minute tick can still fire while it sits open, so both of its
+        verdicts are re-read against a fresh clock: the honesty rule first
+        (a target now past the event day is refused) and then the stale-ask
+        rule (an id that stopped being due is dropped from the group). A
+        group with nothing left changes nothing."""
+        if target is None or self.reminder_card is None:
             return
-        until = snooze_until(kind, now, row.fire_at)
+        now = self._reminder_now()
+        if not snooze_target_allowed(occurrence, target, now):
+            return
+        today = jdatetime.date.fromgregorian(date=now.date())
+        stored = self._read_acked_reminders()
+        due = {item.ack_id for item in
+               due_reminders(self.user_events, now, acked=stored, today=today)}
+        ids = [value for value in ack_ids if value in due]
+        if not ids:
+            return
+        self._store_snooze(ids, target, now)
+
+    def _store_snooze(self, ids: list, until: datetime.datetime,
+                      now: datetime.datetime) -> None:
+        """Write one snooze round and let the card answer for it."""
         snoozed = self._read_snoozes()
         for value in ids:
             snoozed[value] = until
@@ -2059,7 +2112,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         # The confirmation rides in BEFORE the evaluate: the reconcile that
         # drops the row then finds the hold already set and keeps the card
         # up for the line even when this was the last row.
-        self.reminder_card.begin_snooze_confirmation(until, kind, ids)
+        self.reminder_card.begin_snooze_confirmation(until, now, ids)
         self._evaluate_reminders()
 
     def _undo_snooze(self, ack_ids: list) -> None:
@@ -2120,6 +2173,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         card.jump_requested.connect(self._jump_to_reminder_date)
         card.acknowledge_requested.connect(self._ack_reminder_ids)
         card.snooze_requested.connect(self._snooze_reminder)
+        card.custom_snooze_requested.connect(self._apply_custom_snooze)
         card.snooze_undo_requested.connect(self._undo_snooze)
         # An in-place confirmation leaving re-fits the card's height on its
         # own timer; the anchor belongs to the controller's positioning, so
@@ -2212,8 +2266,9 @@ class SystemTrayIcon(QSystemTrayIcon):
         for row in self.reminder_card._rows:
             item = items.get((row.key, row.occurrence))
             if item is not None:
-                row.set_snooze_kinds(
-                    allowed_snooze_kinds(item.occurrence, item.fire_at, now))
+                row.set_snooze_options(
+                    allowed_snooze_kinds(item.occurrence, item.fire_at, now),
+                    custom=custom_snooze_available(item.occurrence, now))
         if was_hidden and self.reminder_card.row_count():
             # A card that was down re-reads the tray's screen before it
             # surfaces: the monitor may have moved under it while hidden.
