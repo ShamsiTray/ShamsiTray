@@ -511,7 +511,7 @@ def test_reminder_row_walks_its_three_glyphs(reminder_card, qtbot):
                       row.ack_button)
     _assert_card_step(qtbot, card, row.ack_button, Qt.Key.Key_Left,
                       row.ack_button)
-    assert row.snooze_button.property("keyboardFocused") is True
+    assert row.ack_button.property("keyboardFocused") is True
 
 
 def test_reminder_rows_are_a_column_under_the_footer(reminder_card, qtbot):
