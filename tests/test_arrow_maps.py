@@ -581,7 +581,7 @@ def test_reminder_inline_snooze_line_is_its_own_dead_end(reminder_card, qtbot):
     nothing and ↓ still reaches the row below."""
     row = reminder_card._rows[0]
     reminder_card.begin_snooze_confirmation(
-        REMINDER_NOW + datetime.timedelta(minutes=10), "10m", row.ids)
+        REMINDER_NOW + datetime.timedelta(minutes=10), REMINDER_NOW, row.ids)
     line = reminder_card._entries[0]
     assert isinstance(line, SnoozeConfirmation)
     _assert_card_step(qtbot, reminder_card, line.undo_button, Qt.Key.Key_Left,
@@ -606,7 +606,8 @@ def test_reminder_lone_confirmation_is_a_dead_end_both_ways(qtbot):
                    REMINDER_NOW)
     qtbot.waitUntil(lambda: card.row_count() == 1)
     card.begin_snooze_confirmation(
-        REMINDER_NOW + datetime.timedelta(minutes=10), "10m", card._rows[0].ids)
+        REMINDER_NOW + datetime.timedelta(minutes=10), REMINDER_NOW,
+        card._rows[0].ids)
     qtbot.waitUntil(card.undo_snooze_button.isVisible)
     for key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down):
         _assert_card_step(qtbot, card, card.undo_snooze_button, key,
@@ -796,3 +797,34 @@ def test_manager_editor_checkbox_rows_cross_to_the_panel(qtbot):
     QTest.keyClick(editor.reminder_checkbox, Qt.Key.Key_Down)
     assert QApplication.focusWidget() in _widgets(
         editor.lead_picker.arrow_members())
+
+
+def test_reminder_custom_snooze_strip_is_one_line(qtbot):
+    """The «زمان دلخواه» answer turns the card into ONE row: «لغو» · «تعویق» ·
+    hour · minute, read left to right. The ends hold, and ↑/↓ have nowhere
+    to go - the rows and «باشه» are off the surface."""
+    card = ReminderCard()
+    qtbot.addWidget(card)
+    _activate(card)
+    card.reconcile([_card_item("0000-07-18", jdatetime.date(1404, 7, 18))],
+                   REMINDER_NOW)
+    qtbot.waitUntil(lambda: card.row_count() == 1)
+    card.begin_custom_snooze(card._rows[0].ids, jdatetime.date(1404, 7, 18),
+                             REMINDER_NOW, "09:00")
+    qtbot.waitUntil(card.snooze_confirm_button.isVisible)
+    hour = card.custom_clock._hour_cell
+    minute = card.custom_clock._minute_cell
+    _assert_card_step(qtbot, card, card.snooze_cancel_button,
+                      Qt.Key.Key_Left, card.snooze_cancel_button)
+    _assert_card_step(qtbot, card, card.snooze_cancel_button,
+                      Qt.Key.Key_Right, card.snooze_confirm_button)
+    _assert_card_step(qtbot, card, card.snooze_confirm_button,
+                      Qt.Key.Key_Right, hour)
+    _assert_card_step(qtbot, card, hour, Qt.Key.Key_Right, minute)
+    _assert_card_step(qtbot, card, minute, Qt.Key.Key_Right, minute)
+    _assert_card_step(qtbot, card, minute, Qt.Key.Key_Left, hour)
+    _assert_card_step(qtbot, card, hour, Qt.Key.Key_Left,
+                      card.snooze_confirm_button)
+    for key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+        _assert_card_step(qtbot, card, card.snooze_confirm_button, key,
+                          card.snooze_confirm_button)

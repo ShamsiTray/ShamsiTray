@@ -39,24 +39,26 @@ line is a statement about the moment the reminder surfaced, not a live clock.
 import os
 import sys
 import weakref
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import List, Optional, Sequence
 
 import jdatetime
 from PySide6.QtCore import QEvent, QObject, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon, QPainter
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLayout, QMenu,
-                               QScrollArea, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
+                               QLayout, QMenu, QScrollArea, QSizePolicy,
+                               QVBoxLayout, QWidget)
 
 from config import APP_CONFIG
-from core.reminder_engine import (SNOOZE_DAY_KIND, SNOOZE_HOUR_KIND,
-                                  SNOOZE_MINUTES_KIND, SNOOZE_KINDS,
-                                  CollapsedDue, is_late)
+from core.reminder_engine import (SNOOZE_CUSTOM_KIND, SNOOZE_DAY_KIND,
+                                  SNOOZE_HOUR_KIND, SNOOZE_MINUTES_KIND,
+                                  SNOOZE_KINDS, CollapsedDue, is_late,
+                                  snooze_target_allowed,
+                                  snooze_target_for_clock)
 from ui.widgets.arrow_navigation import (NO_TARGET, ArrowMember, ArrowRow,
                                          install_arrow_rows)
 from ui.widgets.menu_widgets import PaintedSeparatorMenu
-from ui.widgets.reminder_controls import reminder_span_color
+from ui.widgets.reminder_controls import TimeField, reminder_span_color
 from ui.widgets.snooze_progress import SnoozeProgress
 from ui.widgets.tooltip import FocusTooltipButton
 from utils.date_utils import (format_jalali_day_month, format_jalali_long,
@@ -65,10 +67,11 @@ from utils.display_text import RLM
 from utils.event_io import anchored, truncate_preview
 from utils.logger import setup_logging
 from utils.ui_helpers import (CoverVerdict, FocusRingButton, HWND_TOPMOST,
-                              HoverDriverMixin, accent_button_stylesheet,
-                              focus_ring_ink, keyboard_focus_ring_css,
-                              legible_on, mix_colors, muted_ink,
-                              paint_rounded_card, process_exe_name,
+                              HoverDriverMixin, KEYBOARD_FOCUS_PROPERTY,
+                              accent_button_stylesheet, error_color,
+                              focus_ring_ink, ghost_button_stylesheet,
+                              keyboard_focus_ring_css, legible_on, mix_colors,
+                              muted_ink, paint_rounded_card, process_exe_name,
                               scrollbar_stylesheet, win32_cover_verdict,
                               win32_has_topmost_style, win32_z_move)
 
@@ -125,7 +128,40 @@ SNOOZE_KIND_LABELS = {
     SNOOZE_HOUR_KIND: "۱ ساعت دیگر",
     SNOOZE_DAY_KIND: "فردا",
 }
+# The menu's last row: the clock is the user's to name, so it is not a kind
+# (no fixed resurface rule) and the choice turns the card into the clock
+# strip instead of deferring at once.
+SNOOZE_CUSTOM_LABEL = "زمان دلخواه"
 UNDO_SNOOZE_ACTION_NAME = "بازگردانی"
+
+# The clock strip's own wording: the two answers, the clock field's reader
+# name, and the refusal the confirm blocks on (the picked clock can only
+# land after the event day, so the snooze could never bring the row back).
+SNOOZE_CONFIRM_CAPTION = "تعویق"
+SNOOZE_CANCEL_CAPTION = "لغو"
+CLOCK_ACCESSIBLE_NAME = "ساعت بازگشت یادآوری"
+SNOOZE_PAST_TEXT = "بعد از روز رویداد است."
+# The strip's one row is the clock field's own height (the editor's chips),
+# so the whole surface is the card's margins plus this row: 380x50.
+SNOOZE_STRIP_ROW_HEIGHT = 26
+
+
+def snooze_target_text(target: datetime, now: datetime) -> str:
+    """The strip's sentence: which day the picked clock lands on.
+
+    Today and tomorrow say their word beside the clock; anything further
+    names its Jalali day, the row's own late-line shape. The sentence opens
+    on a strong RTL word, so the digit run renders correctly without a
+    bidi mark.
+    """
+    clock = to_persian_digits(target.strftime("%H:%M"))
+    days = (target.date() - now.date()).days
+    if days == 0:
+        return f"امروز، ساعت\u00a0{clock}"
+    if days == 1:
+        return f"فردا، ساعت\u00a0{clock}"
+    day = jdatetime.date.fromgregorian(date=target.date())
+    return f"{format_jalali_day_month(day)}، ساعت\u00a0{clock}"
 
 
 def countdown_text(days_remaining: int) -> str:
@@ -158,16 +194,27 @@ def _zorder_trace_enabled() -> bool:
     return value not in ("", "0", "false", "no", "off")
 
 
-def snooze_confirmation_text(until: datetime, kind: str) -> str:
+def snooze_confirmation_text(until: datetime, now: datetime) -> str:
     """The snooze confirmation's wording: the real resurface time in
-    Persian digits. «فردا» names the day beside the clock - its resurface
-    is tomorrow at the reminder's own time, not this session's clock.
+    Persian digits. A target on a later day names that day beside the clock -
+    a «فردا» resurface is tomorrow at the reminder's own time, not this
+    session's clock.
 
     The wording opens on the strong RTL «تا», so the paragraph base is
     RTL and the digit run renders left-to-right inside it - correct
-    placement without a bidi mark."""
+    placement without a bidi mark. The day comes from the two dates, not
+    from the menu choice that produced the target: the clock alone is
+    ambiguous for anything landing after midnight, whichever row picked it.
+    """
     clock = to_persian_digits(until.strftime("%H:%M"))
-    when = f"فردا {clock}" if kind == SNOOZE_DAY_KIND else clock
+    days = (until.date() - now.date()).days
+    if days == 1:
+        when = f"فردا {clock}"
+    elif days > 1:
+        day = jdatetime.date.fromgregorian(date=until.date())
+        when = f"{format_jalali_day_month(day)}، ساعت\u00a0{clock}"
+    else:
+        when = clock
     return f"تا {when} به تعویق افتاد"
 
 
@@ -220,6 +267,66 @@ def confirmation_label_stylesheet(palette: dict) -> str:
             "background: transparent; border: none;")
 
 
+class _StripRow(QFrame):
+    """The clock strip's container, whose height the card sets on purpose.
+
+    On a multi-row card the strip holds the snoozed row's own slot and wears
+    that row's height, so the header, the other rows and «باشه» do not move -
+    the rule the in-place snooze line beside it follows. A plain container
+    answers its layout's hint (the 26px controls), and the rows list measures
+    the entries themselves, so the list would shrink by the difference the
+    moment the strip arrived. While the card sets one fixed height, that
+    height IS the hint.
+
+    Standing in a row's slot the strip also wears that row's block - its
+    field fill, hairline and radius, with the row's own inner padding - so
+    the ask reads as the block changing what it asks, not as the block
+    disappearing. A lone row's strip is the card's whole surface instead,
+    where it prints on the card's ground like the confirmation line beside
+    it.
+    """
+
+    # The replaced row's own inner padding, worn while the strip holds its
+    # slot (``ReminderRow``'s layout margins).
+    SLOT_MARGINS = (10, 8, 8, 8)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("ReminderStrip")
+        self.inline = False
+
+    def sizeHint(self) -> QSize:
+        hint = super().sizeHint()
+        if self.minimumHeight() == self.maximumHeight():
+            return QSize(hint.width(), self.minimumHeight())
+        return hint
+
+    def set_inline(self, inline: bool) -> None:
+        """Take the row's chrome (and padding) or give it back."""
+        inline = bool(inline)
+        if inline == self.inline:
+            return
+        self.inline = inline
+        left, top, right, bottom = self.SLOT_MARGINS if inline else (0, 0, 0, 0)
+        self.layout().setContentsMargins(left, top, right, bottom)
+        self.update_styles()
+
+    def update_styles(self) -> None:
+        palette = APP_CONFIG.get_current_palette()
+        kids = ("QFrame#ReminderStrip QLabel { border: none; "
+                "background: transparent; }")
+        if self.inline:
+            self.setStyleSheet(
+                f"QFrame#ReminderStrip {{ background-color: "
+                f"{palette['INPUT_BG_COLOR']}; border: 1px solid "
+                f"{palette['CALENDAR_BORDER_COLOR']}; border-radius: 10px; }}"
+                + kids)
+            return
+        self.setStyleSheet(
+            "QFrame#ReminderStrip { background: transparent; border: none; }"
+            + kids)
+
+
 class SnoozeConfirmation(QFrame):
     """The snoozed row's in-place stand-in on a card that still holds rows.
 
@@ -235,7 +342,7 @@ class SnoozeConfirmation(QFrame):
     undo_requested = Signal(object)  # this confirmation
     expired = Signal(object)         # this confirmation
 
-    def __init__(self, until: datetime, kind: str, ids: Sequence[str],
+    def __init__(self, until: datetime, now: datetime, ids: Sequence[str],
                  identity, height: int, parent=None):
         super().__init__(parent)
         self.setObjectName("SnoozeConfirmation")
@@ -252,7 +359,7 @@ class SnoozeConfirmation(QFrame):
         layout.setSpacing(6)
         self.glyph = QLabel(APP_CONFIG.FAS.FA_CLOCK)
         layout.addWidget(self.glyph)
-        self.label = QLabel(snooze_confirmation_text(until, kind))
+        self.label = QLabel(snooze_confirmation_text(until, now))
         self.label.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.label)
         layout.addStretch(1)
@@ -311,7 +418,10 @@ class ReminderRow(QFrame):
 
     jump_requested = Signal(str, object)  # key, occurrence
     ack_requested = Signal(list)          # the row's ack id group
-    snooze_requested = Signal(list, str)  # ack id group, snooze kind
+    # ack id group, snooze kind (SNOOZE_CUSTOM_KIND for the «زمان دلخواه…»
+    # row), and the explicit resurface time a custom ask named (None for a
+    # kind, whose resurface the engine computes).
+    snooze_requested = Signal(list, str, object)
 
     def __init__(self, item: CollapsedDue, now: datetime, parent=None,
                  resurfaced: bool = False):
@@ -327,8 +437,10 @@ class ReminderRow(QFrame):
         # shares.
         self.fire_at = item.fire_at
         # The «بعداً» kinds this row may offer; the controller narrows them
-        # to the ones whose resurface still lands on or before the event day.
+        # to the ones whose resurface is still an honest target for the
+        # occurrence, and says whether the «زمان دلخواه…» row has one left.
         self._snooze_kinds = SNOOZE_KINDS
+        self._snooze_custom = True
         # Frozen at first display: the line says the reminder surfaced late,
         # not that it is late right now - a later reconcile never re-judges.
         # A resurfaced row carries no line: its resurface was the user's own
@@ -419,22 +531,30 @@ class ReminderRow(QFrame):
         closing a choice worth having."""
         self.ack_button.setVisible(visible)
 
-    def set_snooze_kinds(self, kinds: Sequence[str]) -> None:
-        """Narrow the «بعداً» menu to the kinds still honest for this row.
+    def set_snooze_options(self, kinds: Sequence[str], *,
+                           custom: bool) -> None:
+        """Narrow the «بعداً» menu to the choices still honest for this row.
 
-        A kind whose resurface would land past the event day could never
-        surface a row again, so it is not offered; with nothing left the
-        button hides outright. Hiding costs no height (the two text lines
-        dominate the row's hint) and never promises a menu the controller
-        would refuse."""
+        A kind whose resurface would not be an honest target is not offered;
+        ``custom`` says whether the «زمان دلخواه…» row still has a clock that
+        could be. With nothing left at all the button hides outright. Hiding
+        costs no height (the two text lines dominate the row's hint) and
+        never promises a menu the controller would refuse."""
         self._snooze_kinds = tuple(kinds)
-        self.snooze_button.setVisible(bool(self._snooze_kinds))
+        self._snooze_custom = bool(custom)
+        self.snooze_button.setVisible(
+            bool(self._snooze_kinds) or self._snooze_custom)
 
     def _build_snooze_menu(self) -> QMenu:
-        """The «بعداً» menu: one action per kind this row still offers, the
-        shared popup chrome dressed for plain actions (the app font, the
-        padded hover row, separators painted by the menu itself - full menu
-        width, device-snapped, the tray and day menus' own divider recipe).
+        """The «بعداً» menu: one action per kind this row still offers, then
+        the «زمان دلخواه» row - the shared popup chrome dressed for plain
+        actions (the app font, the padded hover row, separators painted by the
+        menu itself - full menu width, device-snapped, the tray and day menus'
+        own divider recipe).
+
+        Every row is divided from its neighbour, the tray menu's own reading:
+        four answers of equal weight are a list, and a list whose rows sit
+        flush against each other reads as one paragraph.
 
         Each label leads with an RLM: the digits are weak, and a popup whose
         paragraph base resolves LTR strands «۱۰» at the far end («دقیقه دیگر
@@ -444,17 +564,20 @@ class ReminderRow(QFrame):
         popup's direction."""
         menu = PaintedSeparatorMenu(self)
         menu.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
-        for index, kind in enumerate(self._snooze_kinds):
+        choices = [(kind, SNOOZE_KIND_LABELS[kind]) for kind in self._snooze_kinds]
+        if self._snooze_custom:
+            choices.append((SNOOZE_CUSTOM_KIND, SNOOZE_CUSTOM_LABEL))
+        for index, (kind, caption) in enumerate(choices):
             if index:
                 menu.addSeparator()
-            action = menu.addAction(RLM + SNOOZE_KIND_LABELS[kind])
+            action = menu.addAction(RLM + caption)
             action.triggered.connect(
                 lambda _checked=False, kind=kind:
                 self._emit_after_menu_close(menu, kind))
         return menu
 
     def _open_snooze_menu(self) -> None:
-        if not self._snooze_kinds:
+        if not self._snooze_kinds and not self._snooze_custom:
             return
         menu = self._build_snooze_menu()
         card = self.window()
@@ -509,7 +632,8 @@ class ReminderRow(QFrame):
                                  _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE))
         timer.start(0)
 
-    def _emit_after_menu_close(self, menu: QMenu, kind: str) -> None:
+    def _emit_after_menu_close(self, menu: QMenu, kind: str,
+                               target: Optional[datetime] = None) -> None:
         """Close the menu first, then emit: the evaluate the choice triggers
         may drop this very row (a snoozed row leaves the card), and a row
         torn down while its menu still holds the grab is the sequencing
@@ -518,7 +642,7 @@ class ReminderRow(QFrame):
         A child timer, never a static singleShot: the deferral dies with this
         row - the timer and the payload are both parked on it."""
         menu.close()
-        self._snooze_deferral = (list(self.ids), kind)
+        self._snooze_deferral = (list(self.ids), kind, target)
         timer = QTimer(self)
         timer.setSingleShot(True)
         timer.timeout.connect(self._emit_deferred_snooze)
@@ -526,9 +650,9 @@ class ReminderRow(QFrame):
         timer.start(50)
 
     def _emit_deferred_snooze(self) -> None:
-        ack_ids, kind = self._snooze_deferral
+        ack_ids, kind, target = self._snooze_deferral
         self._snooze_deferral = None
-        self.snooze_requested.emit(ack_ids, kind)
+        self.snooze_requested.emit(ack_ids, kind, target)
 
     def _refresh_meta(self) -> None:
         palette = APP_CONFIG.get_current_palette()
@@ -594,8 +718,12 @@ class ReminderCard(HoverDriverMixin, QWidget):
 
     jump_requested = Signal(str, object)  # key, occurrence
     acknowledge_requested = Signal(list)  # ack ids
-    snooze_requested = Signal(list, str)  # ack id group, snooze kind
+    snooze_requested = Signal(list, str, object)  # ack ids, kind, target
     snooze_undo_requested = Signal(list)  # the confirmation's id group
+    # The strip's own answer: the id group it was opened for, the clock the
+    # user committed (the exact target a snooze stores) and the occurrence
+    # whose event day that target has to stay on or before.
+    custom_snooze_requested = Signal(list, object, object)
     # The card re-fitted its own height outside a controller round (an
     # in-place line left or returned its row): the controller's positioning
     # owns the screen anchor, so it must be re-applied.
@@ -747,6 +875,65 @@ class ReminderCard(HoverDriverMixin, QWidget):
         main_layout.addWidget(self.confirmation_row)
         self.confirmation_row.hide()
 
+        # The custom-snooze strip: the «زمان دلخواه» answer turns the whole
+        # card into ONE row - the clock, the day it lands on, «تعویق» and
+        # «لغو» - the confirmation shape's sibling. The clock opens on the
+        # row's own fire time, so naming that time again is one Enter away;
+        # the prefilled value is a real answer (there is no "not picked yet"
+        # state here, unlike the dialog this replaced). The strip is its own
+        # container so hiding it leaves no slot behind.
+        self.custom_row = _StripRow()
+        strip = QHBoxLayout(self.custom_row)
+        strip.setContentsMargins(0, 0, 0, 0)
+        # The confirmation line's own rhythm: the strip and the line are the
+        # same row read in the same place, so they share one spacing. It is
+        # also what gives the refusal sentence its room on a card narrow
+        # enough to need it (the rows list's rail takes a column of the
+        # strip's width there).
+        strip.setSpacing(6)
+        self.custom_glyph = QLabel(APP_CONFIG.FAS.FA_CLOCK)
+        strip.addWidget(self.custom_glyph)
+        self.custom_clock = TimeField()
+        self.custom_clock.setAccessibleName(CLOCK_ACCESSIBLE_NAME)
+        strip.addWidget(self.custom_clock)
+        self.custom_hint = QLabel("")
+        self.custom_hint.setTextFormat(Qt.TextFormat.PlainText)
+        # The sentence owns the row's slack instead of a spacer beside it:
+        # the refused wording is the strip's longest, and a fixed hint rect
+        # (the label's own size hint, which measures a hair under the glyphs)
+        # was the shape that clipped its last words. Right-aligned in RTL, the
+        # text still hugs the clock; only the room around it grows.
+        self.custom_hint.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                       QSizePolicy.Policy.Preferred)
+        strip.addWidget(self.custom_hint)
+        self.snooze_confirm_button = FocusRingButton(SNOOZE_CONFIRM_CAPTION)
+        self.snooze_confirm_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.snooze_confirm_button.clicked.connect(self._confirm_custom_snooze)
+        self.snooze_cancel_button = FocusRingButton(SNOOZE_CANCEL_CAPTION)
+        self.snooze_cancel_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.snooze_cancel_button.clicked.connect(self._cancel_custom_snooze)
+        for button in (self.snooze_confirm_button,
+                       self.snooze_cancel_button):
+            button.setFixedHeight(SNOOZE_STRIP_ROW_HEIGHT)
+            strip.addWidget(button)
+        main_layout.addWidget(self.custom_row)
+        self.custom_row.hide()
+        self.custom_clock.changed.connect(self._refresh_custom)
+        # The strip's facts: the id group it was opened for, the occurrence
+        # its target may not pass, the clock seam it judges against and the
+        # target the user's clock resolves to right now (None while the
+        # clock is torn or the target is refused).
+        self._custom_active = False
+        # True while the strip holds a row's own slot inside the rows list
+        # (a card that still has other rows), False when it is the whole
+        # surface (the lone row's card).
+        self._custom_inline = False
+        self._custom_slot_row: Optional[ReminderRow] = None
+        self._custom_ids: tuple = ()
+        self._custom_occurrence = None
+        self._custom_now = None
+        self._custom_target: Optional[datetime] = None
+
         # The hold: set while the confirmation shows, it keeps the empty
         # card visible for the line - the reconcile the snoozing evaluate
         # runs would otherwise close the card before the line is read.
@@ -803,8 +990,10 @@ class ReminderCard(HoverDriverMixin, QWidget):
         Each entry is one line - «✕» · «بعداً» · «نمایش در تقویم» for a due row,
         a lone «بازگردانی» for an in-place snooze line - and «باشه» sits in a
         line of its own under the rows, so ↑ from it reaches the nearest
-        control of the last row and ↓ has nowhere to go. Rows are re-declared
-        from ``_entries`` after every rebuild.
+        control of the last row and ↓ has nowhere to go. The custom-snooze
+        strip is one line too: «لغو» · «تعویق» · the hour cell · the minute
+        cell (read left to right; the clock is left-to-right inside the RTL
+        strip). Rows are re-declared from ``_entries`` after every rebuild.
         """
         self._arrow_group = install_arrow_rows(self, [])
         self._refresh_arrow_rows()
@@ -812,7 +1001,12 @@ class ReminderCard(HoverDriverMixin, QWidget):
     def _refresh_arrow_rows(self) -> None:
         rows = []
         for entry in self._entries:
-            if isinstance(entry, SnoozeConfirmation):
+            if entry is self.custom_row:
+                # The strip's one line, in place of the row it took over.
+                rows.append(ArrowRow(self.snooze_cancel_button,
+                                     self.snooze_confirm_button,
+                                     *self.custom_clock.arrow_members()))
+            elif isinstance(entry, SnoozeConfirmation):
                 rows.append(ArrowRow(entry.undo_button))
             else:
                 rows.append(ArrowRow(entry.ack_button, entry.snooze_button,
@@ -823,6 +1017,13 @@ class ReminderCard(HoverDriverMixin, QWidget):
         # directions; while hidden the map skips it.
         rows.append(ArrowRow(ArrowMember(self.undo_snooze_button,
                                          up=NO_TARGET, down=NO_TARGET)))
+        # The strip's one line when it owns the whole surface: «لغو»,
+        # «تعویق», then the clock's own pair (its members already read left
+        # to right). Holding a row's slot it was declared with the entries.
+        if not self._custom_inline:
+            rows.append(ArrowRow(self.snooze_cancel_button,
+                                 self.snooze_confirm_button,
+                                 *self.custom_clock.arrow_members()))
         self._arrow_group.set_rows(rows)
 
     # --- geometry ----------------------------------------------------------------
@@ -1089,7 +1290,11 @@ class ReminderCard(HoverDriverMixin, QWidget):
         deleted, or its reminder was removed). Fresh identities append in
         due order. An in-place snooze confirmation keeps its own slot: the
         due set no longer holds the row it stands for, and only its hold's
-        end or its undo takes it out. An undone row returns to the slot
+        end or its undo takes it out. The clock strip holding a row's slot
+        keeps it the same way - and its identity is spent for the round, so
+        no fresh row is appended beside it; a round that finds the reminder
+        retimed under it retires the strip instead (its ids could no longer
+        be snoozed). An undone row returns to the slot
         its line held (the pending return), never to the end. An empty
         display list hides the card - the controller decides when to show
         it again. ``resurfaced_ids`` are the ack ids walking back in from
@@ -1105,8 +1310,30 @@ class ReminderCard(HoverDriverMixin, QWidget):
         resurfaced = set(resurfaced_ids)
         previous_entries = list(self._entries)
         entries: List = []
-        kept_rows: List[ReminderRow] = []
+        seen = set()
         for entry in self._entries:
+            if entry is self.custom_row:
+                # The strip holding a row's slot: its facts are the ask the
+                # user is still answering, and only the answer (or «لغو»)
+                # takes it out. Its slot's identity is spent, so a round
+                # never appends the row it stands for beside it.
+                slot = self._custom_slot_row
+                if slot is None:
+                    continue
+                fresh = due_by_identity.get((slot.key, slot.occurrence))
+                if fresh is None or fresh.ids != slot.ids:
+                    # The row the strip was opened for was acked, retimed or
+                    # removed while the clock was open, so the ids the ask
+                    # carries can no longer be snoozed: the strip retires and
+                    # a still-due row takes its slot. (Unlike the snooze
+                    # line, an ask has nothing to remember once its subject
+                    # is gone - the controller's stale re-check would refuse
+                    # the pick anyway.)
+                    self._discard_custom_ask()
+                    continue
+                entries.append(entry)
+                seen.add((slot.key, slot.occurrence))
+                continue
             if isinstance(entry, SnoozeConfirmation):
                 entries.append(entry)
                 continue
@@ -1124,8 +1351,7 @@ class ReminderCard(HoverDriverMixin, QWidget):
                     fresh, now,
                     resurfaced=any(i in resurfaced for i in fresh.ids))
             entries.append(row)
-            kept_rows.append(row)
-        seen = {(row.key, row.occurrence) for row in kept_rows}
+            seen.add((row.key, row.occurrence))
         fresh_rows: List[ReminderRow] = []
         for item in due_items:
             identity = (item.key, item.occurrence)
@@ -1170,9 +1396,12 @@ class ReminderCard(HoverDriverMixin, QWidget):
             # the window that covered the card may be gone by now, and the
             # new row is the moment the user needs to see it.
             self._reassert_topmost()
-        # The snooze confirmation's hold: an emptied card stays up for the
-        # line, and the hold's own expiry closes it.
-        if not self._entries and self.isVisible() and not self._confirmation_active:
+        # The snooze confirmation's hold and the custom-snooze strip both
+        # keep an emptied card up on purpose: the first for its line, the
+        # second because the user is mid-ask and a card vanishing under the
+        # clock would throw the pick away.
+        if (not self._entries and self.isVisible()
+                and not self._confirmation_active and not self._custom_active):
             self.hide()
         self._sync_topmost_timer()
         return changed
@@ -1193,18 +1422,21 @@ class ReminderCard(HoverDriverMixin, QWidget):
             if widget in self._entries:
                 # The widget moves back into the layout below; the takeAt
                 # released it, so strip the parent first or Qt warns.
+                self._drop_pointer_focus(widget)
                 widget.setParent(None)
             else:
                 # A dropped entry leaves the layout in this pass, but its
                 # widget outlives the pass until the deferred delete runs -
                 # and it was never hidden, so it kept painting over the rows
                 # host (a card showing three rows for two entries).
+                self._drop_pointer_focus(widget)
                 widget.hide()
                 widget.deleteLater()
         for entry in self._entries:
             self.rows_layout.addWidget(entry)
             entry.show()
             self._wire_entry(entry)
+        self._sync_regions()
         self._refresh_arrow_rows()
         self._fit_rows_height()
 
@@ -1218,6 +1450,10 @@ class ReminderCard(HoverDriverMixin, QWidget):
         if getattr(entry, "_wired_to_card", False):
             return
         entry._wired_to_card = True
+        if entry is self.custom_row:
+            # The strip's answers are wired once at construction; it never
+            # forwards an ask the way a row does.
+            return
         if isinstance(entry, SnoozeConfirmation):
             entry.undo_requested.connect(self._undo_inline)
             entry.expired.connect(self._expire_inline)
@@ -1339,10 +1575,55 @@ class ReminderCard(HoverDriverMixin, QWidget):
         with rows arriving: that path restores the regions and lets the
         reconcile's one relayout fit the card, so the emptied chrome is
         never a size the window commits."""
-        self.header_row.setVisible(not active)
-        self.rows_scroll.setVisible(not active)
-        self.footer_row.setVisible(not active)
-        self.confirmation_row.setVisible(active)
+        self._confirmation_active = active
+        self._sync_regions()
+
+    def _drop_pointer_focus(self, *containers) -> None:
+        """Drop pointer-driven focus inside a surface about to leave.
+
+        Hiding the focused widget makes Qt advance focus to the next
+        focusable control with TabFocusReason, which arms a keyboard ring
+        on a control the pointer never touched - and lands focus on a
+        row's jump glyph when the strip closes. A pointer-driven focus is
+        cleared first; a keyboard-driven one keeps Qt's advance, so Tab
+        continuity and its ring stay.
+        """
+        focus = QApplication.focusWidget()
+        if focus is None:
+            return
+        if not any(container is focus or container.isAncestorOf(focus)
+                   for container in containers):
+            return
+        if focus.property(KEYBOARD_FOCUS_PROPERTY):
+            return
+        focus.clearFocus()
+
+    def _sync_regions(self) -> None:
+        """Show the one surface the card owes right now.
+
+        Three states decide it: a whole-surface ask (the lone row's
+        confirmation line or its clock strip) leaves the header, the rows
+        and «باشه» off the card; the strip holding a row's slot sits
+        inside the rows instead, so only the line takes the surface; and a
+        plain card shows its chrome. «باشه» follows the ROWS as well: with
+        every due row deferring into its own line there is nothing left to
+        acknowledge, so the button leaves rather than sitting there dead.
+        """
+        whole_surface = (self._confirmation_active
+                         or (self._custom_active and not self._custom_inline))
+        for widget, shown in (
+                (self.header_row, not whole_surface),
+                (self.rows_scroll, not whole_surface),
+                (self.footer_row, not whole_surface and bool(self._rows)),
+                (self.confirmation_row, self._confirmation_active),
+                (self.custom_row, self._custom_active)):
+            if not shown:
+                self._drop_pointer_focus(widget)
+        self.header_row.setVisible(not whole_surface)
+        self.rows_scroll.setVisible(not whole_surface)
+        self.footer_row.setVisible(not whole_surface and bool(self._rows))
+        self.confirmation_row.setVisible(self._confirmation_active)
+        self.custom_row.setVisible(self._custom_active)
 
     def _end_hold_for_rows(self) -> None:
         """End the lone line's hold because a row needs the surface.
@@ -1355,7 +1636,7 @@ class ReminderCard(HoverDriverMixin, QWidget):
         self._confirmation_progress.stop()
         self._apply_confirmation_regions(False)
 
-    def begin_snooze_confirmation(self, until: datetime, kind: str,
+    def begin_snooze_confirmation(self, until: datetime, now: datetime,
                                   ids: Sequence[str]) -> None:
         """Show the snooze confirmation and hold the card open for it.
 
@@ -1370,24 +1651,34 @@ class ReminderCard(HoverDriverMixin, QWidget):
         read. The undo carries the whole id group the line confirms - a
         collapsed row stands for every due chain day, so the undo must
         lift the deferral of every day it deferred. A repeat ask inside
-        the lone-row window re-words the line and restarts the hold."""
+        the lone-row window re-words the line and restarts the hold.
+
+        A clock strip still up when the answer lands gives its slot back
+        first, so the line takes exactly the place (and height) the strip
+        stood in - the ask is what the strip was for."""
         ids = tuple(ids)
-        row = next((item for item in self._rows if item.ids == ids), None)
+        if self._custom_active:
+            # The strip that asked this holds the surface: only its
+            # bookkeeping comes back, so the line replaces it in one frame
+            # instead of the card sizing itself twice inside this call.
+            self._leave_custom_mode(apply_frame=False)
+        row = next((item for item in self._rows
+                    if set(item.ids) & set(ids)), None)
         if row is not None and len(self._entries) > 1:
-            self._begin_inline_confirmation(row, until, kind, ids)
+            self._begin_inline_confirmation(row, until, now, ids)
             return
         self._confirmation_ids = ids
         self._confirmation_active = True
-        self.confirmation_label.setText(snooze_confirmation_text(until, kind))
+        self.confirmation_label.setText(snooze_confirmation_text(until, now))
         self._set_confirmation_mode(True)
         self._confirmation_progress.start(self.SNOOZE_CONFIRMATION_MS)
 
     def _begin_inline_confirmation(self, row: ReminderRow, until: datetime,
-                                   kind: str, ids: Sequence[str]) -> None:
+                                   now: datetime, ids: Sequence[str]) -> None:
         """Turn one row's slot into its own confirmation line, in place."""
         index = self._entries.index(row)
         line = SnoozeConfirmation(
-            until, kind, ids, (row.key, row.occurrence),
+            until, now, ids, (row.key, row.occurrence),
             row.height() or row.sizeHint().height(),
             parent=self.rows_scroll.widget())
         self._entries[index] = line
@@ -1479,6 +1770,277 @@ class ReminderCard(HoverDriverMixin, QWidget):
         if self._confirmation_active:
             self._end_snooze_confirmation()
 
+    # --- custom snooze strip -------------------------------------------------------
+
+    def begin_custom_snooze(self, ids: Sequence[str], occurrence,
+                            now: datetime, clock: str) -> None:
+        """Open the clock strip for one row's id group.
+
+        The controller calls this from the «بعداً» menu's custom row; nothing
+        is stored yet - the strip IS the ask, and its «تعویق» is what answers.
+        ``clock`` is the row's own fire time, so the strip opens on a real
+        value and naming that time again is one Enter away. On the event day
+        a clock already behind the wall lands tomorrow - past the occurrence
+        and therefore refused - so that case opens on the next live minute
+        instead; the prefilled value is always a live answer, never a red
+        greeting. The strip takes the row's OWN slot when the card still
+        holds another row (``_begin_inline_custom``): the header, the other
+        rows and «باشه» stay exactly where they were, which is the shape a
+        snooze leaves behind. On a card holding only this row the whole
+        surface becomes the strip and collapses to one row. The keyboard
+        lands on the hour cell either way: the card was already active - the
+        menu was opened from it - so typing works at once.
+        """
+        self._custom_ids = tuple(ids)
+        self._custom_occurrence = occurrence
+        self._custom_now = now
+        self._custom_active = True
+        self.custom_clock.set_time(
+            self._live_custom_clock(clock, occurrence, now))
+        self._refresh_custom()
+        row = next((item for item in self._rows
+                    if set(item.ids) & set(self._custom_ids)), None)
+        if row is not None and len(self._entries) > 1:
+            self._begin_inline_custom(row)
+        else:
+            self._set_custom_mode(True)
+        self.custom_clock.focus()
+
+    @staticmethod
+    def _live_custom_clock(clock: str, occurrence, now: datetime) -> str:
+        """The clock the strip opens on: the row's own, unless that one can
+        only land past the event day (then the next live minute)."""
+        target = snooze_target_for_clock(clock, now)
+        if (target is not None
+                and snooze_target_allowed(occurrence, target, now)):
+            return clock
+        return (now + timedelta(minutes=1)).strftime("%H:%M")
+
+    def _custom_ground(self) -> str:
+        """The ground the strip's sentence prints on.
+
+        The row's own field fill while the strip holds a row's slot, the
+        card's fill when it is the lone row's whole surface - the muted ink
+        is floored against the ground it actually prints on."""
+        palette = APP_CONFIG.get_current_palette()
+        return (palette["INPUT_BG_COLOR"] if self._custom_inline
+                else palette["BACKGROUND_COLOR"])
+
+    def _strip_surface_height(self) -> int:
+        """The lone-row strip's row height: the confirmation line's own.
+
+        The two shapes follow one another on a single-row card (pick a clock,
+        then read the line confirming it), so they must cost the same height
+        - a card that jumped between them read as two windows. The line's
+        natural row is the taller of the two (its «بازگردانی» wears «باشه»'s
+        padding), so the strip takes that height and centres its clocks in
+        it."""
+        return max(SNOOZE_STRIP_ROW_HEIGHT,
+                   self.confirmation_row.sizeHint().height())
+
+    def _begin_inline_custom(self, row: ReminderRow) -> None:
+        """Give the strip the row's own slot, in place.
+
+        The card keeps its chrome and its other rows, and the strip wears the
+        replaced row's height so nothing around it moves - the same rule the
+        snooze line beside it follows. The replaced row leaves the rows'
+        layout before the relayout below: that pass hides and deletes every
+        widget in there that is no longer an entry, and this row has to come
+        back whole on «لغو» (it is the row the ask is about)."""
+        self._custom_slot_row = row
+        self.custom_row.setFixedHeight(
+            max(1, int(row.height() or row.sizeHint().height())))
+        self._drop_pointer_focus(row)
+        self.layout().removeWidget(self.custom_row)
+        self.rows_layout.removeWidget(row)
+        row.hide()
+        self._custom_inline = True
+        self._entries[self._entries.index(row)] = self.custom_row
+        self._set_custom_mode(True, relayout=True)
+
+    def _set_custom_mode(self, active: bool, *, relayout: bool = False) -> None:
+        """Hand the card's surface to the strip and back.
+
+        The strip and the confirmation's line are two shapes of the same
+        takeover, so each hides the other: the card is never asked to lay out
+        two answers at once. The strip's own placement is already decided
+        when it takes a row's slot (``_begin_inline_custom``): there the
+        whole card does not re-fit, only the rows list is laid out again
+        around it."""
+        self._custom_active = active
+        # The shape decides the chrome: a strip holding a row's slot wears
+        # that row's block, a lone row's strip the card's own ground.
+        self.custom_row.set_inline(active and self._custom_inline)
+        if active and not self._custom_inline:
+            self.custom_row.setFixedHeight(self._strip_surface_height())
+        self._sync_regions()
+        if relayout:
+            self._relayout(True)
+            return
+        layout = self.layout()
+        layout.invalidate()
+        layout.activate()
+        self._apply_card_size(layout.sizeHint().height())
+        self._refresh_arrow_rows()
+
+    def _refresh_custom(self, *_args) -> None:
+        """Re-read the clock, the day it lands on, and the two answers.
+
+        The engine's one honesty rule decides: a target past the event day
+        could never surface its row again, so the sentence turns red and
+        «تعویق» greys. A half-typed clock is no time at all - the confirm
+        stays grey and the sentence stays empty, rather than naming a day
+        the user has not finished choosing.
+        """
+        clock = self.custom_clock.time()
+        target = (snooze_target_for_clock(clock, self._custom_now)
+                  if clock else None)
+        allowed = (target is not None
+                   and snooze_target_allowed(self._custom_occurrence,
+                                             target, self._custom_now))
+        self._custom_target = target if allowed else None
+        if target is None:
+            text = ""
+        elif allowed:
+            text = snooze_target_text(target, self._custom_now)
+        else:
+            text = SNOOZE_PAST_TEXT
+        self.custom_hint.setText(text)
+        self.custom_hint.setProperty("refused", bool(target) and not allowed)
+        self.custom_hint.style().unpolish(self.custom_hint)
+        self.custom_hint.style().polish(self.custom_hint)
+        self.snooze_confirm_button.setEnabled(allowed)
+
+    def _confirm_custom_snooze(self) -> None:
+        """The strip's «تعویق»: hand the clock up and give the card back.
+
+        The strip's surface is kept through the ask. The controller answers
+        synchronously - the snooze line takes the strip's place, at the same
+        height - so the surface that follows is the one frame the card
+        commits; restoring the rows in between sized the window twice inside
+        one call, and on a lone row it jumped to the full card and back (the
+        twitch a pick read as the card misbehaving). An ask the controller
+        refuses (a target now past the event day, ids no longer due) changes
+        nothing, so the rows are restored after the emit instead."""
+        if not self._custom_active or self._custom_target is None:
+            return
+        ids = list(self._custom_ids)
+        target = self._custom_target
+        occurrence = self._custom_occurrence
+        self.custom_snooze_requested.emit(ids, target, occurrence)
+        if self._custom_active:
+            # Nothing consumed the ask: the strip named facts that no longer
+            # hold, and the card is the user's again.
+            self._leave_custom_mode()
+
+    def _cancel_custom_snooze(self) -> None:
+        """«لغو» (or Esc): no snooze, no stored fact, the card as it was."""
+        if not self._custom_active:
+            return
+        self._leave_custom_mode()
+
+    def _leave_custom_mode(self, *, apply_frame: bool = True) -> None:
+        """Restore the card's normal surface and re-fit its height.
+
+        ``apply_frame=False`` hands the surface over to the answer that is
+        arriving (the controller's snooze line): only the bookkeeping and the
+        widgets' whereabouts are restored, and that surface's own fit is the
+        one size the card commits. Applying the rows card first sized the
+        window twice inside one call - the jump from the strip to the full
+        card and back to the line."""
+        inline = self._custom_inline
+        slot_row, self._custom_slot_row = self._custom_slot_row, None
+        self._custom_inline = False
+        self._custom_active = False
+        self.custom_row.set_inline(False)
+        self._custom_ids = ()
+        self._custom_occurrence = None
+        self._custom_now = None
+        self._custom_target = None
+        if inline:
+            self._restore_custom_slot(slot_row, relayout=apply_frame)
+        elif apply_frame:
+            self._set_custom_mode(False)
+        if not apply_frame:
+            return
+        if not self._entries and self.isVisible():
+            # The row went away while the ask was open: nothing is left to
+            # show, so the card closes rather than standing as bare chrome.
+            self.hide()
+            return
+        if self.isVisible():
+            # The card grew back to its rows: where that height lands is the
+            # controller's anchor.
+            self.layout_changed.emit()
+
+    def _discard_custom_ask(self) -> None:
+        """Retire the strip because the facts it was opened for are gone.
+
+        The row was retimed or acked while the clock was open, so the ids the
+        ask carries can no longer be snoozed (the controller's stale re-check
+        would refuse the pick). Unlike «لغو» there is no row to put back: the
+        reconcile that called this is rebuilding the list, and the row the
+        strip stood for is retired with it. The strip leaves the rows' layout
+        first - that relayout hides and deletes any widget in there that is
+        no longer an entry, and this widget is kept for the next ask."""
+        slot_row, self._custom_slot_row = self._custom_slot_row, None
+        self._custom_active = False
+        self._custom_inline = False
+        self.custom_row.set_inline(False)
+        self._custom_ids = ()
+        self._custom_occurrence = None
+        self._custom_now = None
+        self._custom_target = None
+        self._drop_pointer_focus(self.custom_row)
+        self.rows_layout.removeWidget(self.custom_row)
+        self.layout().addWidget(self.custom_row)
+        self.custom_row.hide()
+        if slot_row is not None and slot_row not in self._entries:
+            # Its slot's row is not coming back either: the strip kept it
+            # alive out of the layout while the ask was open.
+            self._drop_pointer_focus(slot_row)
+            slot_row.hide()
+            slot_row.deleteLater()
+
+    def _restore_custom_slot(self, row: Optional[ReminderRow],
+                             *, relayout: bool = True) -> None:
+        """Give the row its slot back and hand the strip to the card again.
+
+        The row is put back in place rather than re-appended, so the answer
+        that follows (a snooze line, or nothing at all) lands where the user
+        was working. The strip leaves the rows' layout before that relayout
+        runs: a widget in there that is no longer an entry is hidden and
+        deleted by the relayout's own teardown. ``relayout=False`` is the
+        hand-over - the row is back in ``_entries`` and the strip is parked,
+        and the surface answering the ask lays the list out itself."""
+        try:
+            index = self._entries.index(self.custom_row)
+        except ValueError:
+            index = None
+        if index is not None and row is not None:
+            self._entries[index] = row
+        elif index is not None:
+            self._entries.pop(index)
+        self._drop_pointer_focus(self.custom_row)
+        self.rows_layout.removeWidget(self.custom_row)
+        self.layout().addWidget(self.custom_row)
+        self.custom_row.hide()
+        if relayout:
+            self._relayout(True)
+
+    def keyPressEvent(self, event) -> None:
+        """Esc dismisses the strip; otherwise the card has no keys of its own.
+
+        The strip is not modal, so this is the way out for a keyboard user
+        besides «لغو» - the same pairing every other card of the app uses.
+        A card showing rows deliberately ignores Esc: an unacknowledged
+        reminder must not be dismissed by a stray key."""
+        if (event.key() == Qt.Key.Key_Escape and self._custom_active):
+            self._cancel_custom_snooze()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     # --- look --------------------------------------------------------------------
 
     def paintEvent(self, event):
@@ -1511,6 +2073,33 @@ class ReminderCard(HoverDriverMixin, QWidget):
             f"color: {palette['TEXT_COLOR']}; font-family: '{font}'; "
             "font-size: 13px; background: transparent; border: none;")
         self.undo_snooze_button.setStyleSheet(undo_button_stylesheet(palette))
+        # The custom-snooze strip: an accent clock glyph, the app font for
+        # the sentence (the muted ink, floored against the card - the ground
+        # it prints on - and the error red while the clock is refused), and
+        # the two answers in the card's own button languages. The ghost
+        # recipe carries no size knob, so its rule is appended: the pair must
+        # read as one row of answers, not two captions. Their side padding is
+        # the tightest the pair still reads at, because the strip's width is
+        # a row's own inside the rows list and the refusal sentence beside
+        # them needs every pixel of it.
+        self.custom_glyph.setStyleSheet(
+            f"color: {palette['ACCENT_COLOR']}; font-family: "
+            f"'{APP_CONFIG.FONT_AWESOME_FAMILY}'; font-size: 13px; "
+            "background: transparent; border: none;")
+        self.custom_hint.setStyleSheet(
+            f"QLabel {{ color: {muted_ink(palette, self._custom_ground())}; "
+            f"font-family: '{font}'; font-size: 12px; "
+            "background: transparent; border: none; }"
+            f"QLabel[refused=\"true\"] {{ color: {error_color(palette)}; }}")
+        self.custom_row.set_inline(self._custom_active and self._custom_inline)
+        self.custom_row.update_styles()
+        self.snooze_confirm_button.setStyleSheet(
+            accent_button_stylesheet(palette, padding="2px 10px",
+                                     font_size=12))
+        self.snooze_cancel_button.setStyleSheet(
+            ghost_button_stylesheet(palette, padding="2px 10px")
+            + "QPushButton { font-size: 12px; }")
+        self.custom_clock.refresh_styles()
         # The scroll chrome vanishes into the card: a transparent viewport
         # over the painted glass, the shared thin rail for the capped rows.
         chrome = "background: transparent; border: none;"
