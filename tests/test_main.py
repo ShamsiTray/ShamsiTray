@@ -703,6 +703,122 @@ def test_main_non_contention_lock_failure_still_heals_portable(
     assert stubbed.notifies and "قفل" in stubbed.notifies[0][0][2]
 
 
+def test_main_lock_error_failed_restore_leaves_data_absent_and_names_backup(
+        stubbed, monkeypatch, tmp_path):
+    """A failed restore on the non-contention lock-error path must not let
+    ensure_user_data_dirs create an empty replacement Data folder (which
+    would make the next boot skip the restore): the danger notice names the
+    actual backup sibling and the manual move, never the raw OSError."""
+    app_dir = _portable_app_dir(tmp_path)
+    _stub_portable_flavor(monkeypatch, app_dir)
+    backup_data = app_dir.parent / "ShamsiTray.old" \
+        / portable_common.PORTABLE_DATA_DIR_NAME
+    backup_data.mkdir(parents=True)
+    (backup_data / "settings.json").write_text('{"k":1}', encoding="utf-8")
+
+    class BrokenLock:
+        LockError = REAL_LOCK_ERRORS
+
+        def __init__(self, _path):
+            pass
+
+        def setStaleLockTime(self, ms):
+            pass
+
+        def tryLock(self, timeout):
+            return False
+
+        def error(self):
+            return REAL_LOCK_ERRORS.UnknownError
+
+    monkeypatch.setattr(main_module, "QLockFile", BrokenLock)
+    monkeypatch.setattr(
+        main_module, "heal_interrupted_update",
+        lambda *args, **kwargs: portable_common.HealResult(
+            data_error="raw-oserror-text"))
+    ensure_calls = []
+    monkeypatch.setattr(APP_CONFIG, "ensure_user_data_dirs",
+                        lambda: ensure_calls.append(True) or False)
+
+    with pytest.raises(SystemExit) as exit_info:
+        main_module.main()
+
+    assert exit_info.value.code == 1
+    assert ensure_calls == []
+    assert not (app_dir / portable_common.PORTABLE_DATA_DIR_NAME).exists()
+    backup = app_dir.parent / f"{app_dir.name}.old"
+    failures = [(args, kwargs) for args, kwargs in stubbed.notifies
+                if len(args) > 2 and str(backup) in args[2]]
+    assert len(failures) == 1
+    assert failures[0][1].get("danger") is True
+    assert "منتقل" in failures[0][1]["detail"]
+    assert "raw-oserror-text" not in failures[0][0][2]
+    assert "raw-oserror-text" not in failures[0][1]["detail"]
+
+
+def test_main_busy_updater_exits_without_repairing_or_creating_data(
+        stubbed, monkeypatch, tmp_path):
+    """The settle cap expired with the updater still live: the boot must
+    exit without restoring, consuming, showing a modal, or creating Data."""
+    app_dir = _portable_app_dir(tmp_path)
+    _stub_portable_flavor(monkeypatch, app_dir)
+    monkeypatch.setattr(
+        main_module, "heal_interrupted_update",
+        lambda *args, **kwargs: portable_common.HealResult(
+            updater_busy=True, apply_settle_reason="deadline"))
+    ensure_calls = []
+    monkeypatch.setattr(APP_CONFIG, "ensure_user_data_dirs",
+                        lambda: ensure_calls.append(True) or False)
+    monkeypatch.setattr(main_module, "QLockFile", lambda path: _AcceptingLock())
+
+    rc = main_module.main()
+
+    assert rc == 0
+    assert ensure_calls == []
+    assert not (app_dir / portable_common.PORTABLE_DATA_DIR_NAME).exists()
+    assert stubbed.notifies == []
+    assert stubbed.trays == []
+
+
+def test_main_lock_error_busy_updater_exits_without_creating_data(
+        stubbed, monkeypatch, tmp_path):
+    """A busy updater on the lock-error path also leaves Data absent and
+    exits non-zero without touching the mid-swap tree."""
+    app_dir = _portable_app_dir(tmp_path)
+    _stub_portable_flavor(monkeypatch, app_dir)
+
+    class BrokenLock:
+        LockError = REAL_LOCK_ERRORS
+
+        def __init__(self, _path):
+            pass
+
+        def setStaleLockTime(self, ms):
+            pass
+
+        def tryLock(self, timeout):
+            return False
+
+        def error(self):
+            return REAL_LOCK_ERRORS.UnknownError
+
+    monkeypatch.setattr(main_module, "QLockFile", BrokenLock)
+    monkeypatch.setattr(
+        main_module, "heal_interrupted_update",
+        lambda *args, **kwargs: portable_common.HealResult(updater_busy=True))
+    ensure_calls = []
+    monkeypatch.setattr(APP_CONFIG, "ensure_user_data_dirs",
+                        lambda: ensure_calls.append(True) or False)
+
+    with pytest.raises(SystemExit) as exit_info:
+        main_module.main()
+
+    assert exit_info.value.code == 1
+    assert ensure_calls == []
+    assert not (app_dir / portable_common.PORTABLE_DATA_DIR_NAME).exists()
+    assert stubbed.notifies == []
+
+
 # --- the boot handoff (main() exits so the updated tree runs) --------------------
 
 def test_main_passes_the_running_version_to_the_heal(stubbed, monkeypatch,

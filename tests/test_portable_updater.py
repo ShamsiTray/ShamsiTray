@@ -516,6 +516,71 @@ def test_rollback_keeps_both_trees_when_data_cannot_be_evacuated(staged):
     assert staged.read_back_record()["state"] == "failed"
 
 
+def test_rollback_evacuates_data_a_racing_boot_restored_into_the_live_tree(
+        staged, monkeypatch):
+    """The forward Data rename's source can vanish because a racing boot
+    restored the store into the live tree mid-swap, leaving moved_data
+    false while the only store sits in the tree rollback would delete.
+    Rollback notices the live Data and moves it back under the backup
+    before removing the new tree, so the update rolls back intact."""
+    real = os.rename
+    calls = []
+
+    def racing_boot(src, dst):
+        calls.append((Path(src), Path(dst)))
+        if len(calls) == 3:
+            # The boot's restore moved Data from the backup into the live
+            # tree first; the updater's own rename then has no source.
+            real(staged.backup_path() / pc.PORTABLE_DATA_DIR_NAME,
+                 staged.app_dir / pc.PORTABLE_DATA_DIR_NAME)
+            raise OSError("source vanished")
+        real(src, dst)
+
+    monkeypatch.setattr(um, "_rename", racing_boot)
+    rc = staged.run()
+
+    assert rc == um.FAILED_RESTORED_EXIT
+    assert (staged.app_dir / pc.APP_EXE_NAME).read_bytes() == OLD_EXE
+    assert (staged.app_dir / pc.PORTABLE_DATA_DIR_NAME / "settings.json").read_text(
+        encoding="utf-8") == '{"theme": "dark"}'
+    assert not staged.backup_path().exists()
+    assert not staged.stage_path().exists()
+    assert staged.read_back_record()["state"] == "failed"
+
+
+def test_rollback_keeps_both_trees_when_racing_boot_data_cannot_be_evacuated(
+        staged, monkeypatch):
+    """When moving the racing boot's live Data back under the backup also
+    fails, rollback must not delete the live tree: both trees stay, the
+    store remains in the live folder, and the notice names the manual move."""
+    real = os.rename
+    calls = []
+
+    def racing_boot(src, dst):
+        calls.append((Path(src), Path(dst)))
+        if len(calls) == 3:
+            real(staged.backup_path() / pc.PORTABLE_DATA_DIR_NAME,
+                 staged.app_dir / pc.PORTABLE_DATA_DIR_NAME)
+            raise OSError("source vanished")
+        if len(calls) == 4:
+            raise OSError("reverse move refused")
+        real(src, dst)
+
+    monkeypatch.setattr(um, "_rename", racing_boot)
+    rc = staged.run()
+
+    assert rc == um.FAILED_UNRESTORED_EXIT
+    text = staged.box_text()
+    assert "manual recovery" in text
+    assert str(staged.backup_path()) in text
+    assert str(staged.app_dir / pc.PORTABLE_DATA_DIR_NAME) in text
+    assert (staged.app_dir / pc.APP_EXE_NAME).read_bytes() == NEW_EXE
+    assert (staged.app_dir / pc.PORTABLE_DATA_DIR_NAME / "settings.json").read_text(
+        encoding="utf-8") == '{"theme": "dark"}'
+    assert (staged.backup_path() / pc.APP_EXE_NAME).read_bytes() == OLD_EXE
+    assert not staged.stage_path().exists()
+
+
 def test_stale_backup_after_a_completed_update_only_asks_to_move_it(staged):
     """A completed update leaves .old as the manual rollback copy while the
     live tree owns the store: the refusal must not tell the user to restore

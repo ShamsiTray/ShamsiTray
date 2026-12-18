@@ -557,16 +557,22 @@ def _rollback(swapping: _SwapState, backup: Path,
     """
     problems: List[str] = []
     data_evacuated = True
-    try:
-        if swapping.moved_data:
+    if swapping.moved_new and (app_dir / pc.PORTABLE_DATA_DIR_NAME).exists():
+        # The live tree is the new one, so before it can be deleted the
+        # store must be back under the backup. That includes Data a racing
+        # boot restored into the live tree while the forward walk was
+        # paused - moved_data stays false then, yet the only store lives
+        # inside the tree about to be removed. If the reverse rename cannot
+        # put it under the backup, leave both trees in place.
+        try:
             _rename(app_dir / pc.PORTABLE_DATA_DIR_NAME,
                     backup / pc.PORTABLE_DATA_DIR_NAME)
             swapping.moved_data = False
-    except OSError as e:
-        data_evacuated = False
-        problems.append(
-            f"Data could not be moved back under {backup.name} ({e}); it is "
-            f"still inside {app_dir.name} and both folders were left in place")
+        except OSError as e:
+            data_evacuated = False
+            problems.append(
+                f"Data could not be moved back under {backup.name} ({e}); it is "
+                f"still inside {app_dir.name} and both folders were left in place")
     if data_evacuated:
         try:
             if swapping.moved_new:
