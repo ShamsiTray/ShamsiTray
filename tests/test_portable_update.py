@@ -301,5 +301,34 @@ def test_launch_uses_a_working_directory_outside_the_app_tree(
 
     cwd = seen["kwargs"].get("cwd")
     assert cwd is not None
-    assert Path(cwd).resolve() != app_dir.resolve()
-    assert Path(cwd).resolve() not in app_dir.resolve().parents
+    assert not Path(cwd).resolve().is_relative_to(app_dir.resolve())
+
+
+def test_a_temp_folder_inside_the_app_tree_refuses(tree, monkeypatch):
+    """An updater launched from a temp folder inside the app tree cannot let
+    the app folder be renamed: refusing before anything is staged leaves the
+    app running with no record and no temp copy."""
+    app_dir, zip_path, _ = tree
+
+    for temp_dir in (app_dir, app_dir / "Temp"):
+        temp_dir.mkdir(exist_ok=True)
+        monkeypatch.setattr(portable_update.tempfile, "gettempdir",
+                            lambda t=temp_dir: str(t))
+        with pytest.raises(portable_update.PortableApplyError,
+                           match="inside the app folder"):
+            portable_update.stage_and_launch(
+                app_dir, zip_path, "2.0.0.1", pc.sha256_file(zip_path))
+        assert not (app_dir / pc.PORTABLE_DATA_DIR_NAME
+                    / pc.PENDING_UPDATE_FILE).exists()
+
+
+def test_a_temp_folder_beside_the_app_tree_is_allowed(tree, monkeypatch):
+    app_dir, zip_path, temp_copy = tree
+    launched = []
+    monkeypatch.setattr(portable_update, "_launch",
+                        lambda argv: launched.append(argv))
+
+    portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1",
+                                     pc.sha256_file(zip_path))
+
+    assert launched == [[str(temp_copy), str(app_dir)]]

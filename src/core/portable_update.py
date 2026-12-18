@@ -88,6 +88,17 @@ def stage_and_launch(app_dir, zip_path, target_version: str,
     behind (clean ups ride this call's own exact paths).
     """
     app_dir, zip_path = Path(app_dir), Path(zip_path)
+    app_root = app_dir.resolve()
+    try:
+        temp_root = Path(tempfile.gettempdir()).resolve()
+    except OSError as e:
+        raise PortableApplyError(
+            f"the machine's temp folder could not be resolved: {e}") from e
+    if temp_root.is_relative_to(app_root):
+        raise PortableApplyError(
+            f"the machine's temp folder ({temp_root}) is inside the app "
+            f"folder ({app_root}); the updater would run from inside the "
+            "tree it has to rename, so the update cannot be applied")
     expected = str(expected_sha256 or "").strip().lower()
     if not expected:
         raise PortableApplyError(
