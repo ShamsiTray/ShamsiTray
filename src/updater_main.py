@@ -102,7 +102,6 @@ class _SwapState:
     def __init__(self):
         self.moved_old = False
         self.moved_new = False
-        self.copied_flag = False
         self.moved_data = False
 
 
@@ -419,6 +418,15 @@ def _stage_new_tree(staging: Path, record: dict, app_dir: Path, zf) -> None:
         if not (app_dir / pc.PORTABLE_MARKER_FILE).is_file():
             refuse("the old tree lost its portable marker - nothing to copy "
                    "into the new tree")
+        # The replacement tree must resolve portable the moment it becomes
+        # launchable under the live name. Copying the marker before publish
+        # leaves the old tree's copy in place for rollback - never move it.
+        try:
+            shutil.copyfile(app_dir / pc.PORTABLE_MARKER_FILE,
+                            staging / pc.PORTABLE_MARKER_FILE)
+        except OSError as e:
+            refuse(f"could not put {pc.PORTABLE_MARKER_FILE} into the staged "
+                   f"tree ({e})")
     except Refusal:
         raise
     except (OSError, zipfile.BadZipFile) as e:
@@ -512,9 +520,9 @@ def _swap_forward(app_dir: Path, staging: Path, backup: Path,
                   state: _SwapState) -> None:
     """The transactional forward walk; each step names itself in its error.
 
-    app -> {app}.old, then .new -> app, the marker copied (never moved) from
-    the backup so both trees hold it, and finally Data back from the backup
-    into the live folder - the zip never carried it.
+    app -> {app}.old, then the staged .new tree (which already carries its own
+    marker copy) -> app, and finally Data back from the backup into the live
+    folder - the zip never carried it.
     """
     try:
         # 1. The old tree retires to the backup name (its Data rides along).
@@ -523,20 +531,12 @@ def _swap_forward(app_dir: Path, staging: Path, backup: Path,
         raise OSError(f"retiring the app folder to the backup tree: {e}") from e
     state.moved_old = True
     try:
-        # 2. The staged tree takes the live name.
+        # 2. The staged tree takes the live name, marker already in place.
         _rename(staging, app_dir)
     except OSError as e:
         raise OSError(f"lifting the staged tree into place: {e}") from e
     state.moved_new = True
-    try:
-        # 3. The marker is COPIED, never moved - the backup stays
-        #    self-sufficient for a manual rollback.
-        shutil.copyfile(backup / pc.PORTABLE_MARKER_FILE,
-                        app_dir / pc.PORTABLE_MARKER_FILE)
-    except OSError as e:
-        raise OSError(f"copying the portable marker into the new tree: {e}") from e
-    state.copied_flag = True
-    # 4. The user's store moves into the new tree - last, so earlier
+    # 3. The user's store moves into the new tree - last, so earlier
     #    failures leave it riding with the backup untouched.
     data = backup / pc.PORTABLE_DATA_DIR_NAME
     if data.is_dir():
