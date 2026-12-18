@@ -16,7 +16,9 @@ from core.update_checker import (APP_STATE_CURRENT, APP_STATE_FAILED,
                                  APP_STATE_UPDATE_FOUND,
                                  HOLIDAYS_STATE_CURRENT, HOLIDAYS_STATE_FAILED,
                                  HOLIDAYS_STATE_UPDATED, HOLIDAYS_URL_ENV,
-                                 NETWORK_TIMEOUT_MS, UpdateChecker, digest_hex,
+                                 NETWORK_TIMEOUT_MS, PORTABLE_ZIP_ASSET_PREFIX,
+                                 PORTABLE_ZIP_ASSET_SUFFIX, UpdateChecker,
+                                 _find_update_asset, digest_hex,
                                  is_newer_version, is_prerelease_tag,
                                  is_safe_download_url, should_notify)
 
@@ -476,7 +478,7 @@ def test_find_update_asset_prefers_tag_version():
     no_tag = {"assets": payload["assets"]}
     assert UpdateChecker._find_update_asset(no_tag)["name"] == "ShamsiTraySetup-98.0.0.exe"
     other = {"tag_name": "v100.0.0", "assets": payload["assets"]}
-    assert UpdateChecker._find_update_asset(other)["name"] == "ShamsiTraySetup-98.0.0.exe"
+    assert UpdateChecker._find_update_asset(other) is None
     # A version token must match in full: 1.4.1 is not a prefix-match for 1.4.10.
     boundary = {"tag_name": "v1.4.1", "assets": [
         {"name": "ShamsiTraySetup-1.4.10.exe", "browser_download_url": "future"},
@@ -487,8 +489,25 @@ def test_find_update_asset_prefers_tag_version():
     no_exact = {"tag_name": "v1.4.1", "assets": [
         {"name": "ShamsiTraySetup-1.4.10.exe", "browser_download_url": "future"},
     ]}
-    assert UpdateChecker._find_update_asset(no_exact)["name"] == \
-        "ShamsiTraySetup-1.4.10.exe"
+    assert UpdateChecker._find_update_asset(no_exact) is None
+
+
+def test_find_update_asset_rejects_a_conflicting_version_on_a_sole_zip():
+    """A release that only lists another version's portable zip must not offer
+    it: the updater refuses an executable whose version differs from the target."""
+    payload = {"tag_name": "v1.4.2", "assets": [
+        {"name": "ShamsiTrayPortable-1.4.1.zip", "browser_download_url": "u"},
+    ]}
+    assert _find_update_asset(
+        payload, PORTABLE_ZIP_ASSET_PREFIX, PORTABLE_ZIP_ASSET_SUFFIX) is None
+    # A name with no version token stays eligible; a conflicting one does not.
+    untagged = {"tag_name": "v1.4.2", "assets": [
+        {"name": "ShamsiTrayPortable-latest.zip", "browser_download_url": "u"},
+        {"name": "ShamsiTrayPortable-1.4.1.zip", "browser_download_url": "stale"},
+    ]}
+    assert _find_update_asset(
+        untagged, PORTABLE_ZIP_ASSET_PREFIX,
+        PORTABLE_ZIP_ASSET_SUFFIX)["name"] == "ShamsiTrayPortable-latest.zip"
 
 
 def test_find_update_asset_shape_is_flavor_scoped(monkeypatch):
