@@ -243,6 +243,10 @@ def _read_record(app_dir: Path) -> Tuple[dict, Path]:
     temp_path = record.get("updater_temp_path")
     if not isinstance(temp_path, str) or not temp_path.strip():
         raise Refusal("the update record's updater_temp_path is missing")
+    if pc.contained_temp_path(temp_path) is None:
+        raise Refusal("the update record's updater_temp_path is not inside "
+                      "the machine's temp folder - the record is not trusted "
+                      "to name a copy outside it")
     attempts = record.get("attempts")
     if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 0:
         raise Refusal("the update record's attempts counter is invalid")
@@ -256,7 +260,11 @@ def _sweep_stale_updater_copy(record: dict) -> None:
     one just before Popen), so our own image is never the candidate.
     """
     ours = _self_path()
-    candidate = Path(record["updater_temp_path"])
+    candidate = pc._contained_temp_copy(record)
+    if candidate is None:
+        # Missing or outside the tempdir: neither ours to sweep nor a path
+        # this process may delete.
+        return
     if ours is not None and os.path.normcase(os.path.realpath(str(candidate))) \
             == os.path.normcase(os.path.realpath(str(ours))):
         return
@@ -664,7 +672,9 @@ def _launch_confirmed(proc: subprocess.Popen) -> Optional[str]:
 
 def _finish_success(app_dir: Path, record: dict) -> Tuple[int, str]:
     _unlink_best_effort(_record_path_for(app_dir))
-    _unlink_best_effort(Path(record["updater_temp_path"]))
+    temp_copy = pc._contained_temp_copy(record)
+    if temp_copy is not None:
+        _unlink_best_effort(temp_copy)
     _log(f"updated; previous version kept at "
          f"{_paths_for(app_dir)[1]} for manual rollback")
     return UPDATED_EXIT, ""
@@ -692,19 +702,25 @@ def _update(app_dir: Path) -> Tuple[int, str]:
     try:
         _wait_pid_exit(record["pid"], PARENT_EXIT_TIMEOUT_MS)
     except TimeoutError:
-        # Nothing was touched: put the staged record back so a later boot
-        # re-offers the same staged update instead of counting a failure.
+        # Nothing was touched: remove this attempt's extracted staging tree
+        # (it is ours alone - never the live tree or .old) and put the staged
+        # record back so a later boot re-offers the same staged update.
+        _rmtree_best_effort(staging)
         _write_record(record_path, record, "staged")
         raise Refusal(
             f"the running ShamsiTray did not exit within "
             f"{PARENT_EXIT_TIMEOUT_MS // 1000} seconds - the update was not "
-            "attempted and nothing changed; close the app and try again")
+            "attempted and nothing changed; close the app and check for "
+            "updates again")
 
     swapping = _SwapState()
     try:
         _swap_forward(app_dir, staging, backup, swapping)
     except OSError as e:
         code, reason = _rollback(swapping, backup, app_dir, str(e))
+        # A failure before the staged tree moved into place leaves it beside
+        # the app folder; remove this attempt's staging tree only.
+        _rmtree_best_effort(staging)
         _write_record(record_path, record, "failed")
         return code, reason
 

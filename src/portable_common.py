@@ -376,25 +376,37 @@ APPLY_DEAD_SAMPLES = 2
 _LIVE_RECORD_STATES = ("staged", "applying")
 
 
-def _contained_temp_copy(record: object) -> Optional[Path]:
-    """The record's temp updater copy, only when it sits inside the
-    machine's temp dir.
+def contained_temp_path(value: object) -> Optional[Path]:
+    """`value` as a path inside the machine's temp dir, or None.
 
-    Both writers put the copy there, so a record naming anything else is
-    corrupt: the path is neither probeable nor deletable. The comparison
-    runs on resolved paths - TEMP env vars can carry an 8.3 spelling
+    Both writers put the updater's temp copy there, so containment is the
+    rule a record's path is judged against before it may be probed or
+    deleted: a record naming anything else is corrupt. The comparison runs
+    on resolved paths - TEMP env vars can carry an 8.3 spelling
     (..\\RAYLAP~1\\..\\Temp), so one process's gettempdir() string is
     another's different spelling of the same dir and a string comparison
     would refuse a legitimate copy (a frozen E2E observed exactly that).
     """
-    temp = record.get("updater_temp_path") if isinstance(record, dict) else None
-    if not (isinstance(temp, str) and temp.strip()):
+    if not (isinstance(value, str) and value.strip()):
         return None
-    temp_path = Path(temp)
-    if not temp_path.is_file():
+    candidate = Path(value)
+    try:
+        resolved = candidate.resolve()
+        temp_root = Path(tempfile.gettempdir()).resolve()
+    except OSError:
         return None
-    if not temp_path.resolve().is_relative_to(
-            Path(tempfile.gettempdir()).resolve()):
+    if not resolved.is_relative_to(temp_root):
+        return None
+    return candidate
+
+
+def _contained_temp_copy(record: object) -> Optional[Path]:
+    """The record's temp updater copy, only when it sits inside the
+    machine's temp dir and exists.
+    """
+    temp_path = contained_temp_path(
+        record.get("updater_temp_path") if isinstance(record, dict) else None)
+    if temp_path is None or not temp_path.is_file():
         return None
     return temp_path
 
