@@ -108,12 +108,16 @@ class _SwapState:
 
 # --- reporting ----------------------------------------------------------------
 
+def _log_path() -> Path:
+    """The one log file this run appends to (tests redirect this seam)."""
+    return Path(tempfile.gettempdir()) / _UPDATER_LOG_NAME
+
+
 def _log(message: str) -> None:
     """Append one timestamped line to the updater log; never fatal."""
     line = f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {message}\n"
     try:
-        with open(Path(tempfile.gettempdir()) / _UPDATER_LOG_NAME, "a",
-                  encoding="utf-8") as f:
+        with open(_log_path(), "a", encoding="utf-8") as f:
             f.write(line)
     except OSError:
         pass
@@ -630,42 +634,88 @@ def _postconditions(app_dir: Path, record: dict, had_data: bool,
     return None
 
 
-def _launch(app_dir: Path) -> Tuple[Optional[subprocess.Popen], Optional[str]]:
-    """Start the new tree's exe; return (process, None) or (None, reason)."""
+def _launch(app_dir: Path, token: str) -> Tuple[Optional[subprocess.Popen], Optional[str]]:
+    """Start the new tree's exe with its readiness token; (process, reason)."""
     exe = app_dir / pc.APP_EXE_NAME
+    env = pc.sanitized_launch_env()
+    env[pc.UPDATE_READY_TOKEN_ENV] = token
     try:
-        proc = _popen([str(exe)], cwd=str(app_dir),
-                      env=pc.sanitized_launch_env(), close_fds=True)
+        proc = _popen([str(exe)], cwd=str(app_dir), env=env, close_fds=True)
     except OSError as e:
         return None, f"the updated app could not be started ({e})"
     return proc, None
 
 
-def _launch_confirmed(proc: subprocess.Popen) -> Optional[str]:
+def _terminate_launched(proc: subprocess.Popen) -> None:
+    """Stop a launched boot that failed to confirm readiness, best-effort."""
+    try:
+        terminate = getattr(proc, "terminate", None)
+        if terminate is None:
+            return
+        terminate()
+    except Exception:
+        return
+    try:
+        proc.wait(timeout=2.0)
+    except Exception:
+        try:
+            kill = getattr(proc, "kill", None)
+            if kill is not None:
+                kill()
+        except Exception:
+            pass
+
+
+def _remove_ready_file(token: str) -> None:
+    try:
+        pc.update_ready_path(token).unlink()
+    except (OSError, ValueError):
+        pass
+
+
+def _confirm_seconds() -> str:
+    """The confirm window as the user-facing notice words it (never 0)."""
+    return f"{LAUNCH_CONFIRM_MS / 1000:g}"
+
+
+def _launch_confirmed(proc: subprocess.Popen, token: str) -> Optional[str]:
     """None = a boot that stands; else the failure reason.
 
-    The two verdicts that stand: still alive after the window, or the
-    single-instance contention exit. A tray copy that reports "another
-    instance already runs" is only ever the updated tree's successor, so
-    the update itself holds and no rollback is due - that is
-    pc.ALREADY_RUNNING_EXIT, and rc 0 deliberately does NOT share its
-    luck: a tray app has no business quitting seconds after boot.
+    The two verdicts that stand: the launched boot wrote its readiness
+    file after its startup checks (assets, fonts, settings, tray show), or
+    the single-instance contention exit. Process survival alone is NOT
+    success - a tray boot stuck waiting or about to fail its checks would
+    otherwise let the updater commit an update that never started. A tray
+    copy that reports "another instance already runs" is only ever the
+    updated tree's successor, so the update itself holds and no rollback
+    is due - that is pc.ALREADY_RUNNING_EXIT, and rc 0 deliberately does
+    NOT share its luck: a tray app has no business quitting seconds after
+    boot. A readiness failure terminates the launched process best-effort
+    before the caller rolls the swap back.
     """
     deadline = time.monotonic() + LAUNCH_CONFIRM_MS / 1000
-    while True:
-        rc = proc.poll()
-        if rc is not None:
-            if rc == pc.ALREADY_RUNNING_EXIT:
-                _log("launched copy reported the contention exit: another "
-                     "instance already runs the updated tree")
+    try:
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                if rc == pc.ALREADY_RUNNING_EXIT:
+                    _log("launched copy reported the contention exit: another "
+                         "instance already runs the updated tree")
+                    return None
+                # Including rc 0: a tray app has no business quitting seconds
+                # after boot, so an instant clean exit is an instant crash.
+                return (f"the updated app exited within the first "
+                        f"{_confirm_seconds()} seconds (code {rc})")
+            if pc.update_ready_confirmed(token):
+                _log("launched copy confirmed startup readiness")
                 return None
-            # Including rc 0: a tray app has no business quitting seconds
-            # after boot, so an instant clean exit is an instant crash.
-            return (f"the updated app exited within the first "
-                    f"{LAUNCH_CONFIRM_MS // 1000} seconds (code {rc})")
-        if time.monotonic() >= deadline:
-            return None
-        time.sleep(_LAUNCH_POLL_INTERVAL_S)
+            if time.monotonic() >= deadline:
+                _terminate_launched(proc)
+                return (f"the updated app did not confirm it finished starting "
+                        f"within the first {_confirm_seconds()} seconds")
+            time.sleep(_LAUNCH_POLL_INTERVAL_S)
+    finally:
+        _remove_ready_file(token)
 
 
 # --- outcome plumbing ---------------------------------------------------------
@@ -687,7 +737,25 @@ def _update(app_dir: Path) -> Tuple[int, str]:
     staging, backup = _paths_for(app_dir)
     _log(f"update run: app_dir={app_dir} staging={staging.name} "
          f"target=v{record['target_version']} state={record['state']}")
+    try:
+        # The per-copy ownership marker lives BESIDE the app folder so the
+        # swap's tree renames never carry it away; a racing boot checks it
+        # while the record is temporarily absent mid-swap.
+        pc.write_update_owner(app_dir, record["updater_temp_path"],
+                              record["target_version"])
+    except OSError as e:
+        raise Refusal(f"could not record updater ownership beside {app_dir} "
+                      f"({e}) - nothing was changed") from e
+    try:
+        return _apply_update(app_dir, record, record_path, staging, backup)
+    finally:
+        if not pc.remove_update_owner(app_dir):
+            _log(f"could not remove the updater ownership marker beside {app_dir}")
 
+
+def _apply_update(app_dir: Path, record: dict, record_path: Path,
+                  staging: Path, backup: Path) -> Tuple[int, str]:
+    """The staged apply itself, under a visible ownership marker."""
     _sweep_stale_updater_copy(record)
     with _verify_zip(record) as zf:
         _verify_space(app_dir, record)
@@ -704,7 +772,8 @@ def _update(app_dir: Path) -> Tuple[int, str]:
     except TimeoutError:
         # Nothing was touched: remove this attempt's extracted staging tree
         # (it is ours alone - never the live tree or .old) and put the staged
-        # record back so a later boot re-offers the same staged update.
+        # record back so the staged state stays truthful (the next boot does
+        # not re-offer it - close the app and check for updates again).
         _rmtree_best_effort(staging)
         _write_record(record_path, record, "staged")
         raise Refusal(
@@ -733,13 +802,14 @@ def _update(app_dir: Path) -> Tuple[int, str]:
         _write_record(record_path, record, "failed")
         return code, reason
 
-    proc, launch_failure = _launch(app_dir)
+    token = pc.new_update_token()
+    proc, launch_failure = _launch(app_dir, token)
     if launch_failure is not None:
         code, reason = _rollback(swapping, backup, app_dir,
                                  launch_failure)
         _write_record(record_path, record, "failed")
         return code, reason
-    boot_failure = _launch_confirmed(proc)
+    boot_failure = _launch_confirmed(proc, token)
     if boot_failure is not None:
         _log(boot_failure)
         code, reason = _rollback(swapping, backup, app_dir,

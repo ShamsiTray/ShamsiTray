@@ -65,6 +65,122 @@ def update_scratch_dirs(app_dir) -> Tuple[Path, Path]:
     return (app_dir.parent / f"{app_dir.name}{STAGING_SUFFIX}",
             app_dir.parent / f"{app_dir.name}{BACKUP_SUFFIX}")
 
+
+# The updater's per-copy ownership marker: a sibling of the app folder (so
+# the swap's tree renames never carry it away) naming the temp updater copy
+# it runs from. While an owner marker whose copy is still alive exists, the
+# updater owns the swap even when the pending record is temporarily absent
+# from the live Data path mid-swap.
+OWNER_FILE_SUFFIX = ".update-owner"
+OWNER_FIELDS = ("protocol", "updater_temp_path", "target_version")
+
+
+def update_owner_path(app_dir) -> Path:
+    """The updater ownership marker beside `app_dir`."""
+    app_dir = Path(app_dir)
+    return app_dir.parent / f"{app_dir.name}{OWNER_FILE_SUFFIX}"
+
+
+def write_update_owner(app_dir, updater_temp_path, target_version) -> Path:
+    """Write the updater ownership marker atomically before any swap work."""
+    owner_path = update_owner_path(app_dir)
+    payload = {
+        "protocol": UPDATER_PROTOCOL_VERSION,
+        "updater_temp_path": str(updater_temp_path),
+        "target_version": str(target_version),
+    }
+    body = json.dumps({key: _record_jsonable(payload.get(key))
+                       for key in OWNER_FIELDS},
+                      ensure_ascii=False, indent=2)
+    tmp = owner_path.with_name(owner_path.name + ".tmp")
+    try:
+        tmp.write_text(body + "\n", encoding="utf-8")
+        os.replace(tmp, owner_path)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+    return owner_path
+
+
+def remove_update_owner(app_dir) -> bool:
+    """Remove the updater ownership marker best-effort."""
+    try:
+        update_owner_path(app_dir).unlink()
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+# --- readiness handshake ------------------------------------------------------
+# The updater launches the new app with a per-launch token in its environment;
+# the app echoes the token into a ready file in the machine's temp dir once its
+# startup checks (and tray show) succeeded. The updater's launch confirmation
+# waits for that signal instead of treating process survival as a successful
+# boot - a surviving process stuck in the boot heal or about to fail its asset
+# checks is not a boot the update can commit to.
+UPDATE_READY_TOKEN_ENV = "SHAMSITRAY_UPDATER_READY_TOKEN"
+_UPDATE_TOKEN_BYTES = 16
+_UPDATE_TOKEN_HEX = frozenset("0123456789abcdef")
+_UPDATE_READY_PREFIX = "ShamsiTray-update-ready-"
+
+
+def new_update_token() -> str:
+    """A fresh lowercase hex launch token for one updater-launched boot."""
+    import secrets
+    return secrets.token_hex(_UPDATE_TOKEN_BYTES)
+
+
+def valid_update_token(value: object) -> Optional[str]:
+    """The token when it is exactly the 32-char lowercase hex shape, else None."""
+    if not isinstance(value, str):
+        return None
+    if len(value) != _UPDATE_TOKEN_BYTES * 2:
+        return None
+    if any(ch not in _UPDATE_TOKEN_HEX for ch in value):
+        return None
+    return value
+
+
+def update_ready_path(token: str) -> Path:
+    """The ready-file path for a validated launch token (inside TEMP)."""
+    valid = valid_update_token(token)
+    if valid is None:
+        raise ValueError("invalid update readiness token")
+    return Path(tempfile.gettempdir()) / f"{_UPDATE_READY_PREFIX}{valid}.flag"
+
+
+def signal_update_ready(token: str) -> bool:
+    """Atomically write the readiness file for `token`; best-effort."""
+    try:
+        ready_path = update_ready_path(token)
+    except ValueError:
+        return False
+    tmp = ready_path.with_name(ready_path.name + ".tmp")
+    try:
+        tmp.write_text(token + "\n", encoding="utf-8")
+        os.replace(tmp, ready_path)
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def update_ready_confirmed(token: str) -> bool:
+    """True when the app echoed `token` into its ready file."""
+    try:
+        ready_path = update_ready_path(token)
+        return ready_path.read_text(encoding="utf-8").strip() == token
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+
 # The app's single-instance contention exit (src/main.py). The constant lives
 # in this Qt-free leaf because the updater's launch-confirm window reads it,
 # and the updater can never import the app's own config module. The value
@@ -117,9 +233,13 @@ def validate_zip_entry_name(name: str, root: Optional[os.PathLike] = None) -> No
         raise ZipEntryError(f"colon in entry name (drive letter or ADS): {name!r}")
     if name.startswith("/"):
         raise ZipEntryError(f"absolute entry name: {name!r}")
-    parts = PurePosixPath(name).parts
-    if any(part in ("", ".", "..") for part in parts):
-        raise ZipEntryError(f"empty or .. segment in entry name: {name!r}")
+    # Judge the raw slash-separated segments BEFORE PurePosixPath normalizes
+    # them: it would drop "." or empty segments and turn "." into an empty
+    # parts tuple, which staging then indexed blindly.
+    raw_parts = tuple(name.split("/"))
+    if any(part in ("", ".", "..") for part in raw_parts):
+        raise ZipEntryError(f"empty or . / .. segment in entry name: {name!r}")
+    parts = raw_parts
     for part in parts:
         if part != part.rstrip(" ."):
             raise ZipEntryError(f"trailing dot/space in a name segment: {name!r}")
@@ -304,8 +424,17 @@ def write_pending_record(record_path, record: dict) -> None:
     body = json.dumps({key: _record_jsonable(record.get(key)) for key in RECORD_FIELDS},
                       ensure_ascii=False, indent=2)
     tmp = Path(record_path).with_name(Path(record_path).name + ".tmp")
-    tmp.write_text(body + "\n", encoding="utf-8")
-    os.replace(tmp, record_path)
+    try:
+        tmp.write_text(body + "\n", encoding="utf-8")
+        os.replace(tmp, record_path)
+    finally:
+        # Best-effort side-file cleanup: never masks the write/replace error
+        # and never touches the previous record (the atomic replace either
+        # landed the new one or left the old one in place).
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 def _record_jsonable(value):
@@ -451,6 +580,49 @@ def _updater_process_alive(image_path: Path) -> bool:
         return True
 
 
+def _read_update_owner(app_dir: Path) -> Optional[dict]:
+    """The updater ownership marker beside `app_dir`, validated, or None.
+
+    The marker lives outside the app folder so the swap's tree renames never
+    carry it away. Only a marker naming a temp-contained copy counts.
+    """
+    try:
+        owner = json.loads(update_owner_path(app_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(owner, dict):
+        return None
+    if owner.get("protocol") != UPDATER_PROTOCOL_VERSION:
+        return None
+    if contained_temp_path(owner.get("updater_temp_path")) is None:
+        return None
+    return owner
+
+
+def _poll_update_state(app_dir: Path, record_path: Path) -> Tuple[str, Optional[Path], str]:
+    """(kind, temp_copy, state_name) for one liveness observation.
+
+    ``live`` names an existing contained temp copy that must be probed (a
+    live record first, otherwise the per-copy ownership marker). ``endgame``
+    is an ownership marker whose copy is already gone - the boot keeps the
+    settle hold instead of treating that as settled instantly. ``inactive``
+    means neither signal exists.
+    """
+    record = _live_offer(record_path)
+    if record is not None:
+        copy = _contained_temp_copy(record)
+        if copy is not None:
+            return "live", copy, str(record.get("state") or "")
+        return "endgame", None, str(record.get("state") or "")
+    owner = _read_update_owner(app_dir)
+    if owner is not None:
+        copy = _contained_temp_copy(owner)
+        if copy is not None:
+            return "live", copy, "owner"
+        return "endgame", None, "owner"
+    return "inactive", None, ""
+
+
 def _log_live_yield(state: object) -> None:
     # Best-effort and premise-guarded: the caller only reaches this after
     # _live_offer has just read the record file, which lives inside Data -
@@ -464,40 +636,38 @@ def _log_live_yield(state: object) -> None:
         pass
 
 
-def _wait_for_settle(record_path: Path) -> Tuple[float, str]:
+def _wait_for_settle(app_dir: Path, record_path: Path) -> Tuple[float, str]:
     """Yield to a live updater until it settles; (seconds waited, reason).
 
-    ``"settled"`` means the record stopped being live and STAYED that way
-    for the hold window: the updater consumed it (success), rewrote it to
-    a dead state (a failed rollback), or is gone long enough that its
-    state is stale. ``"updater_died"`` means the recorded temp copy opened
-    for write on ``APPLY_DEAD_SAMPLES`` consecutive samples while the
-    record still said staged/applying - the updater runs from that copy,
-    so an openable copy means it is gone, and there is no hold because a
-    dead updater runs no renames. ``"deadline"`` means the cap expired
-    with the copy still locked: a live-but-stuck updater, healed as the
-    ordinary interrupted-update case. A record that was never live
-    answers ``(0.0, "")`` without waiting.
+    ``"settled"`` means neither the live record nor the per-copy ownership
+    marker names a live updater and that state STAYED so for the hold
+    window: the updater consumed the record (success), rewrote it to a dead
+    state (a failed rollback), or finished its apply and removed its
+    marker. ``"updater_died"`` means the recorded (or owner-named) temp copy
+    opened for write on ``APPLY_DEAD_SAMPLES`` consecutive samples - the
+    updater runs from that copy, so an openable copy means it is gone, and
+    there is no hold because a dead updater runs no renames. ``"deadline"``
+    means the cap expired with the copy still locked: a live-but-stuck
+    updater, healed as the ordinary interrupted-update case. A boot that
+    never saw a live signal answers ``(0.0, "")`` without waiting.
     """
-    record = _live_offer(record_path)
-    if record is None:
+    kind, _copy, state = _poll_update_state(app_dir, record_path)
+    if kind == "inactive":
         return 0.0, ""
-    _log_live_yield(record.get("state"))
+    if kind == "live":
+        _log_live_yield(state)
     start = time.monotonic()
     settled_since = None
     dead_streak = 0
     while time.monotonic() - start < APPLY_LIVENESS_CAP_S:
-        record = _live_offer(record_path)
-        if record is not None:
+        kind, temp_copy, _state = _poll_update_state(app_dir, record_path)
+        if kind == "live" and temp_copy is not None and temp_copy.is_file():
+            # The copy vanished between the record/owner read and the
+            # probe: the updater ends by unlinking it right after consuming
+            # the record, so this reads as its endgame, not as death - the
+            # settle hold absorbs it.
             settled_since = None
-            temp_copy = _contained_temp_copy(record)
-            if temp_copy is None:
-                # The copy vanished between the record read and the probe;
-                # the updater ends by unlinking it right after consuming
-                # the record, so this reads as its endgame, not as death -
-                # the next poll re-reads the record.
-                dead_streak = 0
-            elif _updater_process_alive(temp_copy):
+            if _updater_process_alive(temp_copy):
                 dead_streak = 0
             else:
                 dead_streak += 1
@@ -572,25 +742,34 @@ def _handoff_verdict(app_dir: Path, settle_reason: str,
     return False, False
 
 
-def _record_target_version(record_path: Path) -> Optional[str]:
+def _record_target_version(app_dir: Path,
+                           record_path: Path) -> Optional[str]:
     """The staged update's target version, read BEFORE the wait runs.
 
     The wait can end with the record already gone (the updater consumed it
-    on success), so the target the handoff verdict needs is captured up
-    front.
+    on success, and mid-swap the record rides the tree renames), so the
+    target the handoff verdict needs is captured up front from the record -
+    or from the per-copy ownership marker when the record is temporarily
+    absent during the swap.
     """
-    try:
-        record = json.loads(record_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(record, dict):
-        return None
-    target = record.get("target_version")
-    return target if isinstance(target, str) and target.strip() else None
+    for getter in (
+            lambda: json.loads(record_path.read_text(encoding="utf-8")),
+            lambda: _read_update_owner(app_dir)):
+        try:
+            record = getter()
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        target = record.get("target_version")
+        if isinstance(target, str) and target.strip():
+            return target
+    return None
 
 
 def heal_interrupted_update(app_dir,
-                            running_version: Optional[str] = None) -> HealResult:
+                            running_version: Optional[str] = None,
+                            launched_by_updater: bool = False) -> HealResult:
     """The one boot self-heal of an interrupted portable update, run BEFORE
     the app pre-creates its Data folder (an ensured empty dir would defeat
     the restore's rename) and UNDER the single-instance lock: a boot racing
@@ -620,13 +799,27 @@ def heal_interrupted_update(app_dir,
     the running process is older, `HealResult.handoff_required` says this
     old-image boot should exit and let the updated exe run (main.py does
     the spawn). A `None` running version keeps the handoff inert.
+
+    ``launched_by_updater`` marks the successor process the updater itself
+    started with the readiness token: the updater still owns the record and
+    its temp copy until readiness is confirmed, so this boot skips the wait,
+    the record consumption/temp cleanup and the handoff. It still repairs a
+    missing Data dir, which is a no-op after a completed swap.
     """
     app_dir = Path(app_dir)
     if not (app_dir / PORTABLE_MARKER_FILE).is_file():
         return HealResult()
     record_path = app_dir / PORTABLE_DATA_DIR_NAME / PENDING_UPDATE_FILE
-    target_version = _record_target_version(record_path)
-    apply_wait_s, apply_settle_reason = _wait_for_settle(record_path)
+    if launched_by_updater:
+        data_restored, data_error = _restore_data_dir(app_dir)
+        return HealResult(data_restored=data_restored, data_error=data_error)
+    target_version = _record_target_version(app_dir, record_path)
+    apply_wait_s, apply_settle_reason = _wait_for_settle(app_dir, record_path)
+    if apply_settle_reason != "deadline":
+        # The updater settled (or is gone): a surviving ownership marker is
+        # stale and would make every later boot wait again. At the deadline
+        # the updater may still be live, so its marker stays its own.
+        remove_update_owner(app_dir)
     data_restored, data_error = _restore_data_dir(app_dir)
     record_consumed, temp_cleared = _consume_pending_record(app_dir)
     handoff_required, version_read_failed = _handoff_verdict(
@@ -704,9 +897,11 @@ _RESET_ENVIRONMENT_VAR = "PYINSTALLER_RESET_ENVIRONMENT"
 
 
 def sanitized_launch_env() -> dict:
-    """This process's env without the PyInstaller inheritance vars."""
+    """This process's env without the PyInstaller inheritance vars or a
+    stale updater readiness token (each launch carries its own if needed)."""
     env = {key: value for key, value in os.environ.items()
            if not any(key.startswith(prefix) for prefix in _STRIP_ENV_PREFIXES)}
+    env.pop(UPDATE_READY_TOKEN_ENV, None)
     env[_RESET_ENVIRONMENT_VAR] = "1"
     return env
 

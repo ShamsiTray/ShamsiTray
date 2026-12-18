@@ -12,7 +12,6 @@ import json
 import os
 import shutil
 import sys
-import tempfile
 import zipfile
 from pathlib import Path
 
@@ -44,14 +43,24 @@ class FakeProc:
     """subprocess.Popen stand-in whose poll() answers instantly.
 
     ``rc=None`` keeps the process "running" for the confirm window; a set
-    rc is returned at the first poll, so no time is burned.
+    rc is returned at the first poll, so no time is burned. The harness's
+    ``_popen`` writes the readiness file for a healthy launch unless
+    ``signals_ready`` is False (the "survived but never confirmed" boot).
     """
 
-    def __init__(self, rc=None):
+    def __init__(self, rc=None, signals_ready=True):
         self.rc = rc
+        self.signals_ready = signals_ready
+        self.terminated = False
 
     def poll(self):
         return self.rc
+
+    def terminate(self):
+        self.terminated = True
+
+    def wait(self, timeout=None):
+        return self.rc if self.rc is not None else 0
 
 
 class Harness:
@@ -153,6 +162,8 @@ class Harness:
         monkeypatch.setattr(um, "LAUNCH_CONFIRM_MS", 10)
         monkeypatch.setattr(um, "_LAUNCH_POLL_INTERVAL_S", 0.001)
         monkeypatch.setattr(um, "_popen", self._popen)
+        monkeypatch.setattr(um, "_log_path", lambda: self.tmp / "updater.log")
+        monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(self.tmp))
         self._proc = FakeProc(rc=None)
         self._popen_error = None
         self._rename_calls = None
@@ -164,6 +175,9 @@ class Harness:
         self.launches.append((argv, kwargs))
         if self._popen_error is not None:
             raise self._popen_error
+        token = (kwargs.get("env") or {}).get(pc.UPDATE_READY_TOKEN_ENV)
+        if token and self._proc.signals_ready:
+            pc.signal_update_ready(token)
         return self._proc
 
     def patch_rename_to_fail_on(self, failing_calls):
@@ -261,19 +275,21 @@ def test_launch_environment_is_sanitized(staged, monkeypatch):
     monkeypatch.setenv("_PYI_ARCHIVE_FILE", "stale")
     monkeypatch.setenv("_MEIPASS2", "legacy")
     monkeypatch.setenv("PATH", "kept")
+    monkeypatch.setenv(pc.UPDATE_READY_TOKEN_ENV, "stale-token")
     assert staged.run() == um.UPDATED_EXIT
     (_argv, kwargs) = staged.launches[0]
     env = kwargs["env"]
     assert not [key for key in env if key.startswith(("_PYI_", "_MEI"))]
     assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
     assert env["PATH"] == "kept"
+    token = env[pc.UPDATE_READY_TOKEN_ENV]
+    assert token != "stale-token"
+    assert pc.valid_update_token(token) == token
 
 
-def test_the_run_is_logged(staged, monkeypatch):
-    log_name = f"shamsitray-updater-test-{os.getpid()}.log"
-    monkeypatch.setattr(um, "_UPDATER_LOG_NAME", log_name)
+def test_the_run_is_logged(staged):
     assert staged.run() == um.UPDATED_EXIT
-    text = (Path(tempfile.gettempdir()) / log_name).read_text(encoding="utf-8")
+    text = (staged.tmp / "updater.log").read_text(encoding="utf-8")
     assert "update run:" in text
     assert "outcome: updated" in text
 
@@ -557,6 +573,49 @@ def test_the_contention_exit_is_a_live_update_not_a_rollback(staged):
     assert staged.boxes == []
     assert (staged.app_dir / pc.APP_EXE_NAME).read_bytes() == NEW_EXE
     assert not staged.record_path.exists()
+
+
+def test_a_surviving_boot_that_never_confirms_readiness_rolls_back(staged):
+    """The readiness file is the boot signal: a process that stays alive
+    without writing it is stuck in or before startup, so the swap rolls
+    back and the launched boot is terminated instead of committing."""
+    staged._proc = FakeProc(rc=None, signals_ready=False)
+    before = staged.snapshot()
+
+    rc = staged.run()
+
+    assert rc == um.FAILED_RESTORED_EXIT
+    assert staged._proc.terminated is True
+    assert staged.snapshot() == before
+    assert staged.read_back_record()["state"] == "failed"
+    assert "did not confirm" in staged.box_text()
+    assert "0 seconds" not in staged.box_text()
+
+
+def test_the_ownership_marker_is_visible_during_apply_and_removed_after(
+        staged, monkeypatch):
+    owner = pc.update_owner_path(staged.app_dir)
+    seen = []
+    real_apply = um._apply_update
+
+    def watched(app_dir, *args):
+        seen.append(owner.is_file())
+        return real_apply(app_dir, *args)
+
+    monkeypatch.setattr(um, "_apply_update", watched)
+    assert staged.run() == um.UPDATED_EXIT
+    assert seen == [True]
+    assert not owner.exists()
+
+
+def test_an_unwritable_ownership_marker_refuses_before_any_work(
+        staged, monkeypatch):
+    def fail(app_dir, updater_temp_path, target_version):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pc, "write_update_owner", fail)
+    before = staged.snapshot()
+    assert_refused(staged, "nothing was changed", before)
 
 
 # --- process entry ----------------------------------------------------------------
