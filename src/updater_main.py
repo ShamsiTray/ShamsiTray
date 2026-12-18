@@ -182,11 +182,9 @@ def _check_tree(app_dir: Path) -> None:
             raise Refusal(
                 f"a previous update was interrupted and left {backup} beside "
                 f"the app folder - your {pc.PORTABLE_DATA_DIR_NAME} folder "
-                f"may exist only inside it; restore the previous version "
-                f"before updating: close the app, move {app_dir.name} aside "
-                f"without deleting it, rename {backup} to {app_dir}, move "
-                f"{pc.PORTABLE_DATA_DIR_NAME} from the set-aside folder into "
-                f"the restored one, and start the app")
+                f"is inside it; restore the previous version before updating: "
+                f"close the app, move {app_dir.name} aside without deleting "
+                f"it, rename {backup} to {app_dir}, and start the app")
         # A completed update leaves the previous version in the backup as the
         # manual rollback copy; the live tree holds the current store, so the
         # backup only has to be kept or moved out of the way.
