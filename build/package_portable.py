@@ -74,6 +74,7 @@ BUNDLED_ASSET_INPUTS = (
     "assets/data/holidays.json",
     "assets/images/icons/icon.ico",
     "assets/images/welcome.gif",
+    "THIRD-PARTY-NOTICES.txt",
 )
 
 # Not freeze inputs: the test suite's bytecode lands here fresh on every
@@ -300,6 +301,15 @@ def _verify_bundle_contract(zip_path: Path) -> None:
     except (OSError, zipfile.BadZipFile, UnicodeDecodeError,
             pc.ManifestError) as e:
         raise PackagingError(f"the finished bundle does not open ({e})")
+
+    if len(names) > pc.MAX_ZIP_ENTRIES:
+        raise PackagingError(
+            f"the bundle holds {len(names)} entries, more than the "
+            f"updater's {pc.MAX_ZIP_ENTRIES}-entry limit")
+    conflict = pc.find_path_conflicts(names)
+    if conflict is not None:
+        raise PackagingError(
+            f"the bundle carries conflicting paths: {conflict}")
 
     if pc.PORTABLE_MARKER_FILE not in names:
         raise PackagingError(
