@@ -134,14 +134,29 @@ def main():
             # run before any log write can pre-create the dirs it needs
             # absent (the repair itself never logs). The dirs are created
             # after the repair so the log gets a sink.
+            heal = None
             if APP_CONFIG.IS_PORTABLE_BUILD and APP_CONFIG.APP_DIR:
                 if ready_token is not None:
-                    heal_interrupted_update(
+                    heal = heal_interrupted_update(
                         APP_CONFIG.APP_DIR,
                         running_version=APP_CONFIG.APP_VERSION,
                         launched_by_updater=True)
                 else:
-                    heal_interrupted_update(APP_CONFIG.APP_DIR)
+                    heal = heal_interrupted_update(APP_CONFIG.APP_DIR)
+            if heal is not None and heal.updater_busy:
+                # The updater still owns the mid-swap tree; leave every file
+                # untouched and exit without creating Data.
+                sys.exit(1)
+            if heal is not None and heal.data_error:
+                # Leave Data absent so a later boot can retry the restore.
+                # The danger notice names the actual backup sibling and the
+                # manual move; raw OSError text stays out of the dialog, and
+                # an updater-launched copy shows nothing so no modal blocks
+                # its launch-confirm window.
+                if ready_token is None:
+                    app = _ensure_qapp(app)
+                    _manual_recovery_notice(APP_CONFIG.APP_DIR)
+                sys.exit(1)
             APP_CONFIG.ensure_user_data_dirs()
             _log_portable_fallback_reason()
             logger.error(f"Cannot acquire the single-instance lock ({lock.error().name}); exiting.")
@@ -202,6 +217,12 @@ def main():
             heal = heal_interrupted_update(
                 APP_CONFIG.APP_DIR,
                 running_version=APP_CONFIG.APP_VERSION)
+    if heal is not None and heal.updater_busy:
+        # The settle cap expired with the updater still live: it still owns
+        # the mid-swap tree and may resume at any moment. Exit without
+        # restoring, consuming, logging into or creating Data so the swap
+        # is not disturbed; the next launch retries the heal.
+        return 0
     if heal is not None and heal.handoff_required:
         # This boot healed AFTER the updater's swap: the tree on disk holds
         # the target version and this process is still the old image. Hand

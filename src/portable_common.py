@@ -450,11 +450,13 @@ class HealResult:
     """What the boot self-heal did; the caller renders the user-facing part.
 
     ``data_error`` is the OSError text when the Data restore could not run —
-    a danger notice case. No field here is "record re-offered": a leftover
-    record is never re-offered at boot, by construction. ``apply_wait_s`` and
-    ``apply_settle_reason`` are diagnostics only (how long the boot yielded
-    to a live updater before repairing, and how that wait ended) — equality
-    ignores them so assertions on the repairs stay timing-free, and so do
+    a danger notice case. ``updater_busy`` says the settle cap expired with
+    the updater still live: no repair ran and none is safe. No field here is
+    "record re-offered": a leftover record is never re-offered at boot, by
+    construction. ``apply_wait_s`` and ``apply_settle_reason`` are
+    diagnostics only (how long the boot yielded to a live updater before
+    repairing, and how that wait ended) — equality ignores them so assertions
+    on the repairs stay timing-free, and so do
     ``handoff_required``/``version_read_failed`` (the boot-overlapped-swap
     verdict; callers assert them directly).
     """
@@ -462,6 +464,7 @@ class HealResult:
     data_error: str = ""
     record_consumed: bool = False
     temp_cleared: bool = False
+    updater_busy: bool = False
     apply_wait_s: float = field(default=0.0, compare=False)
     apply_settle_reason: str = field(default="", compare=False)
     handoff_required: bool = field(default=False, compare=False)
@@ -648,8 +651,9 @@ def _wait_for_settle(app_dir: Path, record_path: Path) -> Tuple[float, str]:
     updater runs from that copy, so an openable copy means it is gone, and
     there is no hold because a dead updater runs no renames. ``"deadline"``
     means the cap expired with the copy still locked: a live-but-stuck
-    updater, healed as the ordinary interrupted-update case. A boot that
-    never saw a live signal answers ``(0.0, "")`` without waiting.
+    updater that may resume its renames at any time, so the boot reports
+    busy and repairs nothing. A boot that never saw a live signal answers
+    ``(0.0, "")`` without waiting.
     """
     kind, _copy, state = _poll_update_state(app_dir, record_path)
     if kind == "inactive":
@@ -742,28 +746,36 @@ def _handoff_verdict(app_dir: Path, settle_reason: str,
     return False, False
 
 
+def _dead_state_record(record_path: Path) -> bool:
+    """True when a readable record on disk is in a settled non-live state
+    (the updater's failed-rollback record). Absent or unreadable is False."""
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (isinstance(record, dict)
+            and record.get("state") not in _LIVE_RECORD_STATES)
+
+
 def _record_target_version(app_dir: Path,
                            record_path: Path) -> Optional[str]:
     """The staged update's target version, read BEFORE the wait runs.
 
     The wait can end with the record already gone (the updater consumed it
     on success, and mid-swap the record rides the tree renames), so the
-    target the handoff verdict needs is captured up front from the record -
-    or from the per-copy ownership marker when the record is temporarily
-    absent during the swap.
+    target the handoff verdict needs is captured up front from a live
+    record - or from the per-copy ownership marker when the record is
+    temporarily absent during the swap. A dead-state record cannot name a
+    live update and is never trusted as a handoff target.
     """
-    for getter in (
-            lambda: json.loads(record_path.read_text(encoding="utf-8")),
-            lambda: _read_update_owner(app_dir)):
-        try:
-            record = getter()
-        except (OSError, ValueError):
-            continue
-        if not isinstance(record, dict):
-            continue
-        target = record.get("target_version")
-        if isinstance(target, str) and target.strip():
-            return target
+    source = _live_offer(record_path)
+    if source is None:
+        source = _read_update_owner(app_dir)
+    if not isinstance(source, dict):
+        return None
+    target = source.get("target_version")
+    if isinstance(target, str) and target.strip():
+        return target
     return None
 
 
@@ -805,6 +817,10 @@ def heal_interrupted_update(app_dir,
     its temp copy until readiness is confirmed, so this boot skips the wait,
     the record consumption/temp cleanup and the handoff. It still repairs a
     missing Data dir, which is a no-op after a completed swap.
+
+    A wait cap that expires on a live updater returns ``updater_busy=True``
+    and touches nothing: the updater still owns the swap and may resume, so
+    no restore, record consumption, temp cleanup or marker removal happens.
     """
     app_dir = Path(app_dir)
     if not (app_dir / PORTABLE_MARKER_FILE).is_file():
@@ -815,11 +831,26 @@ def heal_interrupted_update(app_dir,
         return HealResult(data_restored=data_restored, data_error=data_error)
     target_version = _record_target_version(app_dir, record_path)
     apply_wait_s, apply_settle_reason = _wait_for_settle(app_dir, record_path)
-    if apply_settle_reason != "deadline":
-        # The updater settled (or is gone): a surviving ownership marker is
-        # stale and would make every later boot wait again. At the deadline
-        # the updater may still be live, so its marker stays its own.
-        remove_update_owner(app_dir)
+    if apply_settle_reason == "deadline":
+        # The wait's cap bounds this boot's startup, not the updater: a
+        # live-but-stuck updater still owns the swap and may resume its
+        # renames at any moment. Touching Data or the record here would pull
+        # the store, marker or temp copy out from under it, so report busy
+        # and leave everything exactly as found for main() to exit.
+        return HealResult(apply_wait_s=apply_wait_s,
+                          apply_settle_reason="deadline",
+                          updater_busy=True)
+    if (apply_settle_reason == "" and target_version is not None
+            and not _dead_state_record(record_path)):
+        # A live record was present when the target was captured, then
+        # finished and consumed itself before the first poll: the updater
+        # settled between the two reads, so the handoff must see a settled
+        # wait rather than a no-signal boot. A dead-state record still on
+        # disk is the updater's failed rollback, not a completed update.
+        apply_settle_reason = "settled"
+    # The updater settled (or is gone): a surviving ownership marker is
+    # stale and would make every later boot wait again.
+    remove_update_owner(app_dir)
     data_restored, data_error = _restore_data_dir(app_dir)
     record_consumed, temp_cleared = _consume_pending_record(app_dir)
     handoff_required, version_read_failed = _handoff_verdict(

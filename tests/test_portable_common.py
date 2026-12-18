@@ -545,6 +545,7 @@ def test_heal_temp_seatbelt_deletes_across_temp_spellings(
         pytest.skip("this volume offers no alternate spelling to test with")
 
     monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(private_temp))
+    monkeypatch.setattr(pc, "_updater_process_alive", lambda path: False)
     app = _portable_tree(tmp_path)
     (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
     record = {"state": "staged", "updater_temp_path": alias}
@@ -630,11 +631,12 @@ def test_the_heal_yields_to_a_live_applying_record_until_it_settles(
     assert (app / pc.PORTABLE_DATA_DIR_NAME / "settings.json").is_file()
 
 
-def test_an_unsettled_live_record_times_out_and_the_heal_repairs_anyway(
+def test_an_unsettled_live_record_times_out_and_the_heal_leaves_everything(
         tmp_path, monkeypatch):
-    """A live-but-stuck updater keeps its copy locked past the whole cap:
-    the wait is cap-bounded, and once it expires the boot repairs as the
-    ordinary interrupted-update case - record consumed, temp copy cleared."""
+    """A live-but-stuck updater keeps its copy locked past the whole cap.
+    The deadline bounds this boot, not the updater: it may resume its
+    renames at any moment, so the boot reports busy and touches neither
+    Data, the record nor the temp copy."""
     app, record_path, temp_copy = _live_record_tree(tmp_path, monkeypatch)
     monkeypatch.setattr(pc, "APPLY_LIVENESS_CAP_S", 0.15)
     monkeypatch.setattr(pc, "APPLY_SETTLE_POLL_S", 0.02)
@@ -642,12 +644,15 @@ def test_an_unsettled_live_record_times_out_and_the_heal_repairs_anyway(
 
     result = pc.heal_interrupted_update(app)
 
+    assert result.updater_busy is True
     assert result.apply_wait_s >= 0.1
     assert result.apply_settle_reason == "deadline"
-    assert result.record_consumed is True
-    assert result.temp_cleared is True
-    assert not record_path.exists()
-    assert not temp_copy.exists()
+    assert result.data_restored is False
+    assert result.record_consumed is False
+    assert result.temp_cleared is False
+    assert record_path.is_file()
+    assert temp_copy.is_file()
+    assert (app / pc.PORTABLE_DATA_DIR_NAME / "settings.json").is_file()
 
 
 def test_a_mid_swap_record_vanish_does_not_settle_the_wait(
@@ -965,19 +970,44 @@ def test_a_dead_state_record_never_hands_off(tmp_path, monkeypatch):
     assert result.handoff_required is False
 
 
-def test_a_deadline_settle_never_hands_off(tmp_path, monkeypatch):
+def test_a_deadline_settle_is_busy_and_never_hands_off(tmp_path, monkeypatch):
     """A live-but-stuck updater reads as "deadline": it may still hold
-    renames in flight, so the boot repairs and boots instead of handing
-    off."""
-    app, _record_path, _temp_copy = _live_record_tree(
+    renames in flight, so the heal reports busy with no repair and the
+    boot never hands off."""
+    app, record_path, temp_copy = _live_record_tree(
         tmp_path, monkeypatch, target="2.0.0.1")
     monkeypatch.setattr(pc, "read_file_version", lambda path: (2, 0, 0, 1))
     # The autouse fixture's probe reads "alive" and the cap is near-instant.
 
     result = pc.heal_interrupted_update(app, running_version="1.4.0")
 
+    assert result.updater_busy is True
     assert result.apply_settle_reason == "deadline"
     assert result.handoff_required is False
+    assert result.record_consumed is False
+    assert record_path.is_file()
+    assert temp_copy.is_file()
+
+
+def test_a_target_captured_before_an_inactive_first_poll_settles_and_hands_off(
+        tmp_path, monkeypatch):
+    """The updater can finish and consume its record between the target
+    capture and the wait's first poll: the wait sees "inactive", but a live
+    target was captured, so the update settled and the old image hands off."""
+    app, record_path, _temp_copy = _live_record_tree(
+        tmp_path, monkeypatch, target="2.0.0.1")
+    monkeypatch.setattr(pc, "read_file_version", lambda path: (2, 0, 0, 1))
+
+    def consumed_before_first_poll(app_dir, record_file):
+        record_file.unlink()
+        return "inactive", None, ""
+
+    monkeypatch.setattr(pc, "_poll_update_state", consumed_before_first_poll)
+    result = pc.heal_interrupted_update(app, running_version="1.4.0")
+
+    assert result.apply_settle_reason == "settled"
+    assert result.handoff_required is True
+    assert result.updater_busy is False
 
 
 def test_an_unreadable_live_version_blocks_the_handoff_and_flags_it(
