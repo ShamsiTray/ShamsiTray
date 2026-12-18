@@ -32,6 +32,7 @@ from PySide6.QtCore import QObject, QTimer, QUrl, Signal
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
 from config import APP_CONFIG
+from portable_common import normalize_version
 from utils import holiday_io
 
 logger = logging.getLogger(__name__)
@@ -206,6 +207,16 @@ def _asset_flavor_shape() -> Tuple[str, str]:
     return INSTALLER_ASSET_PREFIX, INSTALLER_ASSET_SUFFIX
 
 
+def _version_tokens(name: str) -> Tuple[str, ...]:
+    """Normalized dotted version tokens present in an asset name."""
+    tokens = []
+    for match in re.findall(r"\d+(?:\.\d+)+", name):
+        normalized = normalize_version(match)
+        if normalized is not None:
+            tokens.append(normalized)
+    return tuple(tokens)
+
+
 def _find_update_asset(payload: dict, prefix: str, suffix: str) -> Optional[dict]:
     """The release asset named by the given shape, or None."""
     candidates = []
@@ -213,22 +224,36 @@ def _find_update_asset(payload: dict, prefix: str, suffix: str) -> Optional[dict
         name = str(asset.get('name', ''))
         if name.startswith(prefix) and name.endswith(suffix):
             candidates.append(asset)
-    if len(candidates) <= 1:
-        return candidates[0] if candidates else None
+    if not candidates:
+        return None
     # A release can carry more than one matching asset (re-upload, legacy
-    # naming). Prefer the one carrying the release's own version tag so a
-    # stale sibling asset is never offered by accident. Match the complete
-    # version token - a substring test would let v1.4.1 select v1.4.10.
+    # naming), and a candidate that explicitly names a different version is
+    # never this release's asset - the updater would refuse its executable's
+    # version. Names with no version token stay eligible; the match is a
+    # complete version token, so v1.4.1 never selects v1.4.10.
     tag = str(payload.get('tag_name', '')).strip().lstrip('vV ')
+    release_tokens = _version_tokens(tag) if tag else ()
+    release_version = release_tokens[0] if release_tokens else None
+    if release_version is not None:
+        compatible = []
+        for asset in candidates:
+            name = str(asset.get('name', ''))
+            tokens = _version_tokens(name)
+            if not tokens or release_version in tokens:
+                compatible.append(asset)
+        if not compatible:
+            return None
+        candidates = compatible
     if tag:
         canonical = f"{prefix}-{tag}{suffix}"
         for asset in candidates:
             name = str(asset.get('name', ''))
             if name == canonical:
                 return asset
+    if release_version is not None:
         for asset in candidates:
             name = str(asset.get('name', ''))
-            if tag in re.findall(r"\d+(?:\.\d+)+", name):
+            if release_version in _version_tokens(name):
                 return asset
     return candidates[0]
 
