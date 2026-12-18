@@ -289,13 +289,18 @@ def test_ownership_marker_round_trip_and_containment(tmp_path, monkeypatch):
     assert pc._read_update_owner(app) is None
 
 
-def test_ownership_marker_rejects_a_foreign_protocol(tmp_path):
+def test_ownership_marker_rejects_a_foreign_protocol(tmp_path, monkeypatch):
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(temp_dir))
     app = _portable_tree(tmp_path)
-    owner_path = pc.update_owner_path(app)
-    owner_path.write_text(json.dumps({
-        "protocol": pc.UPDATER_PROTOCOL_VERSION + 1,
-        "updater_temp_path": str(tmp_path / "copy.exe"),
-        "target_version": "2.0.0.1"}), encoding="utf-8")
+    copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    copy.write_bytes(b"MZ")
+    owner_path = pc.write_update_owner(app, copy, "2.0.0.1")
+    assert pc._read_update_owner(app) is not None
+    owner = json.loads(owner_path.read_text(encoding="utf-8"))
+    owner["protocol"] = pc.UPDATER_PROTOCOL_VERSION + 1
+    owner_path.write_text(json.dumps(owner), encoding="utf-8")
     assert pc._read_update_owner(app) is None
 
 
@@ -306,8 +311,7 @@ def test_readiness_token_round_trip_and_validation(tmp_path, monkeypatch):
 
     token = pc.new_update_token()
     assert pc.valid_update_token(token) == token
-    for bad in ("", "abc", token.upper(), token + "0", token.replace("a", "g")
-                if "a" in token else token.replace("0", "g"), None, 123):
+    for bad in ("", "abc", "A" * 32, "g" * 32, token + "0", None, 123):
         assert pc.valid_update_token(bad) is None
     with pytest.raises(ValueError):
         pc.update_ready_path("bad token")
