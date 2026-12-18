@@ -25,6 +25,7 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 from config import APP_CONFIG
 from core.event_service import EventService
 from core import portable_update
+from portable_common import normalize_version
 from ui.windows.calendar_window import PersianCalendarWidget
 from ui.windows.converter_window import DateConverterWindow
 from ui.windows.date_distance_window import DateDistanceWindow
@@ -742,11 +743,25 @@ class SystemTrayIcon(QSystemTrayIcon):
 
         The ask names the version so a declined apply is an informed no; the
         zip stays where the download left it and a later offer re-verifies it
-        by digest. Staging failures (missing updater exe, locked temp copy,
-        record write, launch refusal) surface here and the app STAYS
-        running: quitting is step four, after the OS accepted the launch -
-        from then on the updater owns the swap and this process only dies.
+        by digest. The release label may carry a pre-release suffix; the
+        bundle target recorded for the updater must be the numeric version
+        resource, so a label with no numeric target is refused before the ask.
+        Staging failures (missing updater exe, locked temp copy, record write,
+        launch refusal) surface here and the app STAYS running: quitting is
+        step four, after the OS accepted the launch - from then on the updater
+        owns the swap and this process only dies.
         """
+        target_version = normalize_version(version)
+        if target_version is None:
+            logger.error(
+                "Portable update refused: release label %r has no numeric "
+                "bundle version.", version)
+            ConfirmDialog.notify(
+                None, "بروزرسانی", "بروزرسانی اعمال نشد.",
+                detail=f"نسخه بسته قابل تشخیص نیست: {version}",
+                danger=True, glyph=APP_CONFIG.FAS.FA_CIRCLE_EXCLAMATION,
+                screen=self._tray_screen())
+            return
         apply_requested = ConfirmDialog.ask(
             None, "دانلود کامل شد", f"بروزرسانی به نسخه {version} اعمال شود؟",
             glyph=APP_CONFIG.FAS.FA_ARROWS_ROTATE, danger=False,
@@ -757,7 +772,7 @@ class SystemTrayIcon(QSystemTrayIcon):
             return
         try:
             portable_update.stage_and_launch(
-                Path(APP_CONFIG.APP_DIR), Path(zip_path), version,
+                Path(APP_CONFIG.APP_DIR), Path(zip_path), target_version,
                 expected_sha256)
         except portable_update.PortableApplyError as e:
             logger.error(f"Portable update apply refused: {e}")
