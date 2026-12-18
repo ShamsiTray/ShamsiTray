@@ -625,9 +625,61 @@ def test_update_downloaded_portable_stages_and_quits_after_launch(
         r"C:\Downloads\ShamsiTrayPortable-9.9.9.zip", "9.9.9", "ab" * 32)
 
     assert order == [("stage", r"D:\ShamsiTrayPortable",
-                      r"C:\Downloads\ShamsiTrayPortable-9.9.9.zip", "9.9.9",
+                      r"C:\Downloads\ShamsiTrayPortable-9.9.9.zip", "9.9.9.0",
                       "ab" * 32),
                      "quit"]
+
+
+def test_update_downloaded_portable_keeps_release_label_for_ask(
+        tray, monkeypatch):
+    """The user sees the release label; staging gets the numeric bundle target."""
+    asked, staged = [], []
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", r"D:\ShamsiTrayPortable")
+    monkeypatch.setattr(
+        controller_module.ConfirmDialog, "ask",
+        staticmethod(lambda *a, **k: asked.append(a) or True))
+    monkeypatch.setattr(
+        controller_module.portable_update, "stage_and_launch",
+        lambda app_dir, zip_path, version, sha256: staged.append(version))
+    monkeypatch.setattr(controller_module.QApplication, "quit",
+                        staticmethod(lambda: None))
+
+    tray._on_update_downloaded(r"C:\Downloads\bundle.zip", "1.4.2")
+
+    assert "1.4.2" in asked[0][2]
+    assert staged == ["1.4.2.0"]
+
+
+def test_update_downloaded_portable_refuses_a_non_numeric_target(
+        tray, monkeypatch):
+    """A stable tag with a suffix has no numeric version resource target:
+    staging would make the updater refuse after the tray quit, so refuse here."""
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", r"D:\ShamsiTrayPortable")
+    monkeypatch.setattr(
+        controller_module.ConfirmDialog, "ask",
+        staticmethod(lambda *a, **k: pytest.fail("must not ask")))
+    monkeypatch.setattr(
+        controller_module.portable_update, "stage_and_launch",
+        lambda *a, **k: pytest.fail("must not stage"))
+    notices = []
+    monkeypatch.setattr(
+        controller_module.ConfirmDialog, "notify",
+        staticmethod(lambda parent, title, msg, detail='', **k:
+                     notices.append((msg, detail, k))))
+    quits = []
+    monkeypatch.setattr(controller_module.QApplication, "quit",
+                        staticmethod(lambda: quits.append(True)))
+
+    tray._on_update_downloaded(r"C:\Downloads\bundle.zip", "1.4.2-hotfix")
+
+    assert len(notices) == 1
+    msg, detail, kwargs = notices[0]
+    assert msg == "بروزرسانی اعمال نشد."
+    assert "1.4.2-hotfix" in detail
+    assert kwargs.get("danger") is True
+    assert quits == []
 
 
 def test_update_downloaded_portable_decline_never_stages(tray, monkeypatch):
