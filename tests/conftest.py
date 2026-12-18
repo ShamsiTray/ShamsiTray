@@ -85,7 +85,14 @@ def redirect_shared_log_handlers(tmp_path, monkeypatch):
     under this test's tmp sink instead. user_data tests share the same sink
     layout as their family's logs dir, so content assertions keep reading
     APP_CONFIG.LOG_FILE_PATH as they always did.
+
+    Module loggers created before this fixture already carry the previous
+    shared handler instances, so they are rebound to this test's handlers
+    too; teardown restores their original handlers and closes the test-owned
+    ones - a later test must never retain an earlier sink.
     """
+    import logging
+
     import utils.logger as logger_module
 
     logs_dir = tmp_path / "appdata" / "logs"
@@ -96,8 +103,38 @@ def redirect_shared_log_handlers(tmp_path, monkeypatch):
     def redirected_handler(path, *args, **kwargs):
         return real_handler_cls(sink, *args, **kwargs)
 
+    old_shared = list(logger_module._shared_handlers)
     monkeypatch.setattr(logger_module, "RotatingFileHandler", redirected_handler)
     monkeypatch.setattr(logger_module, "_shared_handlers", [])
+
+    formatter = logger_module.QLoggingFormatter(
+        '[%(levelname)s] %(asctime)s - %(name)s - %(message)s')
+    test_shared = list(logger_module._get_shared_handlers(formatter))
+    saved_handlers = {}
+    for logger in list(logging.Logger.manager.loggerDict.values()):
+        if not isinstance(logger, logging.Logger):
+            continue
+        handlers = list(logger.handlers)
+        saved_handlers[logger] = handlers
+        if any(handler in old_shared for handler in handlers):
+            logger.handlers[:] = list(test_shared)
+    try:
+        yield
+    finally:
+        for logger in list(logging.Logger.manager.loggerDict.values()):
+            if not isinstance(logger, logging.Logger):
+                continue
+            if logger in saved_handlers:
+                logger.handlers[:] = saved_handlers[logger]
+            else:
+                logger.handlers[:] = [
+                    handler for handler in logger.handlers
+                    if handler not in test_shared]
+        for handler in test_shared:
+            try:
+                handler.close()
+            except Exception:
+                pass
 
 
 @pytest.fixture
