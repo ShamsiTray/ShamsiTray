@@ -58,16 +58,6 @@ ShamsiTray is a lightweight Persian (Jalali/Shamsi) calendar app for Windows tha
 - Right-clicking on the year at the top of the calendar popup allows you to use the feature "Go To Date".
 - Left-clicking on the results in the date converter window copies them.
 
-## 💿 Portable flavor
-
-Every release also ships a portable zip (`ShamsiTrayPortable-<version>.zip`) beside the installer. Unpack it anywhere — a USB stick works — and run `ShamsiTray.exe`. A portable copy keeps its settings, events and holiday data in a `Data` folder right beside the exe, so the whole folder travels together.
-
-Portable copies update themselves too: the app downloads the new release zip and the bundled `ShamsiTrayUpdater.exe` verifies and swaps the folder in place; your data and settings ride along. The previous version stays next to it as `<folder>.old` for a manual rollback. The next update refuses while that backup exists, so move or remove `<folder>.old` after a successful update before checking for updates again.
-
-To roll back after a completed update, close the app, move the live `<folder>` aside without deleting it, rename `<folder>.old` to `<folder>`, move `Data` from the folder you set aside into the restored folder, then start the app.
-
-If an update is ever interrupted mid-swap (power loss, a USB stick pulled out), the folder can be left with `ShamsiTray.old` beside it and no `Data` folder. Starting the app repairs the usual case on its own — it moves your `Data` back out of `ShamsiTray.old` and tells you, and `ShamsiTray.old` stays there as the previous version until you inspect or delete it. In the worst layout, where the `ShamsiTray` folder itself is gone and only `ShamsiTray.old` remains, restore by hand: rename `ShamsiTray.old` back to `ShamsiTray` and start it. This recovery is for an interrupted update only; a completed update's `.old` holds no `Data`.
-
 ## 📝 Notes
 The concept of this app was inspired by the software [LeoMoon JalaliTray](https://leomoon.com/downloads/desktop-apps/leomoon-jalalitray/), but I found it lacking in features, so I kept adding more until I ended up with **ShamsiTray**. The calendar popup UI was inspired by [Widgetify](https://widgetify.ir/).
 
