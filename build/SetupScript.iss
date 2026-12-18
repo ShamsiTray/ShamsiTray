@@ -31,7 +31,6 @@ AppSupportURL=https://github.com/ShamsiTray/ShamsiTray/issues
 AppUpdatesURL=https://github.com/ShamsiTray/ShamsiTray/releases/latest
 ; • install location and icons
 DefaultDirName={autopf}\{#MyAppName}
-DefaultGroupName={#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExeName}
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -62,8 +61,9 @@ WizardSmallImageFile=..\assets\images\wizard\WizardSmallImage.png
 WizardSmallImageFileDynamicDark=..\assets\images\wizard\WizardSmallImage.png
 
 DisableWelcomePage=no
-; The start-menu group is fixed in [Icons], so this page could only ever be
-; answered "create" - one more click for a tray app.
+; The Start Menu layout is fixed in [Icons] - one app shortcut directly in
+; Programs, with no group folder - so this page could only ever be answered
+; "create" and is skipped as one more click for a tray app.
 DisableProgramGroupPage=yes
 ; Upgrading over a running tray instance is the one path the process check in
 ; InitializeUninstall cannot see, because that runs on uninstall only.
@@ -81,7 +81,6 @@ RestartApplications=no
 ; runs keep picking a scope explicitly, and an existing install is detected
 ; rather than re-asked (UsePreviousPrivileges).
 PrivilegesRequiredOverridesAllowed=dialog
-AllowNoIcons=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -106,9 +105,10 @@ Source: "..\assets\data\holidays.json"; DestDir: "{localappdata}\ShamsiTray"; \
 Source: "..\assets\images\wizard\WizardUninstallImage.png"; DestDir: "{app}\assets\images\wizard"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#MyAppName}";                       Filename: "{app}\{#MyAppExeName}"
-Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}";                 Filename: "{app}\{#MyAppExeName}"; \
+; The Start Menu holds one app shortcut directly in Programs: no folder to
+; open first, and no uninstaller entry - Apps & Features owns removal.
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{autodesktop}\{#MyAppName}";  Filename: "{app}\{#MyAppExeName}"; \
       Tasks: desktopicon
 
 [Run]

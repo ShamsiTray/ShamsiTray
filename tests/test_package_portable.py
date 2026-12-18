@@ -680,6 +680,20 @@ def test_the_installer_asset_name_is_what_the_update_checker_matches():
     assert found is not None and found["name"] == asset_name
 
 
+def test_the_start_menu_holds_only_the_app_shortcut():
+    """The Start Menu carries one app shortcut directly in Programs: no
+    ShamsiTray folder to open first, and no uninstaller entry - Apps &
+    Features owns removal."""
+    root = Path(__file__).resolve().parent.parent
+    iss_text = (root / "build" / "SetupScript.iss").read_text(encoding="utf-8")
+    assert "{group}" not in iss_text
+    assert "DefaultGroupName" not in iss_text
+    assert "AllowNoIcons" not in iss_text
+    assert 'Name: "{autoprograms}\\{#MyAppName}"' in iss_text
+    assert 'Name: "{autodesktop}\\{#MyAppName}"' in iss_text
+    assert "{uninstallexe}" not in iss_text
+
+
 # --- the zip through the updater's machinery --------------------------------------
 
 def test_the_packaged_bundle_passes_the_updaters_full_swap(

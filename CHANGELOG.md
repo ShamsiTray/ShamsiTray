@@ -50,6 +50,7 @@ falls back to GitHub's generated notes. Keep the heading shape:
 - Windows and dialogs open on the tray icon's monitor and remember their size on small screens and high display scaling.
 - The theme follows Windows' light/dark switch instantly, including the tray icon, open menus and active reminders.
 - The Setup uses the app's logo, and upgrading closes the running copy cleanly.
+- The Start Menu now holds one app shortcut directly in Programs, with no folder to open first and no uninstaller shortcut.
 
 ### Fixed
 
