@@ -86,6 +86,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("the staged app tree passed every gate")
         return 0
 
+    if args.dist.resolve() != pkg.DEFAULT_PACKAGING_DIR.resolve():
+        print(f"INSTALLER BUILD FAILED: SetupScript.iss packages "
+              f"{pkg.DEFAULT_PACKAGING_DIR}, not the custom --dist "
+              f"{args.dist} - use --check-only to gate a custom tree, or "
+              f"compile the default packaging folder", file=sys.stderr)
+        return 1
+
     iscc = args.iscc if args.iscc is not None else find_iscc()
     if iscc is None:
         print("INSTALLER BUILD FAILED: ISCC.exe not found - install Inno "

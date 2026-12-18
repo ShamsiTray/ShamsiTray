@@ -142,6 +142,41 @@ def test_the_bundle_name_matches_the_asset_shape_the_app_updates_from(tmp_path):
 
 # --- what the packager must refuse -----------------------------------------------
 
+def _raw_zip(tmp_path, names, manifest_names=None):
+    path = tmp_path / "raw.zip"
+    manifest = "".join(f"{n}\n" for n in (manifest_names or names))
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr(pc.MANIFEST_NAME, manifest)
+        for name in names:
+            if name != pc.MANIFEST_NAME:
+                zf.writestr(name, b"x")
+    return path
+
+
+def test_the_bundle_contract_enforces_the_updaters_entry_limit(
+        tmp_path, monkeypatch):
+    """More entries than the updater accepts must fail at packaging time,
+    while an archive exactly at the limit stays valid."""
+    names = [pc.PORTABLE_MARKER_FILE, pc.MANIFEST_NAME, "extra.txt"]
+    raw = _raw_zip(tmp_path, names)
+    monkeypatch.setattr(pc, "MAX_ZIP_ENTRIES", 3)
+    pkg._verify_bundle_contract(raw)
+
+    monkeypatch.setattr(pc, "MAX_ZIP_ENTRIES", 2)
+    with pytest.raises(pkg.PackagingError, match="entry"):
+        pkg._verify_bundle_contract(raw)
+
+
+def test_the_bundle_contract_refuses_conflicting_normalized_names(tmp_path):
+    """Two entries whose NFC forms collide are refused before the manifest
+    set comparison can collapse them."""
+    names = [pc.PORTABLE_MARKER_FILE, pc.MANIFEST_NAME,
+             "assets/caf\u00e9.txt", "assets/cafe\u0301.txt"]
+    raw = _raw_zip(tmp_path, names)
+    with pytest.raises(pkg.PackagingError, match="conflict"):
+        pkg._verify_bundle_contract(raw)
+
+
 def test_a_marked_app_tree_is_never_packaged(tmp_path):
     """The dist folder is the source the installer packages - a marker inside
     it would resolve an installed build as the portable flavor."""
@@ -430,6 +465,36 @@ def test_the_installer_wrapper_accepts_an_explicit_iscc_path(
     assert "does not name a file" in capsys.readouterr().err
 
 
+def test_the_installer_wrapper_refuses_to_compile_a_custom_dist(
+        tmp_path, monkeypatch, capsys):
+    """SetupScript.iss sources the fixed packaging folder: compiling it after
+    gating a custom --dist would package an ungated tree, so the wrapper
+    refuses instead of silently shipping output/ShamsiTray."""
+    fake_iscc = tmp_path / "ISCC.exe"
+    fake_iscc.write_bytes(b"stub")
+    custom = make_dist(tmp_path)
+    default = tmp_path / "output" / "ShamsiTray"
+    default.mkdir(parents=True)
+    (default / "stale.dll").write_bytes(b"old")
+    monkeypatch.setattr(pkg, "DEFAULT_PACKAGING_DIR", default)
+    monkeypatch.setattr(bi.check_versions, "check_versions", lambda: 0)
+    monkeypatch.setattr(bi.check_versions, "app_version", lambda: ZIP_VERSION)
+    monkeypatch.setattr(bi, "find_iscc", lambda: None)
+
+    def no_compile(*args, **kwargs):
+        pytest.fail("ISCC must not run for a custom --dist")
+
+    monkeypatch.setattr(bi.subprocess, "run", no_compile)
+
+    assert bi.main(["--dist", str(custom), "--no-refresh",
+                    "--iscc", str(fake_iscc)]) == 1
+    err = capsys.readouterr().err
+    assert "SetupScript.iss" in err
+    assert "--dist" in err
+    assert bi.main(["--dist", str(custom), "--no-refresh",
+                    "--check-only"]) == 0
+
+
 def test_the_installer_asset_name_is_what_the_update_checker_matches():
     """The installer's output file is the release asset an installed copy
     updates through: the .iss OutputBaseFilename must be macro-driven off
@@ -517,8 +582,12 @@ def _gate_tree(tmp, app="1.4.0", iss="1.4.0", details="1.4.0.0",
     (tmp / "build" / "SetupScript.iss").write_text(
         f'#define MyAppVersion   "{iss}"\n')
 
-    def resource(version):
-        return (f"VSVersionInfo(\n  kids=[StringFileInfo([StringTable("
+    def resource(version, tuple_version=None):
+        tuple_version = tuple_version or version
+        return (f"VSVersionInfo(\n  ffi=FixedFileInfo(\n"
+                f"    filevers=({', '.join(tuple_version.split('.'))}),\n"
+                f"    prodvers=({', '.join(tuple_version.split('.'))})),\n"
+                f"  kids=[StringFileInfo([StringTable("
                 f"'040904B0', [\n"
                 f"StringStruct('FileVersion', '{version}'),\n"
                 f"StringStruct('ProductVersion', '{version}'),\n])])])\n")
@@ -553,7 +622,45 @@ def test_the_gate_fails_a_missing_updater_file(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(check_versions, "ROOT", repo)
 
     assert check_versions.check_versions() == 1
-    assert "updater_details.txt" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "updater_details.txt" in out
+    assert "FileVersion StringStruct not found" not in out
+
+
+def test_the_gate_rejects_an_empty_resource_file(tmp_path, monkeypatch,
+                                                 capsys):
+    """An existing empty details file is not a missing-file case: its
+    missing declarations must fail the gate instead of being skipped."""
+    repo = _gate_tree(tmp_path)
+    (repo / "build" / "updater_details.txt").write_text("", encoding="utf-8")
+    monkeypatch.setattr(check_versions, "ROOT", repo)
+
+    assert check_versions.check_versions() == 1
+    out = capsys.readouterr().out
+    assert "updater_details.txt: filevers FixedFileInfo not found" in out
+    assert "updater_details.txt: FileVersion StringStruct not found" in out
+
+
+def test_the_gate_rejects_a_stale_fixed_file_info_tuple(tmp_path, monkeypatch,
+                                                         capsys):
+    """The string pair alone is not enough: a stale filevers/prodvers tuple
+    stamps the wrong binary version onto the exe."""
+    repo = _gate_tree(tmp_path)
+    resource = (
+        "VSVersionInfo(\n  ffi=FixedFileInfo(\n"
+        "    filevers=(1, 3, 9, 0),\n"
+        "    prodvers=(1, 3, 9, 0)),\n"
+        "  kids=[StringFileInfo([StringTable('040904B0', [\n"
+        "StringStruct('FileVersion', '1.4.0.0'),\n"
+        "StringStruct('ProductVersion', '1.4.0.0'),\n])])])\n")
+    (repo / "build" / "updater_details.txt").write_text(resource,
+                                                        encoding="utf-8")
+    monkeypatch.setattr(check_versions, "ROOT", repo)
+
+    assert check_versions.check_versions() == 1
+    out = capsys.readouterr().out
+    assert "updater_details.txt: filevers '1.3.9.0' != '1.4.0.0'" in out
+    assert "updater_details.txt: prodvers '1.3.9.0' != '1.4.0.0'" in out
 
 
 def test_app_version_parses_the_source_of_truth(tmp_path, monkeypatch):
