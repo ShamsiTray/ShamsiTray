@@ -372,8 +372,25 @@ def _portable_app_dir(tmp_path):
 
 
 def _stub_portable_flavor(monkeypatch, app_dir):
+    """Make APP_CONFIG read portable everywhere, data paths included.
+
+    The real ensure_user_data_dirs() must target app_dir/Data (not the
+    installed fixture's appdata sink): if main() ever ran it ahead of the
+    heal it would create an empty Data folder there and block the restore,
+    which is exactly the ordering the heal tests pin.
+    """
+    data_dir = app_dir / portable_common.PORTABLE_DATA_DIR_NAME
+    logs_dir = data_dir / "logs"
     monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
     monkeypatch.setattr(APP_CONFIG, "APP_DIR", app_dir)
+    monkeypatch.setattr(APP_CONFIG, "USER_DATA_DIR", data_dir)
+    monkeypatch.setattr(APP_CONFIG, "USER_LOG_DIR", logs_dir)
+    monkeypatch.setattr(APP_CONFIG, "LOG_FILE_PATH", logs_dir / "shamsitray.log")
+    monkeypatch.setattr(APP_CONFIG, "SETTINGS_FILE_PATH", data_dir / "settings.json")
+    monkeypatch.setattr(APP_CONFIG, "USER_EVENTS_FILE_PATH",
+                        data_dir / "user_events.json")
+    monkeypatch.setattr(APP_CONFIG, "HOLIDAYS_STORE_PATH",
+                        data_dir / "holidays.json")
 
 
 class _AcceptingLock:
@@ -469,6 +486,82 @@ def test_main_reports_a_failed_data_restore(stubbed, monkeypatch, tmp_path):
     assert (app_dir / portable_common.PORTABLE_DATA_DIR_NAME).is_file()
     assert (app_dir.parent / "ShamsiTray.old" / portable_common.PORTABLE_DATA_DIR_NAME
             / "settings.json").is_file()    # the backup kept everything
+
+
+def test_main_failed_restore_notice_precedes_a_replacement_data_dir(
+        stubbed, monkeypatch, tmp_path):
+    """The manual-recovery wording is fixed before ensure_user_data_dirs
+    can create an empty replacement Data folder, and it names this copy's
+    actual backup sibling rather than assuming ShamsiTray.old."""
+    app_dir = _portable_app_dir(tmp_path)
+    custom_app = app_dir.with_name("OtherApp")
+    app_dir.rename(custom_app)
+    app_dir = custom_app
+    _stub_portable_flavor(monkeypatch, app_dir)
+    monkeypatch.setattr(
+        main_module, "heal_interrupted_update",
+        lambda *args, **kwargs: portable_common.HealResult(data_error="denied"))
+
+    ensure_calls = []
+    real_ensure = APP_CONFIG.ensure_user_data_dirs
+
+    def recording_ensure():
+        ensure_calls.append((list(stubbed.notifies),
+                             (app_dir / portable_common.PORTABLE_DATA_DIR_NAME)
+                             .exists()))
+        return real_ensure()
+
+    monkeypatch.setattr(APP_CONFIG, "ensure_user_data_dirs", recording_ensure)
+    monkeypatch.setattr(main_module, "QLockFile", lambda path: _AcceptingLock())
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    backup = custom_app.parent / f"{custom_app.name}.old"
+    failures = [(args, kwargs) for args, kwargs in stubbed.notifies
+                if len(args) > 2 and str(backup) in args[2]]
+    assert len(failures) == 1
+    assert str(backup) in failures[0][1]["detail"]
+    assert ensure_calls and ensure_calls[0][1] is False
+    assert ensure_calls[0][0]  # the notice was already shown before ensure
+
+
+def test_main_updater_launch_defers_notices_until_after_readiness_signal(
+        stubbed, monkeypatch, tmp_path):
+    """The updater-launched successor skips the boot wait/consume, shows its
+    tray, signals readiness, and only then surfaces pending modal notices so
+    the updater's launch-confirm window is never blocked by one."""
+    app_dir = _portable_app_dir(tmp_path)
+    _stub_portable_flavor(monkeypatch, app_dir)
+    token = "0123456789abcdef" * 2
+    monkeypatch.setenv(portable_common.UPDATE_READY_TOKEN_ENV, token)
+    heal_calls = []
+
+    def fake_heal(healed_dir, running_version=None, launched_by_updater=False):
+        heal_calls.append((healed_dir, running_version, launched_by_updater))
+        return portable_common.HealResult(data_restored=True)
+
+    monkeypatch.setattr(main_module, "heal_interrupted_update", fake_heal)
+    monkeypatch.setattr(main_module, "QLockFile", lambda path: _AcceptingLock())
+    signal_at = {}
+
+    def fake_signal(ready_token):
+        signal_at["token"] = ready_token
+        signal_at["tray_shown"] = bool(stubbed.trays and stubbed.trays[0].shown)
+        signal_at["notices"] = list(stubbed.notifies)
+        return True
+
+    monkeypatch.setattr(main_module, "signal_update_ready", fake_signal)
+
+    with pytest.raises(SystemExit) as exit_info:
+        main_module.main()
+
+    assert exit_info.value.code == 0
+    assert heal_calls == [(app_dir, APP_CONFIG.APP_VERSION, True)]
+    assert signal_at["token"] == token
+    assert signal_at["tray_shown"] is True
+    assert signal_at["notices"] == []           # modal notice deferred
+    assert stubbed.notifies                     # and shown right after
 
 
 def test_main_stays_quiet_when_there_is_nothing_to_heal(

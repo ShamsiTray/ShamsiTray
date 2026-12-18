@@ -1,5 +1,4 @@
 """Tests for config: paths, settings keys, digit maps, themes and helpers."""
-import logging
 import shutil
 import sys
 import tempfile
@@ -174,27 +173,26 @@ def test_marker_beside_the_frozen_exe_resolves_portable(monkeypatch, tmp_path):
 def test_missing_marker_with_live_data_falls_back_to_portable(monkeypatch, tmp_path):
     """A deleted marker must not silently move the data home to LocalAppData -
     that reads as vanished preferences. A Data folder holding a settings.json
-    is unambiguous portable evidence, and the fallback logs why."""
+    is unambiguous portable evidence; the warning is retained for main() to
+    log after the boot recovery and directories exist (the handler is lazy
+    and a windowed build has no stderr at import time)."""
+    import config as config_module
+
     _freeze_as(monkeypatch, tmp_path)
     (tmp_path / "Data").mkdir()
     (tmp_path / "Data" / "settings.json").write_text("{}", encoding="utf-8")
-    # capture config's own logger: utils.logger sets propagate False, so
-    # messages must be observed on the named logger directly (suite convention).
-    records = []
-
-    class _Capture(logging.Handler):
-        def emit(self, record):
-            records.append(record.getMessage())
-
-    capture = _Capture()
-    logger = logging.getLogger("config")
-    logger.addHandler(capture)
-    try:
-        verdict = _resolve_flavor_and_data_home(APP_CONFIG.APP_NAME)
-    finally:
-        logger.removeHandler(capture)
+    verdict = _resolve_flavor_and_data_home(APP_CONFIG.APP_NAME)
     assert verdict == (True, tmp_path / "Data")
-    assert records and "portable.flag" in records[0]
+    assert "portable.flag" in config_module._portable_fallback_reason
+
+
+def test_a_missing_marker_without_data_leaves_no_fallback_reason(
+        monkeypatch, tmp_path):
+    import config as config_module
+
+    _freeze_as(monkeypatch, tmp_path)
+    _resolve_flavor_and_data_home(APP_CONFIG.APP_NAME)
+    assert config_module._portable_fallback_reason == ""
 
 
 def test_frozen_without_marker_or_data_is_the_installed_flavor(monkeypatch, tmp_path):

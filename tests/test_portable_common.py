@@ -5,7 +5,6 @@ import os
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -51,14 +50,23 @@ def test_zip_entry_names_never_extract(name):
 def test_manifest_lines_pass_the_same_rules(name):
     """The manifest allows nothing the extractor would refuse. The reader
     trims each line itself, so the rule differences are exactly: a name
-    whose harm is only surrounding whitespace arrives legal (trim made it
-    so), an empty line is a blank separator and drops silently, everything
-    else fails the same way a zip entry does."""
+    whose harm is only surrounding whitespace arrives legal only when its
+    trimmed form is itself legal (trim made it so), an empty line is a blank
+    separator and drops silently, everything else fails the same way a zip
+    entry does."""
     if not name.strip():
         assert parse_manifest(f"ShamsiTray.exe\n{name}\n") == ("ShamsiTray.exe",)
         return
-    if name.strip() != name:
-        assert parse_manifest(f"ShamsiTray.exe\n{name}\n") == ("ShamsiTray.exe", name.strip())
+    stripped = name.strip()
+    if stripped != name:
+        try:
+            validate_zip_entry_name(stripped)
+        except ZipEntryError:
+            with pytest.raises(ManifestError):
+                parse_manifest(f"ShamsiTray.exe\n{name}\n")
+            return
+        assert parse_manifest(f"ShamsiTray.exe\n{name}\n") == (
+            "ShamsiTray.exe", stripped)
         return
     with pytest.raises(ManifestError):
         parse_manifest(f"ShamsiTray.exe\n{name}\n")
@@ -235,6 +243,89 @@ def test_sha256_file_digests_and_refuses_missing(tmp_path):
     target.write_bytes(payload)
     assert pc.sha256_file(target) == hashlib.sha256(payload).hexdigest()
     assert pc.sha256_file(tmp_path / "missing.bin") is None
+
+
+# --- pending record writer / ownership / readiness --------------------------------
+
+def test_write_pending_record_cleans_its_tmp_on_failure(tmp_path, monkeypatch):
+    record_path = tmp_path / "pending_update.json"
+    record_path.write_text('{"old": 1}', encoding="utf-8")
+    record = {"protocol": 1, "state": "staged", "target_version": "2.0.0.1",
+              "zip_sha256": "0" * 64, "zip_path": "z.zip",
+              "updater_temp_path": "u.exe", "attempts": 0, "pid": 1}
+
+    def failing_replace(src, dst):
+        raise OSError("injected replace failure")
+
+    monkeypatch.setattr(pc.os, "replace", failing_replace)
+    with pytest.raises(OSError):
+        pc.write_pending_record(record_path, record)
+
+    assert record_path.read_text(encoding="utf-8") == '{"old": 1}'
+    assert not record_path.with_name(record_path.name + ".tmp").exists()
+
+
+def test_ownership_marker_round_trip_and_containment(tmp_path, monkeypatch):
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(temp_dir))
+    app = _portable_tree(tmp_path)
+    copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    copy.write_bytes(b"MZ")
+
+    owner_path = pc.write_update_owner(app, copy, "2.0.0.1")
+
+    assert owner_path == pc.update_owner_path(app)
+    owner = pc._read_update_owner(app)
+    assert owner == {"protocol": pc.UPDATER_PROTOCOL_VERSION,
+                     "updater_temp_path": str(copy),
+                     "target_version": "2.0.0.1"}
+    assert pc.remove_update_owner(app) is True
+    assert not owner_path.exists()
+    assert pc.remove_update_owner(app) is True   # missing is already gone
+
+    # A marker naming a path outside the temp dir is ignored.
+    pc.write_update_owner(app, tmp_path / "outside.exe", "2.0.0.1")
+    assert pc._read_update_owner(app) is None
+
+
+def test_ownership_marker_rejects_a_foreign_protocol(tmp_path):
+    app = _portable_tree(tmp_path)
+    owner_path = pc.update_owner_path(app)
+    owner_path.write_text(json.dumps({
+        "protocol": pc.UPDATER_PROTOCOL_VERSION + 1,
+        "updater_temp_path": str(tmp_path / "copy.exe"),
+        "target_version": "2.0.0.1"}), encoding="utf-8")
+    assert pc._read_update_owner(app) is None
+
+
+def test_readiness_token_round_trip_and_validation(tmp_path, monkeypatch):
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(temp_dir))
+
+    token = pc.new_update_token()
+    assert pc.valid_update_token(token) == token
+    for bad in ("", "abc", token.upper(), token + "0", token.replace("a", "g")
+                if "a" in token else token.replace("0", "g"), None, 123):
+        assert pc.valid_update_token(bad) is None
+    with pytest.raises(ValueError):
+        pc.update_ready_path("bad token")
+    ready_path = pc.update_ready_path(token)
+    assert ready_path.parent == temp_dir
+    assert not pc.update_ready_confirmed(token)
+    assert pc.signal_update_ready(token) is True
+    assert pc.update_ready_confirmed(token)
+    assert ready_path.read_text(encoding="utf-8").strip() == token
+
+
+def test_sanitized_launch_env_strips_a_stale_readiness_token(monkeypatch):
+    monkeypatch.setenv(pc.UPDATE_READY_TOKEN_ENV, "stale-token")
+    monkeypatch.setenv("PATH", "kept")
+    env = pc.sanitized_launch_env()
+    assert pc.UPDATE_READY_TOKEN_ENV not in env
+    assert env["PATH"] == "kept"
+    assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
 
 
 # --- swap sibling names ---------------------------------------------------------
@@ -485,6 +576,26 @@ def _live_record_tree(tmp_path, monkeypatch, state="applying", target=None):
     return app, live_data / pc.PENDING_UPDATE_FILE, temp_copy
 
 
+class _FakeClock:
+    """A controlled clock/sleep for the settle wait: each poll advances it
+    deterministically and runs the next scenario step, so no test depends
+    on thread scheduling or wall-clock timing."""
+
+    def __init__(self, on_sleep=None):
+        self.now = 0.0
+        self.on_sleep = on_sleep
+        self.sleeps = 0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+        self.sleeps += 1
+        if self.on_sleep is not None:
+            self.on_sleep(self, self.sleeps)
+
+
 def test_the_heal_yields_to_a_live_applying_record_until_it_settles(
         tmp_path, monkeypatch):
     """A boot racing the updater's swap window (state=applying, the updater
@@ -496,19 +607,18 @@ def test_the_heal_yields_to_a_live_applying_record_until_it_settles(
     monkeypatch.setattr(pc, "APPLY_SETTLE_POLL_S", 0.02)
     monkeypatch.setattr(pc, "APPLY_SETTLE_HOLD_S", 0.05)
 
-    def settle_like_a_failed_rollback():
-        time.sleep(0.2)
-        record_path.write_text(json.dumps(
-            {"state": "failed", "updater_temp_path": str(temp_copy)}),
-            encoding="utf-8")
+    def settle_like_a_failed_rollback(clock, count):
+        if count == 1:                      # after the first live poll
+            record_path.write_text(json.dumps(
+                {"state": "failed", "updater_temp_path": str(temp_copy)}),
+                encoding="utf-8")
 
-    thread = threading.Thread(target=settle_like_a_failed_rollback,
-                              daemon=True)
-    thread.start()
+    monkeypatch.setattr(pc, "_updater_process_alive", lambda path: True)
+    monkeypatch.setattr(pc, "time", _FakeClock(settle_like_a_failed_rollback))
     result = pc.heal_interrupted_update(app)
-    thread.join()
 
-    assert result.apply_wait_s > 0.1
+    # One live poll (sleep 0.02), then the settled state held for 0.05.
+    assert result.apply_wait_s == pytest.approx(0.08)
     assert result.apply_settle_reason == "settled"
     assert result.record_consumed is True      # the settled record is consumed
     assert result.temp_cleared is True
@@ -548,26 +658,127 @@ def test_a_mid_swap_record_vanish_does_not_settle_the_wait(
     monkeypatch.setattr(pc, "APPLY_SETTLE_HOLD_S", 0.3)
 
     vanish = record_path.with_name("pending_update.json.away")
+    consumed = []
 
-    def ride_the_renames():
-        time.sleep(0.1)
-        record_path.rename(vanish)          # app -> .old carried it away
-        time.sleep(0.1)
-        vanish.rename(record_path)          # .old/Data -> app brought it back
-        time.sleep(0.3)
-        record_path.unlink()                # _finish_success consumed it
+    def ride_the_renames(clock, count):
+        if count == 1:                      # after the first live poll
+            record_path.rename(vanish)      # app -> .old carried it away
+        elif count == 2:
+            vanish.rename(record_path)      # .old/Data -> app brought it back
+        elif clock.now >= 0.39 and not consumed:
+            record_path.unlink()            # _finish_success consumed it
+            consumed.append(True)
 
-    thread = threading.Thread(target=ride_the_renames, daemon=True)
-    thread.start()
+    monkeypatch.setattr(pc, "_updater_process_alive", lambda path: True)
+    monkeypatch.setattr(pc, "time", _FakeClock(ride_the_renames))
     result = pc.heal_interrupted_update(app)
-    thread.join()
 
-    # The vanish lasted ~0.1s against a 0.3s hold: the wait survived it and
-    # ended on the real settle, not on the transient.
+    # The vanish lasted one poll interval (0.02s) against the 0.3s hold: the
+    # wait survived it and ended on the real settle, not on the transient.
     assert result.apply_wait_s > 0.5
     assert result.apply_settle_reason == "settled"
     assert not record_path.exists()
     assert not vanish.exists()
+
+
+def test_an_ownership_marker_keeps_the_boot_waiting_while_the_record_is_absent(
+        tmp_path, monkeypatch):
+    """Mid-swap the record rides the tree renames away; the marker beside
+    the app folder names the live updater copy, so the boot keeps waiting
+    for a vanish longer than the settle hold - record absence alone is not
+    a settle while the updater still owns the swap."""
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(temp_dir))
+    app = _portable_tree(tmp_path)
+    (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
+    temp_copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    temp_copy.write_bytes(b"MZ-copy")
+    pc.write_update_owner(app, temp_copy, "2.0.0.1")
+    monkeypatch.setattr(pc, "APPLY_LIVENESS_CAP_S", 5.0)
+    monkeypatch.setattr(pc, "APPLY_SETTLE_POLL_S", 0.02)
+    monkeypatch.setattr(pc, "APPLY_SETTLE_HOLD_S", 0.1)
+    finished = []
+
+    def finish(clock, _count):
+        # Keep the marker through a span longer than the hold, with no
+        # record at all, then remove it like the updater's end-of-run.
+        if clock.now >= 0.2 and not finished:
+            pc.remove_update_owner(app)
+            temp_copy.unlink()
+            finished.append(True)
+
+    monkeypatch.setattr(pc, "_updater_process_alive", lambda path: True)
+    clock = _FakeClock(finish)
+    monkeypatch.setattr(pc, "time", clock)
+    result = pc.heal_interrupted_update(app)
+
+    assert result.apply_settle_reason == "settled"
+    assert result.apply_wait_s >= 0.3
+    assert result.record_consumed is False
+    assert not pc.update_owner_path(app).exists()
+    assert not temp_copy.exists()
+
+
+def test_an_ownership_marker_with_a_dead_copy_ends_the_wait_as_died(
+        tmp_path, monkeypatch):
+    """The owner marker's copy opening for write on consecutive samples
+    means the updater is gone: the wait ends at once with no settle hold
+    and the stale marker is removed so a later boot does not wait again."""
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(temp_dir))
+    app = _portable_tree(tmp_path)
+    (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
+    temp_copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    temp_copy.write_bytes(b"MZ-copy")
+    pc.write_update_owner(app, temp_copy, "2.0.0.1")
+    monkeypatch.setattr(pc, "_updater_process_alive", lambda path: False)
+    monkeypatch.setattr(pc, "APPLY_LIVENESS_CAP_S", 2.0)
+    monkeypatch.setattr(pc, "APPLY_SETTLE_POLL_S", 0.02)
+    monkeypatch.setattr(pc, "APPLY_SETTLE_HOLD_S", 2.0)
+
+    result = pc.heal_interrupted_update(app)
+
+    assert result.apply_settle_reason == "updater_died"
+    assert result.apply_wait_s < 1.0
+    assert not pc.update_owner_path(app).exists()
+
+
+def test_a_launched_successor_skips_wait_consume_and_handoff(
+        tmp_path, monkeypatch):
+    """The updater's own successor runs while the updater still owns the
+    record and its temp copy: skipping the wait/consumption/handoff leaves
+    the updater to confirm readiness (or clean up after a failed launch)."""
+    app, record_path, temp_copy = _live_record_tree(
+        tmp_path, monkeypatch, target="2.0.0.1")
+    monkeypatch.setattr(pc, "APPLY_LIVENESS_CAP_S", 5.0)
+    monkeypatch.setattr(pc, "APPLY_SETTLE_HOLD_S", 1.0)
+    monkeypatch.setattr(pc, "read_file_version", lambda path: (2, 0, 0, 1))
+
+    result = pc.heal_interrupted_update(
+        app, running_version="1.4.0", launched_by_updater=True)
+
+    assert result.apply_wait_s == 0.0
+    assert result.apply_settle_reason == ""
+    assert result.record_consumed is False
+    assert result.handoff_required is False
+    assert record_path.is_file()
+    assert temp_copy.is_file()
+
+
+def test_record_target_version_falls_back_to_the_ownership_marker(
+        tmp_path, monkeypatch):
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(temp_dir))
+    app = _portable_tree(tmp_path)
+    temp_copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    temp_copy.write_bytes(b"MZ-copy")
+    pc.write_update_owner(app, temp_copy, "2.0.0.1")
+    record_path = app / pc.PORTABLE_DATA_DIR_NAME / pc.PENDING_UPDATE_FILE
+
+    assert pc._record_target_version(app, record_path) == "2.0.0.1"
 
 
 def test_a_dead_state_never_makes_the_boot_wait(tmp_path, monkeypatch):
