@@ -170,11 +170,29 @@ def _check_tree(app_dir: Path) -> None:
         raise Refusal(f"the app executable ({pc.APP_EXE_NAME}) is missing")
     _, backup = _paths_for(app_dir)
     if backup.exists():
-        # A previous run failed harder than it recovered. Deliberate state,
-        # not trash: the old tree is the only complete copy left.
-        raise Refusal(f"a previous update left {backup} beside the app folder - "
-                      "restore it (delete today's leftovers, rename it back "
-                      "to the app folder) before updating")
+        live_data = app_dir / pc.PORTABLE_DATA_DIR_NAME
+        backup_data = backup / pc.PORTABLE_DATA_DIR_NAME
+        if backup_data.is_dir() and not live_data.is_dir():
+            # An interrupted update can leave the store only inside the
+            # backup tree: a failed swap moves Data back there, and a broken
+            # rollback can stop before the previous version is restored.
+            raise Refusal(
+                f"a previous update was interrupted and left {backup} beside "
+                f"the app folder - your {pc.PORTABLE_DATA_DIR_NAME} folder "
+                f"may exist only inside it; restore the previous version "
+                f"before updating: close the app, move {app_dir.name} aside "
+                f"without deleting it, rename {backup} to {app_dir}, move "
+                f"{pc.PORTABLE_DATA_DIR_NAME} from the set-aside folder into "
+                f"the restored one, and start the app")
+        # A completed update leaves the previous version in the backup as the
+        # manual rollback copy; the live tree holds the current store, so the
+        # backup only has to be kept or moved out of the way.
+        raise Refusal(
+            f"a previous update left its backup at {backup} beside the app "
+            f"folder - keep it as a manual rollback copy or move it out of "
+            f"the way, then try the update again; the current "
+            f"{pc.PORTABLE_DATA_DIR_NAME} folder inside {app_dir.name} is "
+            f"left untouched")
 
 
 def _read_record(app_dir: Path) -> Tuple[dict, Path]:
@@ -521,39 +539,56 @@ def _rollback(swapping: _SwapState, backup: Path,
               app_dir: Path, cause: str) -> Tuple[int, str]:
     """Reverse every completed forward step; report the manual recovery when
     even the reversal fails.
+
+    The forward walk moves the user's store into the live tree last, so a
+    rollback may delete that tree or rename the backup back only once Data
+    is safely back under the backup: removing the live tree while the store
+    still sits inside it would delete the user's data.
     """
     problems: List[str] = []
+    data_evacuated = True
     try:
         if swapping.moved_data:
             _rename(app_dir / pc.PORTABLE_DATA_DIR_NAME,
                     backup / pc.PORTABLE_DATA_DIR_NAME)
             swapping.moved_data = False
     except OSError as e:
-        problems.append(f"Data could not be moved back under {backup.name} "
-                        f"({e}); it is still inside {app_dir.name}")
-    try:
-        if swapping.moved_new:
-            # The live tree is the staged NEW tree: no user data was ever in
-            # it (swap-owned names never extract, Data was just moved back
-            # out), so removing it deletes nothing of the user's.
-            _rmtree(app_dir)
-            swapping.moved_new = False
-    except OSError as e:
-        problems.append(f"could not remove the failed new tree inside "
-                        f"{app_dir} ({e})")
-    try:
-        if swapping.moved_old:
-            _rename(backup, app_dir)
-            swapping.moved_old = False
-    except OSError as e:
-        problems.append(f"the previous version could not be moved back from "
-                        f"{backup} ({e})")
+        data_evacuated = False
+        problems.append(
+            f"Data could not be moved back under {backup.name} ({e}); it is "
+            f"still inside {app_dir.name} and both folders were left in place")
+    if data_evacuated:
+        try:
+            if swapping.moved_new:
+                # The live tree is the staged NEW tree: no user data was ever
+                # in it (swap-owned names never extract, and Data was just
+                # moved back out), so removing it deletes nothing of the
+                # user's.
+                _rmtree(app_dir)
+                swapping.moved_new = False
+        except OSError as e:
+            problems.append(f"could not remove the failed new tree inside "
+                            f"{app_dir} ({e})")
+        try:
+            if swapping.moved_old:
+                _rename(backup, app_dir)
+                swapping.moved_old = False
+        except OSError as e:
+            problems.append(f"the previous version could not be moved back from "
+                            f"{backup} ({e})")
 
     if problems:
+        if data_evacuated:
+            recovery = (f"manual recovery: sort out the leftovers named above, "
+                        f"then rename {backup} back to {app_dir}, and start "
+                        f"ShamsiTray")
+        else:
+            recovery = (f"manual recovery: move "
+                        f"{app_dir / pc.PORTABLE_DATA_DIR_NAME} into {backup}, "
+                        f"move the failed new tree out of {app_dir}, rename "
+                        f"{backup} back to {app_dir}, and start ShamsiTray")
         reason = [f"The update failed and could not restore the previous "
-                  f"version automatically: {cause}."] + problems + [
-            f"manual recovery: sort out the leftovers named above, then "
-            f"rename {backup} back to {app_dir}, and start ShamsiTray"]
+                  f"version automatically: {cause}."] + problems + [recovery]
         _log("ROLLBACK FAILED:\n    " + "\n    ".join(reason))
         return FAILED_UNRESTORED_EXIT, "\n\n".join(reason)
 

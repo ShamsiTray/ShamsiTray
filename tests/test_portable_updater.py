@@ -10,6 +10,7 @@ the version reader and the process-wait seam.
 """
 import json
 import os
+import shutil
 import tempfile
 import zipfile
 from pathlib import Path
@@ -429,6 +430,65 @@ def test_rollback_failure_names_the_manual_recovery(staged):
     assert "rename" in text
     assert str(staged.backup_path()) in text
     assert staged.backup_path().exists()
+
+
+def test_rollback_keeps_both_trees_when_data_cannot_be_evacuated(staged):
+    """A reverse move of Data failing must stop the rollback before it deletes
+    the live tree or restores the backup: the store is still inside the new
+    tree, so both trees stay and the notice says where the store remains."""
+    staged._popen_error = OSError("no process could be created")
+    # Calls 1-3 are the forward walk (app->old, new->app, Data->app); call 4
+    # is the rollback's Data move back under the backup.
+    staged.patch_rename_to_fail_on({4})
+
+    rc = staged.run()
+
+    assert rc == um.FAILED_UNRESTORED_EXIT
+    text = staged.box_text()
+    assert "still inside" in text
+    assert str(staged.backup_path()) in text
+    assert str(staged.app_dir / pc.PORTABLE_DATA_DIR_NAME) in text
+    # Neither tree was deleted; the store stays in the live folder.
+    assert (staged.app_dir / pc.APP_EXE_NAME).read_bytes() == NEW_EXE
+    assert (staged.app_dir / pc.PORTABLE_DATA_DIR_NAME / "settings.json").read_text(
+        encoding="utf-8") == '{"theme": "dark"}'
+    assert (staged.backup_path() / pc.APP_EXE_NAME).read_bytes() == OLD_EXE
+    assert staged.read_back_record()["state"] == "failed"
+
+
+def test_stale_backup_after_a_completed_update_only_asks_to_move_it(staged):
+    """A completed update leaves .old as the manual rollback copy while the
+    live tree owns the store: the refusal must not tell the user to restore
+    that backup over live Data."""
+    backup = staged.backup_path()
+    backup.mkdir()
+    (backup / pc.APP_EXE_NAME).write_bytes(OLD_EXE)
+
+    rc = staged.run()
+
+    assert rc == um.REFUSED_EXIT
+    text = staged.box_text()
+    assert "move it out of the way" in text.lower()
+    assert "restore the previous version" not in text.lower()
+    assert (staged.app_dir / pc.PORTABLE_DATA_DIR_NAME / "settings.json").exists()
+
+
+def test_stale_backup_with_an_interrupted_layout_names_the_restore(staged):
+    """When the backup still holds Data and the live tree has none, the
+    previous run was interrupted mid-swap: the refusal names the restore."""
+    backup = staged.backup_path()
+    (backup / pc.PORTABLE_DATA_DIR_NAME).mkdir(parents=True)
+    (backup / pc.PORTABLE_DATA_DIR_NAME / "settings.json").write_text(
+        '{"k":1}', encoding="utf-8")
+    (staged.app_dir / pc.PORTABLE_DATA_DIR_NAME / "settings.json").unlink()
+    shutil.rmtree(staged.app_dir / pc.PORTABLE_DATA_DIR_NAME)
+
+    rc = staged.run()
+
+    assert rc == um.REFUSED_EXIT
+    text = staged.box_text()
+    assert "restore the previous version" in text.lower()
+    assert str(backup) in text
 
 
 def test_postcondition_failure_swaps_back(staged):
