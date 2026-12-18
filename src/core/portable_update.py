@@ -4,7 +4,8 @@ Portable Update (the app side)
 
 The staging/launch half of the portable update story. The controller hands
 this module the release facts the download already verified (zip path, target
-version); module owns every step whose failure must leave the app running:
+version, trusted release sha256); module owns every step whose failure must
+leave the app running:
 
 - the temp copy of the bundled updater: ONE deterministic name in %TEMP%, so
   the next attempt overwrites any orphan and no cleanup ever works by
@@ -50,22 +51,56 @@ class PortableApplyError(Exception):
 
 def _launch(argv: list) -> subprocess.Popen:
     """Call-through seam for tests (the one Popen the app side makes)."""
-    return subprocess.Popen(argv, creationflags=_LAUNCH_CREATIONFLAGS)
+    # Launch from outside the app tree: on Windows a process's current
+    # directory stays locked against rename, and the updater must be able to
+    # rename app_dir once the tray exits.
+    return subprocess.Popen(argv, creationflags=_LAUNCH_CREATIONFLAGS,
+                            cwd=tempfile.gettempdir())
 
 
-def stage_and_launch(app_dir, zip_path, target_version: str) -> None:
+def _destination_state(path: Path):
+    try:
+        st = path.stat()
+        return (st.st_size, st.st_mtime_ns, getattr(st, "st_ino", 0))
+    except OSError:
+        return None
+
+
+def _clean_staged_copy(path: Path, before) -> None:
+    """Remove a temp copy this attempt created or modified; leave an untouched
+    pre-existing copy (e.g. a still-running update) alone."""
+    after = _destination_state(path)
+    if before is not None and after == before:
+        return
+    _unlink_quiet(path)
+
+
+def stage_and_launch(app_dir, zip_path, target_version: str,
+                     expected_sha256: str) -> None:
     """Stage the pending-update record and launch the updater on `app_dir`.
 
+    The zip must match the release digest the update check offered - the
+    trusted identity of the download, compared before anything is staged and
+    recorded in the pending record so the updater re-verifies the same value.
     Returns only after the launch was accepted; the caller then quits and the
     updater owns the swap. Raises ``PortableApplyError`` on any refusal, in
     which case the app stays running with no record and no temp copy left
     behind (clean ups ride this call's own exact paths).
     """
     app_dir, zip_path = Path(app_dir), Path(zip_path)
+    expected = str(expected_sha256 or "").strip().lower()
+    if not expected:
+        raise PortableApplyError(
+            "the release sha256 digest is missing; the update cannot be "
+            "verified")
     digest = pc.sha256_file(zip_path)
     if digest is None:
         raise PortableApplyError(
             f"the downloaded update zip is unreadable: {zip_path}")
+    if digest != expected:
+        raise PortableApplyError(
+            f"the downloaded update zip does not match the release digest "
+            f"(expected {expected[:12]}..., got {digest[:12]}...): {zip_path}")
     updater_src = app_dir / pc.UPDATER_EXE_NAME
     if not updater_src.is_file():
         raise PortableApplyError(
@@ -73,14 +108,21 @@ def stage_and_launch(app_dir, zip_path, target_version: str) -> None:
             "update cannot be applied from a tree that is not a portable "
             "bundle")
     temp_path = Path(tempfile.gettempdir()) / TEMP_COPY_NAME
+    before = _destination_state(temp_path)
+    copied = False
     try:
         shutil.copy2(updater_src, temp_path)
+        copied = True
         # The boot heal probes liveness by write-opening this copy, and
         # copy2 preserves a read-only source attribute: a read-only staged
         # copy would read as a RUNNING image for the whole cap. The copy
         # the stager owns is always writable.
         os.chmod(temp_path, stat.S_IWRITE)
     except OSError as e:
+        if copied:
+            _unlink_quiet(temp_path)
+        else:
+            _clean_staged_copy(temp_path, before)
         raise PortableApplyError(
             f"could not stage the updater copy at {temp_path} (is another "
             f"copy still running?): {e}")
@@ -88,7 +130,7 @@ def stage_and_launch(app_dir, zip_path, target_version: str) -> None:
         "protocol": pc.UPDATER_PROTOCOL_VERSION,
         "state": "staged",
         "target_version": target_version,
-        "zip_sha256": digest,
+        "zip_sha256": expected,
         "zip_path": str(zip_path),
         "updater_temp_path": str(temp_path),
         "attempts": 0,
