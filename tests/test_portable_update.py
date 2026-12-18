@@ -12,6 +12,7 @@ import json
 import os
 import stat
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -69,7 +70,7 @@ def test_happy_path_stages_record_copies_updater_and_launches(tree, monkeypatch)
                         lambda argv: launched.append(argv))
     app_dir, zip_path, temp_copy = tree
 
-    portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1")
+    portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1", pc.sha256_file(zip_path))
 
     # The updater copy runs from %TEMP%, NOT the bundled one, and is
     # byte-equal; the argv hands it the app folder it owns.
@@ -101,7 +102,7 @@ def test_a_read_only_updater_source_stages_a_writable_copy(tree, monkeypatch):
     os.chmod(source, stat.S_IREAD)
     monkeypatch.setattr(portable_update, "_launch", lambda argv: None)
     try:
-        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1")
+        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1", pc.sha256_file(zip_path))
         assert pc._updater_process_alive(temp_copy) is False
     finally:
         os.chmod(source, stat.S_IWRITE)
@@ -114,7 +115,7 @@ def test_app_written_record_passes_the_updater_reader(tree, monkeypatch):
     both sides of the protocol depend on)."""
     app_dir, zip_path, _ = tree
     monkeypatch.setattr(portable_update, "_launch", lambda argv: None)
-    portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1")
+    portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1", pc.sha256_file(zip_path))
 
     record, record_path = um._read_record(app_dir)
     assert record_path.name == pc.PENDING_UPDATE_FILE
@@ -128,7 +129,7 @@ def test_missing_bundled_updater_refuses_without_writing(tree):
     (app_dir / pc.UPDATER_EXE_NAME).unlink()
 
     with pytest.raises(portable_update.PortableApplyError, match="missing"):
-        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1")
+        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1", pc.sha256_file(zip_path))
 
     assert not (app_dir / pc.PORTABLE_DATA_DIR_NAME
                 / pc.PENDING_UPDATE_FILE).exists()
@@ -148,7 +149,7 @@ def test_locked_temp_copy_refuses_with_running_copy_hint(tree, monkeypatch):
 
     with pytest.raises(portable_update.PortableApplyError,
                        match="another copy"):
-        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1")
+        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1", pc.sha256_file(zip_path))
 
     assert not (app_dir / pc.PORTABLE_DATA_DIR_NAME
                 / pc.PENDING_UPDATE_FILE).exists()
@@ -160,7 +161,7 @@ def test_missing_zip_refuses_before_anything(tree):
 
     with pytest.raises(portable_update.PortableApplyError,
                        match="unreadable"):
-        portable_update.stage_and_launch(app_dir, gone, "9.9.9")
+        portable_update.stage_and_launch(app_dir, gone, "9.9.9", "ab" * 32)
 
     assert list(temp_copy.parent.iterdir()) == []
     assert not (app_dir / pc.PORTABLE_DATA_DIR_NAME
@@ -177,7 +178,7 @@ def test_unreadable_zip_refuses(tree, tmp_path):
 
     with pytest.raises(portable_update.PortableApplyError,
                        match="unreadable"):
-        portable_update.stage_and_launch(app_dir, impostor, "9.9.9")
+        portable_update.stage_and_launch(app_dir, impostor, "9.9.9", "ab" * 32)
 
     assert not (app_dir / pc.PORTABLE_DATA_DIR_NAME
                 / pc.PENDING_UPDATE_FILE).exists()
@@ -192,7 +193,7 @@ def test_record_write_failure_removes_the_temp_copy(tree, monkeypatch):
     monkeypatch.setattr(pc, "write_pending_record", boom)
 
     with pytest.raises(portable_update.PortableApplyError, match="record"):
-        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1")
+        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1", pc.sha256_file(zip_path))
 
     assert not temp_copy.exists()
     assert not (app_dir / pc.PORTABLE_DATA_DIR_NAME
@@ -211,8 +212,94 @@ def test_launch_failure_removes_record_and_temp_copy(tree, monkeypatch):
     monkeypatch.setattr(portable_update, "_launch", boom)
 
     with pytest.raises(portable_update.PortableApplyError, match="launch"):
-        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1")
+        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1", pc.sha256_file(zip_path))
 
     assert not (app_dir / pc.PORTABLE_DATA_DIR_NAME
                 / pc.PENDING_UPDATE_FILE).exists()
     assert not temp_copy.exists()
+
+
+def test_wrong_release_digest_refuses_before_staging(tree, monkeypatch):
+    app_dir, zip_path, temp_copy = tree
+    monkeypatch.setattr(portable_update, "_launch",
+                        lambda argv: pytest.fail("must not launch"))
+
+    with pytest.raises(portable_update.PortableApplyError,
+                       match="does not match"):
+        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1",
+                                         "00" * 32)
+
+    assert not (app_dir / pc.PORTABLE_DATA_DIR_NAME
+                / pc.PENDING_UPDATE_FILE).exists()
+    assert not temp_copy.exists()
+
+
+def test_partial_copy_failure_removes_the_created_temp_copy(tree, monkeypatch):
+    app_dir, zip_path, temp_copy = tree
+
+    def copy_writes_then_fails(src, dst):
+        Path(dst).write_bytes(b"partial")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(portable_update.shutil, "copy2", copy_writes_then_fails)
+
+    with pytest.raises(portable_update.PortableApplyError,
+                       match="another copy"):
+        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1",
+                                         pc.sha256_file(zip_path))
+
+    assert not temp_copy.exists()
+
+
+def test_copy_failure_before_touching_a_running_copy_preserves_it(
+        tree, monkeypatch):
+    app_dir, zip_path, temp_copy = tree
+    temp_copy.write_bytes(b"running-updater")
+
+    def copy_fails_first(src, dst):
+        raise PermissionError(5, "Access is denied", str(dst))
+
+    monkeypatch.setattr(portable_update.shutil, "copy2", copy_fails_first)
+
+    with pytest.raises(portable_update.PortableApplyError,
+                       match="another copy"):
+        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1",
+                                         pc.sha256_file(zip_path))
+
+    assert temp_copy.read_bytes() == b"running-updater"
+
+
+def test_chmod_failure_removes_the_staged_temp_copy(tree, monkeypatch):
+    app_dir, zip_path, temp_copy = tree
+
+    def chmod_fails(path, mode):
+        raise OSError("chmod refused")
+
+    monkeypatch.setattr(portable_update.os, "chmod", chmod_fails)
+
+    with pytest.raises(portable_update.PortableApplyError,
+                       match="another copy"):
+        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1",
+                                         pc.sha256_file(zip_path))
+
+    assert not temp_copy.exists()
+
+
+def test_launch_uses_a_working_directory_outside_the_app_tree(
+        tree, monkeypatch):
+    app_dir, zip_path, temp_copy = tree
+    seen = {}
+
+    def fake_popen(argv, **kwargs):
+        seen["argv"] = argv
+        seen["kwargs"] = kwargs
+        return object()
+
+    monkeypatch.setattr(portable_update.subprocess, "Popen", fake_popen)
+    portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1",
+                                     pc.sha256_file(zip_path))
+
+    cwd = seen["kwargs"].get("cwd")
+    assert cwd is not None
+    assert Path(cwd).resolve() != app_dir.resolve()
+    assert Path(cwd).resolve() not in app_dir.resolve().parents

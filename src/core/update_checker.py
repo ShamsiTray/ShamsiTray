@@ -217,11 +217,18 @@ def _find_update_asset(payload: dict, prefix: str, suffix: str) -> Optional[dict
         return candidates[0] if candidates else None
     # A release can carry more than one matching asset (re-upload, legacy
     # naming). Prefer the one carrying the release's own version tag so a
-    # stale sibling asset is never offered by accident.
-    tag = str(payload.get('tag_name', '')).lstrip('vV ')
+    # stale sibling asset is never offered by accident. Match the complete
+    # version token - a substring test would let v1.4.1 select v1.4.10.
+    tag = str(payload.get('tag_name', '')).strip().lstrip('vV ')
     if tag:
+        canonical = f"{prefix}-{tag}{suffix}"
         for asset in candidates:
-            if tag in str(asset.get('name', '')):
+            name = str(asset.get('name', ''))
+            if name == canonical:
+                return asset
+        for asset in candidates:
+            name = str(asset.get('name', ''))
+            if tag in re.findall(r"\d+(?:\.\d+)+", name):
                 return asset
     return candidates[0]
 
@@ -238,7 +245,7 @@ class UpdateChecker(QObject):
     # reported separately or falsely.
     round_finished = Signal(str, str)
     download_progress = Signal(int, int)  # received bytes, total bytes (-1 if unknown)
-    update_downloaded = Signal(str, str)  # verified local file path, version
+    update_downloaded = Signal(str, str, str)  # verified local file path, version, release sha256
     download_failed = Signal(str)
 
     def __init__(self, current_data_version: int = 0, parent=None):
@@ -511,7 +518,7 @@ class UpdateChecker(QObject):
     def download_update(self, url: str, destination, expected_sha256: str = '',
                         version: str = '') -> bool:
         """Stream the update asset to `destination` chunk by chunk; emits
-        download_progress, then update_downloaded(path, version) after sha256
+        download_progress, then update_downloaded(path, version, sha256) after sha256
         verification, or download_failed. Returns True when a download was
         started, False when it was rejected (another one already running).
 
@@ -673,7 +680,9 @@ class UpdateChecker(QObject):
                         raise RuntimeError("Downloaded update failed the sha256 check; it was not saved.")
                     os.replace(part_path, destination_path)
                     logger.info(f"Update file saved to {destination_path} (sha256 verified).")
-                    self.update_downloaded.emit(destination_path, version)
+                    trusted_digest = expected_sha256.lower()
+                    self.update_downloaded.emit(destination_path, version,
+                                                trusted_digest)
                 except Exception as e:
                     _discard_part()
                     logger.error(f"Update download failed: {e}")

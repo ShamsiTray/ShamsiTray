@@ -616,15 +616,17 @@ def test_update_downloaded_portable_stages_and_quits_after_launch(
                         staticmethod(lambda *a, **k: True))
     monkeypatch.setattr(controller_module.portable_update,
                         "stage_and_launch",
-                        lambda app_dir, zip_path, version: order.append(
-                            ("stage", str(app_dir), str(zip_path), version)))
+                        lambda app_dir, zip_path, version, sha256: order.append(
+                            ("stage", str(app_dir), str(zip_path), version,
+                             sha256)))
     monkeypatch.setattr(controller_module.QApplication, "quit",
                         staticmethod(lambda: order.append("quit")))
     tray._on_update_downloaded(
-        r"C:\Downloads\ShamsiTrayPortable-9.9.9.zip", "9.9.9")
+        r"C:\Downloads\ShamsiTrayPortable-9.9.9.zip", "9.9.9", "ab" * 32)
 
     assert order == [("stage", r"D:\ShamsiTrayPortable",
-                      r"C:\Downloads\ShamsiTrayPortable-9.9.9.zip", "9.9.9"),
+                      r"C:\Downloads\ShamsiTrayPortable-9.9.9.zip", "9.9.9",
+                      "ab" * 32),
                      "quit"]
 
 
@@ -2310,7 +2312,7 @@ def test_download_update_reuses_verified_existing_installer(tray, monkeypatch, t
                         download_calls.append((url, dest, sha, ver)))
     reuse_offers = []
     monkeypatch.setattr(tray, "_on_update_downloaded",
-                        lambda path, ver: reuse_offers.append(path))
+                        lambda path, ver, sha: reuse_offers.append(path))
 
     tray._download_update("1.4.1", "http://x/ShamsiTraySetup-1.4.1.exe", digest)
 

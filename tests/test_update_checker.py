@@ -465,7 +465,8 @@ def test_find_update_asset_matching_rules():
 
 
 def test_find_update_asset_prefers_tag_version():
-    """UPD-2: with duplicate installer assets, the release's own version wins."""
+    """UPD-2: with duplicate installer assets, the release's own version wins,
+    matched as a complete version token so v1.4.1 never selects v1.4.10."""
     payload = {"tag_name": "v99.0.0", "assets": [
         {"name": "ShamsiTraySetup-98.0.0.exe", "browser_download_url": "stale"},
         {"name": "ShamsiTraySetup-99.0.0.exe", "browser_download_url": "fresh"},
@@ -476,6 +477,18 @@ def test_find_update_asset_prefers_tag_version():
     assert UpdateChecker._find_update_asset(no_tag)["name"] == "ShamsiTraySetup-98.0.0.exe"
     other = {"tag_name": "v100.0.0", "assets": payload["assets"]}
     assert UpdateChecker._find_update_asset(other)["name"] == "ShamsiTraySetup-98.0.0.exe"
+    # A version token must match in full: 1.4.1 is not a prefix-match for 1.4.10.
+    boundary = {"tag_name": "v1.4.1", "assets": [
+        {"name": "ShamsiTraySetup-1.4.10.exe", "browser_download_url": "future"},
+        {"name": "ShamsiTraySetup-1.4.1.exe", "browser_download_url": "fresh"},
+    ]}
+    assert UpdateChecker._find_update_asset(boundary)["name"] == \
+        "ShamsiTraySetup-1.4.1.exe"
+    no_exact = {"tag_name": "v1.4.1", "assets": [
+        {"name": "ShamsiTraySetup-1.4.10.exe", "browser_download_url": "future"},
+    ]}
+    assert UpdateChecker._find_update_asset(no_exact)["name"] == \
+        "ShamsiTraySetup-1.4.10.exe"
 
 
 def test_find_update_asset_shape_is_flavor_scoped(monkeypatch):
@@ -545,7 +558,8 @@ def test_download_update_streams_and_verifies(http_server, checker, qtbot, tmp_p
         checker.download_update(f"{base}/installer.exe", destination,
                                    hashlib.sha256(payload).hexdigest())
 
-    assert blocker.args == [str(destination), ""]
+    assert blocker.args == [str(destination), "",
+                            hashlib.sha256(payload).hexdigest()]
     assert destination.read_bytes() == payload          # byte-exact
     assert not destination.with_name(destination.name + ".part").exists()
     assert failed == []
@@ -576,7 +590,7 @@ def test_download_sha_mismatch_discards_file(http_server, checker, qtbot, tmp_pa
 
     failed, downloaded = [], []
     checker.download_failed.connect(lambda reason: failed.append(reason))
-    checker.update_downloaded.connect(lambda path, ver: downloaded.append(path))
+    checker.update_downloaded.connect(lambda path, ver, sha: downloaded.append(path))
 
     checker.download_update(f"{base}/installer.exe", destination, "00" * 32)
     qtbot.waitUntil(lambda: bool(failed), timeout=15000)

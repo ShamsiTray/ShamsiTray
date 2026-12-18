@@ -660,7 +660,7 @@ class SystemTrayIcon(QSystemTrayIcon):
             existing_digest = file_sha256(destination)
             if existing_digest is not None and existing_digest.lower() == sha256.lower():
                 logger.info(f"Update for {version} already downloaded and verified: {destination}")
-                self._on_update_downloaded(str(destination), version)
+                self._on_update_downloaded(str(destination), version, sha256)
                 return
         # Same ruler as the popup above: no owner window, so the progress card
         # decides its own geometry - centered on the tray's screen, never
@@ -706,7 +706,8 @@ class SystemTrayIcon(QSystemTrayIcon):
             # pin_dialog_wrappers keeps for the teardown sweep.
             dialog.deleteLater()
 
-    def _on_update_downloaded(self, path: str, version: str):
+    def _on_update_downloaded(self, path: str, version: str,
+                              expected_sha256: str = ""):
         """Close the progress card and hand the verified file to its flavor.
 
         An installed copy asks before running the installer, and the
@@ -714,11 +715,13 @@ class SystemTrayIcon(QSystemTrayIcon):
         leaves the verified file where it stands (logged), so a later run is
         still possible. A portable copy never takes the installer path at
         all - the zip opened as an "installer" is just a viewer over an
-        archive - and offers the updater staging instead.
+        archive - and offers the updater staging instead. The release's
+        expected sha256 travels with the file so staging compares the zip
+        against the trusted offer digest rather than trusting the file.
         """
         self._close_download_dialog()
         if APP_CONFIG.IS_PORTABLE_BUILD:
-            self._offer_portable_apply(path, version)
+            self._offer_portable_apply(path, version, expected_sha256)
             return
         # The installer is never run unless the user asks for it here.
         run_requested = ConfirmDialog.ask(
@@ -732,7 +735,8 @@ class SystemTrayIcon(QSystemTrayIcon):
         else:
             logger.info(f"Installer saved to {path}")
 
-    def _offer_portable_apply(self, zip_path: str, version: str):
+    def _offer_portable_apply(self, zip_path: str, version: str,
+                              expected_sha256: str = ""):
         """The portable half of a verified download: user ask, stage, launch,
         quit - in that order, and only that far.
 
@@ -753,7 +757,8 @@ class SystemTrayIcon(QSystemTrayIcon):
             return
         try:
             portable_update.stage_and_launch(
-                Path(APP_CONFIG.APP_DIR), Path(zip_path), version)
+                Path(APP_CONFIG.APP_DIR), Path(zip_path), version,
+                expected_sha256)
         except portable_update.PortableApplyError as e:
             logger.error(f"Portable update apply refused: {e}")
             ConfirmDialog.notify(
