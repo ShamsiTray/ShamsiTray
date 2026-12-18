@@ -547,8 +547,12 @@ def test_stale_backup_with_an_interrupted_layout_names_the_restore(staged):
 
     assert rc == um.REFUSED_EXIT
     text = staged.box_text()
-    assert "restore the previous version" in text.lower()
-    assert str(backup) in text
+    lower = text.lower()
+    assert "restore the previous version" in lower
+    assert str(backup).lower() in lower
+    assert "without deleting it" in lower
+    assert str(staged.app_dir / pc.PORTABLE_DATA_DIR_NAME).lower() not in lower
+    assert "from the set-aside folder" not in lower
 
 
 def test_postcondition_failure_swaps_back(staged):
