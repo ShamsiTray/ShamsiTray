@@ -225,6 +225,7 @@ def test_update_swaps_verifies_and_relaunches(staged):
     assert (staged.app_dir / pc.APP_EXE_NAME).read_bytes() == NEW_EXE
     assert (staged.app_dir / "PySide6" / "QtCore.pyd").read_bytes() == b"qt-new"
     assert (staged.app_dir / pc.PORTABLE_MARKER_FILE).is_file()
+    assert (staged.backup_path() / pc.PORTABLE_MARKER_FILE).is_file()
     # The user's store rode through untouched.
     assert (staged.app_dir / "Data" / "settings.json").read_text() == \
         '{"theme": "dark"}'
@@ -238,6 +239,25 @@ def test_update_swaps_verifies_and_relaunches(staged):
     (argv, kwargs) = staged.launches[0]
     assert argv == [str(staged.app_dir / pc.APP_EXE_NAME)]
     assert kwargs["cwd"] == str(staged.app_dir)
+
+
+def test_the_staged_tree_carries_the_marker_before_it_is_published(
+        staged, monkeypatch):
+    """A boot starting the new exe in the rename window must resolve portable:
+    the staged tree already carries the marker when it is lifted into place,
+    and the backup keeps the old tree's copy for rollback."""
+    seen = []
+    real_rename = um._rename
+
+    def watched(src, dst):
+        if Path(src) == staged.stage_path() and Path(dst) == staged.app_dir:
+            seen.append((Path(src) / pc.PORTABLE_MARKER_FILE).is_file())
+        real_rename(src, dst)
+
+    monkeypatch.setattr(um, "_rename", watched)
+    assert staged.run() == um.UPDATED_EXIT
+    assert seen == [True]
+    assert (staged.backup_path() / pc.PORTABLE_MARKER_FILE).is_file()
 
 
 def test_update_clears_leftover_staging_first(staged):
