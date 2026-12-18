@@ -11,6 +11,7 @@ the version reader and the process-wait seam.
 import json
 import os
 import shutil
+import sys
 import tempfile
 import zipfile
 from pathlib import Path
@@ -304,13 +305,19 @@ def _refusal_cases(staged):
                      staged.write_record()),
             "sha256"),
         "zip_missing": (lambda: staged.zip_path.unlink(), "zip is missing"),
+        "temp_copy_outside_tempdir": (
+            lambda: (staged.record.__setitem__(
+                "updater_temp_path", str(Path(sys.executable).resolve())),
+                staged.write_record()),
+            "temp folder"),
     }
 
 
 @pytest.mark.parametrize("case", [
     "marker_missing", "no_record", "old_leftover",
     "protocol_mismatch", "failed_state",
-    "bad_target_version", "bad_checksum_field", "zip_missing"])
+    "bad_target_version", "bad_checksum_field", "zip_missing",
+    "temp_copy_outside_tempdir"])
 def test_preflight_refusals_name_the_reason_in_the_notice(staged, case):
     mutator, token = _refusal_cases(staged)[case]
     mutator()
@@ -398,6 +405,23 @@ def test_parent_wait_deadline_resets_the_record_and_refuses(staged):
     staged._monkey.setattr(um, "_wait_pid_exit", wedged)
     assert_refused(staged, "did not exit", before)
     assert staged.read_back_record()["state"] == "staged"
+    # This attempt's extracted staging tree does not survive the abort.
+    assert not staged.stage_path().exists()
+
+
+def test_a_failed_first_rename_removes_the_staging_tree(staged):
+    """A failure before the staged tree moved into place leaves it beside the
+    app folder; the abort must clean up its own .new tree (never the live
+    tree) so a retry does not trip the free-space check."""
+    before = staged.snapshot()
+    staged.patch_rename_to_fail_on({1})
+
+    rc = staged.run()
+
+    assert rc == um.FAILED_RESTORED_EXIT
+    assert staged.snapshot() == before
+    assert not staged.stage_path().exists()
+    assert not staged.backup_path().exists()
 
 
 # --- swap failures: every forward step reverses --------------------------------
