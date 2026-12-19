@@ -99,6 +99,14 @@ def stage_and_launch(app_dir, zip_path, target_version: str,
             f"the machine's temp folder ({temp_root}) is inside the app "
             f"folder ({app_root}); the updater would run from inside the "
             "tree it has to rename, so the update cannot be applied")
+    # Run the updater's own read-only tree preflight NOW, while this app is
+    # still alive to report the refusal: a missing marker, a missing exe or
+    # a leftover .old backup would otherwise fail only after the user's app
+    # had already quit.
+    try:
+        pc.check_update_tree(app_dir)
+    except pc.UpdateTreeError as e:
+        raise PortableApplyError(str(e)) from None
     expected = str(expected_sha256 or "").strip().lower()
     if not expected:
         raise PortableApplyError(

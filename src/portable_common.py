@@ -67,6 +67,51 @@ def update_scratch_dirs(app_dir) -> Tuple[Path, Path]:
             app_dir.parent / f"{app_dir.name}{BACKUP_SUFFIX}")
 
 
+class UpdateTreeError(RuntimeError):
+    """The app folder cannot accept a portable update."""
+
+
+def check_update_tree(app_dir) -> None:
+    """Read-only preflight of the folder a portable update would swap.
+
+    Shared by the app-side stager - so a refusal reaches the user while the
+    app still runs - and the standalone updater, so the two halves cannot
+    disagree. Nothing here writes, renames or deletes.
+    """
+    app_dir = Path(app_dir)
+    if not app_dir.is_dir():
+        raise UpdateTreeError(f"the app folder was not found: {app_dir}")
+    if not (app_dir / PORTABLE_MARKER_FILE).is_file():
+        raise UpdateTreeError(
+            f"{PORTABLE_MARKER_FILE} is missing next to the exe - this copy "
+            "is not marked as portable, so the update refuses to touch it")
+    if not (app_dir / APP_EXE_NAME).is_file():
+        raise UpdateTreeError(f"the app executable ({APP_EXE_NAME}) is missing")
+    _, backup = update_scratch_dirs(app_dir)
+    if backup.exists():
+        live_data = app_dir / PORTABLE_DATA_DIR_NAME
+        backup_data = backup / PORTABLE_DATA_DIR_NAME
+        if backup_data.is_dir() and not live_data.is_dir():
+            # An interrupted update can leave the store only inside the
+            # backup tree: a failed swap moves Data back there, and a broken
+            # rollback can stop before the previous version is restored.
+            raise UpdateTreeError(
+                f"a previous update was interrupted and left {backup} beside "
+                f"the app folder - your {PORTABLE_DATA_DIR_NAME} folder is "
+                f"inside it; restore the previous version before updating: "
+                f"close the app, move {app_dir.name} aside without deleting "
+                f"it, rename {backup} to {app_dir}, and start the app")
+        # A completed update leaves the previous version in the backup as the
+        # manual rollback copy; the live tree holds the current store, so the
+        # backup only has to be kept or moved out of the way.
+        raise UpdateTreeError(
+            f"a previous update left its backup at {backup} beside the app "
+            f"folder - keep it as a manual rollback copy or move it out of "
+            f"the way, then try the update again; the current "
+            f"{PORTABLE_DATA_DIR_NAME} folder inside {app_dir.name} is "
+            f"left untouched")
+
+
 # The updater's per-copy ownership marker: a sibling of the app folder (so
 # the swap's tree renames never carry it away) naming the temp updater copy
 # it runs from. While an owner marker whose copy is still alive exists, the

@@ -169,38 +169,15 @@ def _paths_for(app_dir: Path) -> Tuple[Path, Path]:
 
 
 def _check_tree(app_dir: Path) -> None:
-    """Stated identity of the folder the run was pointed at."""
-    if not app_dir.is_dir():
-        raise Refusal(f"the app folder was not found: {app_dir}")
-    if not (app_dir / pc.PORTABLE_MARKER_FILE).is_file():
-        raise Refusal(f"{pc.PORTABLE_MARKER_FILE} is missing next to the exe - "
-                      "this copy is not marked as portable, so the update "
-                      "refuses to touch it")
-    if not (app_dir / pc.APP_EXE_NAME).is_file():
-        raise Refusal(f"the app executable ({pc.APP_EXE_NAME}) is missing")
-    _, backup = _paths_for(app_dir)
-    if backup.exists():
-        live_data = app_dir / pc.PORTABLE_DATA_DIR_NAME
-        backup_data = backup / pc.PORTABLE_DATA_DIR_NAME
-        if backup_data.is_dir() and not live_data.is_dir():
-            # An interrupted update can leave the store only inside the
-            # backup tree: a failed swap moves Data back there, and a broken
-            # rollback can stop before the previous version is restored.
-            raise Refusal(
-                f"a previous update was interrupted and left {backup} beside "
-                f"the app folder - your {pc.PORTABLE_DATA_DIR_NAME} folder "
-                f"is inside it; restore the previous version before updating: "
-                f"close the app, move {app_dir.name} aside without deleting "
-                f"it, rename {backup} to {app_dir}, and start the app")
-        # A completed update leaves the previous version in the backup as the
-        # manual rollback copy; the live tree holds the current store, so the
-        # backup only has to be kept or moved out of the way.
-        raise Refusal(
-            f"a previous update left its backup at {backup} beside the app "
-            f"folder - keep it as a manual rollback copy or move it out of "
-            f"the way, then try the update again; the current "
-            f"{pc.PORTABLE_DATA_DIR_NAME} folder inside {app_dir.name} is "
-            f"left untouched")
+    """Stated identity of the folder the run was pointed at.
+
+    The rules and their wording live in portable_common so the app-side
+    stager refuses the same tree (and says the same thing) before it quits.
+    """
+    try:
+        pc.check_update_tree(app_dir)
+    except pc.UpdateTreeError as e:
+        raise Refusal(str(e)) from None
 
 
 def _read_record(app_dir: Path) -> Tuple[dict, Path]:
