@@ -1582,7 +1582,8 @@ def test_validate_startup_setting_early_return_off_windows(tray, fake_startup_re
 
 # --- autostart opt-out default (fresh install = ON) --------------------------------------
 
-def _boot_tray(user_data, settings_overrides=None, registry=None):
+def _boot_tray(user_data, settings_overrides=None, registry=None,
+               launched_by_updater=False):
     """Boot a tray with a fresh (or pre-seeded) settings store.
 
     Always boots against an in-memory autostart registry: the boot runs the real
@@ -1597,7 +1598,8 @@ def _boot_tray(user_data, settings_overrides=None, registry=None):
         settings.setValue(key, value)
     return SystemTrayIcon(
         settings=settings,
-        startup_registry=registry if registry is not None else FakeStartupRegistry())
+        startup_registry=registry if registry is not None else FakeStartupRegistry(),
+        launched_by_updater=launched_by_updater)
 
 
 def _patch_windows(monkeypatch):
@@ -1985,6 +1987,43 @@ def test_autostart_registry_oserror_is_not_swallowed(
         tray._set_startup_registry(True)
     with pc.autostart_run_lock(APP_CONFIG.AUTOSTART_RUN_VALUE_NAME):
         pass
+
+
+def test_updater_launched_boot_reconciles_with_a_nonblocking_lock(
+        user_data, qtbot, monkeypatch, fake_startup_registry):
+    """Updater-launched startup reconciliation tries the autostart lock
+    non-blockingly; a lock held by another copy defers reconciliation instead
+    of pushing the boot past the updater's readiness window."""
+    import contextlib
+
+    import portable_common as pc
+
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    monkeypatch.setattr(pc, "AUTOSTART_LOCK_WAIT_S", 0.05)
+    monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(user_data))
+    wait_calls = []
+    real_lock = pc.autostart_run_lock
+
+    @contextlib.contextmanager
+    def recording_lock(value_name, wait_s=None):
+        wait_calls.append(wait_s)
+        with real_lock(value_name, wait_s) as path:
+            yield path
+
+    monkeypatch.setattr(controller_module, "autostart_run_lock",
+                        recording_lock)
+    fake_startup_registry.reset()
+    with pc.autostart_run_lock(APP_CONFIG.AUTOSTART_RUN_VALUE_NAME):
+        tray = _boot_tray(user_data, registry=fake_startup_registry,
+                          launched_by_updater=True)
+
+    assert wait_calls == [0.0]
+    assert fake_startup_registry.reads == 0
+    assert fake_startup_registry.writes == []
+    assert fake_startup_registry.deletes == 0
+    assert tray._autostart_pref_exists is False
+    assert tray.is_open_at_login is False
 
 
 # --- windows lifecycle --------------------------------------------------------------------
