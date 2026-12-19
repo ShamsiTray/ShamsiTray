@@ -1684,12 +1684,12 @@ def test_portable_default_off_failed_delete_leaves_preference_unset(user_data, q
 
 
 def test_portable_preference_off_heals_only_its_own_stale_entry(user_data, qtbot, monkeypatch, fake_startup_registry):
-    """An explicit OFF on a portable copy heals a stale Run entry under the
-    portable value name and never re-enables - the portable copy's whole
-    relationship with the hive goes through its own name."""
+    """An explicit OFF on a portable copy heals a stale Run entry naming this
+    copy under the portable value name and never re-enables - the portable
+    copy's whole relationship with the hive goes through its own name."""
     _patch_windows(monkeypatch)
     _patch_portable_flavor(monkeypatch)
-    fake_startup_registry.value = r'"C:\portable\ShamsiTray.exe"'  # stale entry
+    fake_startup_registry.value = _executable_value()  # own stale entry
 
     tray = _boot_tray(user_data, {APP_CONFIG.AUTO_START_SETTING_KEY: False},
                       registry=fake_startup_registry)
@@ -1697,6 +1697,59 @@ def test_portable_preference_off_heals_only_its_own_stale_entry(user_data, qtbot
     assert tray.is_open_at_login is False
     assert fake_startup_registry.deletes == 1
     assert fake_startup_registry.writes == []
+
+
+def test_portable_explicit_off_preserves_another_copys_entry(
+        user_data, qtbot, monkeypatch, fake_startup_registry):
+    """The shared portable Run value name may point at a different portable
+    copy; this copy's explicit OFF must leave that entry alone."""
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    foreign = r'"C:\portable\ShamsiTray.exe"'
+    fake_startup_registry.value = foreign
+
+    tray = _boot_tray(user_data, {APP_CONFIG.AUTO_START_SETTING_KEY: False},
+                      registry=fake_startup_registry)
+
+    assert tray.is_open_at_login is False
+    assert fake_startup_registry.deletes == 0
+    assert fake_startup_registry.writes == []
+    assert fake_startup_registry.value == foreign
+
+
+def test_portable_default_off_removes_its_own_stale_entry(
+        user_data, qtbot, monkeypatch, fake_startup_registry):
+    """The portable first-run default OFF still heals a stale entry that
+    belongs to this copy, then persists the explicit OFF preference."""
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    fake_startup_registry.value = _executable_value()
+
+    tray = _boot_tray(user_data, registry=fake_startup_registry)
+
+    assert tray.is_open_at_login is False
+    assert fake_startup_registry.deletes == 1
+    assert fake_startup_registry.writes == []
+    assert fake_startup_registry.entry_exists is False
+    assert tray.settings.value(APP_CONFIG.AUTO_START_SETTING_KEY, True, type=bool) is False
+
+
+def test_portable_default_off_preserves_another_copys_entry(
+        user_data, qtbot, monkeypatch, fake_startup_registry):
+    """The portable first-run default OFF must not delete a Run entry owned
+    by a different portable copy sharing the same value name."""
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    foreign = r'"C:\portable\ShamsiTray.exe"'
+    fake_startup_registry.value = foreign
+
+    tray = _boot_tray(user_data, registry=fake_startup_registry)
+
+    assert tray.is_open_at_login is False
+    assert fake_startup_registry.deletes == 0
+    assert fake_startup_registry.writes == []
+    assert fake_startup_registry.value == foreign
+    assert tray.settings.value(APP_CONFIG.AUTO_START_SETTING_KEY, True, type=bool) is False
 
 
 def test_existing_disabled_preference_stays_off(user_data, qtbot, monkeypatch, fake_startup_registry):
