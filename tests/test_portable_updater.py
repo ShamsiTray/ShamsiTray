@@ -81,7 +81,8 @@ class Harness:
             "target_version": TARGET,
             "zip_sha256": "",
             "zip_path": "",
-            "updater_temp_path": str(tmp_path / "updater-copy.exe"),
+            "updater_temp_path": str(tmp_path / f"{pc.TEMP_COPY_STEM}-"
+                                      f"{pc.app_identity_digest(self.app_dir)}.exe"),
             "attempts": 0,
             "pid": 999_999_999,
         }
@@ -263,9 +264,25 @@ def test_the_staged_tree_carries_the_marker_before_it_is_published(
 def test_update_clears_leftover_staging_first(staged):
     junk = staged.stage_path()
     junk.mkdir()
+    (junk / pc.STAGING_MARKER_NAME).write_text("owned\n", encoding="utf-8")
     (junk / "stale.dll").write_bytes(b"x")
     assert staged.run() == um.UPDATED_EXIT
     assert not staged.stage_path().exists()
+    assert not (staged.app_dir / pc.STAGING_MARKER_NAME).exists()
+
+
+def test_unowned_staging_leftover_is_refused_and_left_untouched(staged):
+    junk = staged.stage_path()
+    junk.mkdir()
+    (junk / "someone-elses.txt").write_text("keep", encoding="utf-8")
+    before = staged.snapshot()
+
+    rc = staged.run()
+
+    assert rc == um.REFUSED_EXIT
+    assert "staging" in staged.box_text().lower()
+    assert staged.snapshot() == before
+    assert (junk / "someone-elses.txt").read_text(encoding="utf-8") == "keep"
 
 
 def test_update_continues_an_applying_record(staged):

@@ -4,10 +4,10 @@ Standalone Portable Self-Updater (Qt-free by contract)
 
 The ShamsiTrayPortable zip ships a second, Qt-free executable: this module,
 built as ShamsiTrayUpdater.exe. The running app downloads an update, stages
-it into Data, copies this exe into %TEMP%, writes Data\\pending_update.json
-and launches the copy while quitting. The updater then replaces the app
-folder on disk and relaunches the new version - the running exe cannot
-replace its own image, but a temp-side helper can.
+it into Data, copies this exe into the per-user shared temp folder, writes
+Data\\pending_update.json and launches the copy while quitting. The updater
+then replaces the app folder on disk and relaunches the new version - the
+running exe cannot replace its own image, but a temp-side helper can.
 
 It must never import PySide6, config or themes: portable_common's
 banned-module self-check treats those names in sys.modules as a build
@@ -20,7 +20,8 @@ argv contract
     updater_temp_path, attempts, pid}
 
 Outcome codes (the process exit code, one full log line before any
-MessageBox, the log at %TEMP%\\ShamsiTrayUpdater.log):
+MessageBox; the log location is the one `_log_path()` resolves, inside the
+per-user shared temp folder):
     0  updated            - swap verified, new app relaunched; the record is
                             consumed and {app}.old is left for manual
                             rollback/cleanup (a running exe cannot delete
@@ -229,24 +230,24 @@ def _read_record(app_dir: Path) -> Tuple[dict, Path]:
     temp_path = record.get("updater_temp_path")
     if not isinstance(temp_path, str) or not temp_path.strip():
         raise Refusal("the update record's updater_temp_path is missing")
-    if pc.contained_temp_path(temp_path) is None:
-        raise Refusal("the update record's updater_temp_path is not inside "
-                      "the machine's temp folder - the record is not trusted "
-                      "to name a copy outside it")
+    if pc.contained_temp_path(temp_path, app_dir) is None:
+        raise Refusal("the update record's updater_temp_path is not this "
+                      "copy's updater under the machine's temp folder - the "
+                      "record is not trusted to name a copy outside it")
     attempts = record.get("attempts")
     if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 0:
         raise Refusal("the update record's attempts counter is invalid")
     return record, record_path
 
 
-def _sweep_stale_updater_copy(record: dict) -> None:
+def _sweep_stale_updater_copy(record: dict, app_dir: Path) -> None:
     """Best-effort removal of a previous attempt's temp copy, aged >= 1 day.
 
     The record names the copy THIS attempt runs from (the app wrote a fresh
     one just before Popen), so our own image is never the candidate.
     """
     ours = _self_path()
-    candidate = pc._contained_temp_copy(record)
+    candidate = pc._contained_temp_copy(record, app_dir)
     if candidate is None:
         # Missing or outside the tempdir: neither ours to sweep nor a path
         # this process may delete.
@@ -383,8 +384,18 @@ def _stage_new_tree(staging: Path, record: dict, app_dir: Path, zf) -> None:
 
     try:
         if staging.exists():
+            if not pc.staging_dir_is_owned(staging):
+                # Never delete a folder the updater did not create: the
+                # staging name is derived, so an unrelated folder may occupy
+                # it. Refuse without touching anything.
+                raise Refusal(
+                    f"an unrelated folder already occupies the update staging "
+                    f"path {staging} - move it out of the way, then try the "
+                    f"update again")
             _rmtree(staging)
         staging.mkdir(parents=True)
+        (staging / pc.STAGING_MARKER_NAME).write_text(
+            "ShamsiTray update staging\n", encoding="utf-8")
 
         names = [n for n in zf.namelist() if not n.endswith("/")]
         if len(names) > pc.MAX_ZIP_ENTRIES:
@@ -417,8 +428,10 @@ def _stage_new_tree(staging: Path, record: dict, app_dir: Path, zf) -> None:
 
         # The staged tree == the manifest, except the marker: the zip carries
         # it but the swap-owned rule skips extraction; the old tree's copy is
-        # the one the swap certifies.
+        # the one the swap certifies. The staging sentinel is our own and is
+        # not part of the bundle.
         actual = _staged_relative_files(staging) | {pc.nfc_key(pc.PORTABLE_MARKER_FILE)}
+        actual.discard(pc.nfc_key(pc.STAGING_MARKER_NAME))
         required = {pc.nfc_key(entry) for entry in manifest}
         if actual != required:
             refuse("the staged files do not match the bundle manifest")
@@ -643,6 +656,8 @@ def _postconditions(app_dir: Path, record: dict, had_data: bool,
                         f"{record['target_version']}")
     if not (app_dir / pc.PORTABLE_MARKER_FILE).is_file():
         problems.append("the portable marker is missing from the new tree")
+    if not (app_dir / pc.STAGING_MARKER_NAME).is_file():
+        problems.append("the staged tree's ownership marker is missing")
     if had_data and not (app_dir / pc.PORTABLE_DATA_DIR_NAME).is_dir():
         problems.append("the Data folder is missing from the new tree")
     if had_settings and not (app_dir / pc.PORTABLE_DATA_DIR_NAME
@@ -744,7 +759,7 @@ def _launch_confirmed(proc: subprocess.Popen, token: str) -> Optional[str]:
 
 def _finish_success(app_dir: Path, record: dict) -> Tuple[int, str]:
     _unlink_best_effort(_record_path_for(app_dir))
-    temp_copy = pc._contained_temp_copy(record)
+    temp_copy = pc._contained_temp_copy(record, app_dir)
     if temp_copy is not None:
         _unlink_best_effort(temp_copy)
     _log(f"updated; previous version kept at "
@@ -786,7 +801,7 @@ def _update_under_lock(app_dir: Path) -> Tuple[int, str]:
 def _apply_update(app_dir: Path, record: dict, record_path: Path,
                   staging: Path, backup: Path) -> Tuple[int, str]:
     """The staged apply itself, under a visible ownership marker."""
-    _sweep_stale_updater_copy(record)
+    _sweep_stale_updater_copy(record, app_dir)
     with _verify_zip(record) as zf:
         _verify_space(app_dir, zf)
         _stage_new_tree(staging, record, app_dir, zf)
@@ -831,6 +846,10 @@ def _apply_update(app_dir: Path, record: dict, record_path: Path,
                                  f"({post_failure})")
         _write_record(record_path, record, "failed")
         return code, reason
+
+    # The staged tree is proven and live: drop the staging sentinel so the
+    # published app folder carries no updater bookkeeping.
+    _unlink_best_effort(app_dir / pc.STAGING_MARKER_NAME)
 
     token = pc.new_update_token()
     proc, launch_failure = _launch(app_dir, token)
@@ -904,7 +923,7 @@ def run(argv: Optional[List[str]] = None) -> int:
         _log(f"UNEXPECTED ERROR:\n{traceback_text}")
         code, reason = REFUSED_EXIT, ("unexpected updater error - nothing "
                                       "may have been changed; see "
-                                      f"%TEMP%\\{_UPDATER_LOG_NAME}")
+                                      f"{_log_path()}")
 
     if code == UPDATED_EXIT:
         _log("outcome: updated")

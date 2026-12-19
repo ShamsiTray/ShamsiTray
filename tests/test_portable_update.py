@@ -188,6 +188,28 @@ def test_leftover_backup_refuses_before_staging(tree, monkeypatch):
     assert not temp_copy.exists()
 
 
+def test_unowned_staging_folder_refuses_before_staging(tree, monkeypatch):
+    """A folder occupying the derived .new path that the updater did not
+    create is left untouched: the app-side preflight refuses before quitting
+    instead of letting the updater claim or delete it."""
+    app_dir, zip_path, temp_copy = tree
+    staging = app_dir.parent / f"{app_dir.name}{pc.STAGING_SUFFIX}"
+    staging.mkdir()
+    (staging / "someone-elses.txt").write_text("keep", encoding="utf-8")
+    monkeypatch.setattr(portable_update, "_launch",
+                        lambda argv: pytest.fail("must not launch"))
+
+    with pytest.raises(portable_update.PortableApplyError,
+                       match="staging"):
+        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1",
+                                         pc.sha256_file(zip_path))
+
+    assert (staging / "someone-elses.txt").read_text(encoding="utf-8") == "keep"
+    assert not (app_dir / pc.PORTABLE_DATA_DIR_NAME
+                / pc.PENDING_UPDATE_FILE).exists()
+    assert not temp_copy.exists()
+
+
 def test_interrupted_backup_refusal_names_the_manual_restore(tree, monkeypatch):
     """When the user's store only lives inside the .old backup, the refusal
     carries the same manual-restore path the updater's preflight words."""

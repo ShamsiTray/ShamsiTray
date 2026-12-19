@@ -34,18 +34,13 @@ import portable_common as pc
 
 logger = logging.getLogger(__name__)
 
-# ONE deterministic temp name per app folder (a fresh random name per attempt
-# would orphan a copy the previous attempt crashed over - nothing sweeps by
-# pattern, the updater's age-guarded sweep only ever looks at the record's own
-# path). Keying it by the folder's identity keeps separate portable copies
-# sharing the temp dir from colliding.
-TEMP_COPY_STEM = "ShamsiTrayPendingUpdater"
-
-
+# The temp copy's one deterministic per-folder name lives in portable_common
+# (`updater_copy_path`), so the stager, the boot heal and the standalone
+# updater agree on which file a record may name.
 def temp_copy_path(app_dir) -> Path:
     """The one deterministic updater copy staged for `app_dir`."""
-    return (pc.shared_temp_dir()
-            / f"{TEMP_COPY_STEM}-{pc.app_identity_digest(app_dir)}.exe")
+    return pc.updater_copy_path(app_dir)
+
 
 # The updater must outlive the quitting app and must not hold this process's
 # console (a windowed tray app has none) or its process group - detachment is

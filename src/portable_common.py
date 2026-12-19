@@ -59,12 +59,23 @@ PENDING_UPDATE_FILE = "pending_update.json"
 STAGING_SUFFIX = ".new"
 BACKUP_SUFFIX = ".old"
 
+# Sentinel written into the staging sibling the moment the updater creates it.
+# A folder already sitting at the derived staging name is only cleared when it
+# carries this marker (i.e. a leftover from an earlier interrupted run);
+# anything else there is refused and left untouched.
+STAGING_MARKER_NAME = ".shamsitray-staging"
+
 
 def update_scratch_dirs(app_dir) -> Tuple[Path, Path]:
     """(staging, backup) siblings of `app_dir` the swap renames through."""
     app_dir = Path(app_dir)
     return (app_dir.parent / f"{app_dir.name}{STAGING_SUFFIX}",
             app_dir.parent / f"{app_dir.name}{BACKUP_SUFFIX}")
+
+
+def staging_dir_is_owned(staging) -> bool:
+    """Whether `staging` was created by this updater (carries its sentinel)."""
+    return (Path(staging) / STAGING_MARKER_NAME).is_file()
 
 
 class UpdateTreeError(RuntimeError):
@@ -87,7 +98,11 @@ def check_update_tree(app_dir) -> None:
             "is not marked as portable, so the update refuses to touch it")
     if not (app_dir / APP_EXE_NAME).is_file():
         raise UpdateTreeError(f"the app executable ({APP_EXE_NAME}) is missing")
-    _, backup = update_scratch_dirs(app_dir)
+    staging, backup = update_scratch_dirs(app_dir)
+    if staging.exists() and not staging_dir_is_owned(staging):
+        raise UpdateTreeError(
+            f"an unrelated folder already occupies the update staging path "
+            f"{staging} - move it out of the way, then try the update again")
     if backup.exists():
         live_data = app_dir / PORTABLE_DATA_DIR_NAME
         backup_data = backup / PORTABLE_DATA_DIR_NAME
@@ -214,6 +229,21 @@ def updater_lock_path(app_dir) -> Path:
     return shared_temp_dir() / f"ShamsiTray-updater-{digest}.lock"
 
 
+# ONE deterministic staged-updater name per app folder. Keying it by the
+# folder's identity keeps separate portable copies sharing the temp dir from
+# overwriting each other's copy or letting a stale record delete another
+# copy's running image; the heal and the updater also require a record's
+# temp path to carry THIS copy's name, so a record cannot name arbitrary
+# files in the user's temp folder for deletion.
+TEMP_COPY_STEM = "ShamsiTrayPendingUpdater"
+
+
+def updater_copy_path(app_dir) -> Path:
+    """The one deterministic staged updater copy for `app_dir`."""
+    digest = app_identity_digest(app_dir)
+    return shared_temp_dir() / f"{TEMP_COPY_STEM}-{digest}.exe"
+
+
 @contextmanager
 def updater_run_lock(app_dir):
     """Serialize updater runs on one app folder before the ownership marker.
@@ -271,14 +301,40 @@ def _local_appdata_temp() -> Path:
     return Path(buf.value) / "Temp"
 
 
+def _fallback_temp_dir() -> Path:
+    """A deterministic per-user temp folder when the shell known folder is
+    unavailable.
+
+    Never the process TMP/TEMP/TMPDIR override: every launch for this user
+    must resolve one folder for the instance lock, updater lock, record
+    containment and readiness files, so a boot cannot look elsewhere and
+    mistake a live updater's signals for foreign ones. If the chosen folder
+    does not exist, the operation that needs it fails and refuses; it is
+    never silently moved to a per-launch directory.
+    """
+    if os.name != "nt":
+        return Path(tempfile.gettempdir())
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        return Path(local) / "Temp"
+    try:
+        home = Path.home()
+    except RuntimeError as e:
+        raise OSError(
+            f"could not determine the user profile for a temp folder: {e}"
+        ) from e
+    return home / "AppData" / "Local" / "Temp"
+
+
 def shared_temp_dir() -> Path:
     """The temp folder every process of this user resolves identically.
 
     Process TMP/TEMP/TMPDIR overrides are per-launch: a boot, the updater
     and a second copy could otherwise look in different folders for the same
     instance lock, updater lock, record-named copy or readiness file. The
-    LocalAppData known folder is the same for every process of the user; a
-    host where it cannot be resolved falls back to the process temp dir.
+    LocalAppData known folder is the same for every process of the user; when
+    it cannot be resolved or its Temp folder is absent, a deterministic
+    per-user fallback is used instead of the process temp dir.
     """
     try:
         known = _local_appdata_temp()
@@ -286,7 +342,7 @@ def shared_temp_dir() -> Path:
         known = None
     if known is not None and known.is_dir():
         return known
-    return Path(tempfile.gettempdir())
+    return _fallback_temp_dir()
 
 
 def _autostart_lock_dir() -> Path:
@@ -781,7 +837,8 @@ APPLY_DEAD_SAMPLES = 2
 _LIVE_RECORD_STATES = ("staged", "applying")
 
 
-def contained_temp_path(value: object) -> Optional[Path]:
+def contained_temp_path(value: object,
+                        app_dir: Optional[Path] = None) -> Optional[Path]:
     """`value` as a path inside the shared temp dir, or None.
 
     Both writers put the updater's temp copy there, so containment is the
@@ -793,6 +850,11 @@ def contained_temp_path(value: object) -> Optional[Path]:
     spelling (..\\RAYLAP~1\\..\\Temp), so one process's spelling is another's
     different spelling of the same dir and a string comparison would refuse a
     legitimate copy (a frozen E2E observed exactly that).
+
+    With `app_dir`, the file must also carry THIS copy's deterministic
+    updater name (`updater_copy_path`): a record from another copy or one
+    edited on the portable drive can then never select an arbitrary file in
+    the user's temp folder for probing or deletion.
     """
     if not (isinstance(value, str) and value.strip()):
         return None
@@ -804,21 +866,26 @@ def contained_temp_path(value: object) -> Optional[Path]:
         return None
     if not resolved.is_relative_to(temp_root):
         return None
+    if app_dir is not None:
+        expected = updater_copy_path(app_dir).name.casefold()
+        if resolved.name.casefold() != expected:
+            return None
     return candidate
 
 
-def _contained_temp_copy(record: object) -> Optional[Path]:
-    """The record's temp updater copy, only when it sits inside the
-    machine's temp dir and exists.
+def _contained_temp_copy(record: object, app_dir: Path) -> Optional[Path]:
+    """The record's temp updater copy for `app_dir`, only when it sits inside
+    the machine's temp dir under this copy's expected name and exists.
     """
     temp_path = contained_temp_path(
-        record.get("updater_temp_path") if isinstance(record, dict) else None)
+        record.get("updater_temp_path") if isinstance(record, dict) else None,
+        app_dir)
     if temp_path is None or not temp_path.is_file():
         return None
     return temp_path
 
 
-def _live_offer(record_path: Path) -> Optional[dict]:
+def _live_offer(record_path: Path, app_dir: Path) -> Optional[dict]:
     """The pending record while an updater may still be acting on it.
 
     Live means the state says the updater owns it AND the temp copy it
@@ -833,7 +900,7 @@ def _live_offer(record_path: Path) -> Optional[dict]:
         return None
     if record.get("state") not in _LIVE_RECORD_STATES:
         return None
-    if _contained_temp_copy(record) is None:
+    if _contained_temp_copy(record, app_dir) is None:
         return None
     return record
 
@@ -872,7 +939,7 @@ def _read_update_owner(app_dir: Path) -> Optional[dict]:
         return None
     if owner.get("protocol") != UPDATER_PROTOCOL_VERSION:
         return None
-    if contained_temp_path(owner.get("updater_temp_path")) is None:
+    if contained_temp_path(owner.get("updater_temp_path"), app_dir) is None:
         return None
     return owner
 
@@ -881,15 +948,15 @@ def live_update_owner(app_dir) -> bool:
     """True when the ownership marker names a temp copy that is still alive.
 
     A missing marker, an unreadable or foreign-protocol one, a copy outside
-    the machine's tempdir, or a copy that opens for write all read as not
-    live. The probe creates and removes nothing: stale-marker cleanup belongs
-    to the post-lock heal.
+    the machine's tempdir or under another name, or a copy that opens for
+    write all read as not live. The probe creates and removes nothing:
+    stale-marker cleanup belongs to the post-lock heal.
     """
     app_dir = Path(app_dir)
     owner = _read_update_owner(app_dir)
     if owner is None:
         return False
-    copy = _contained_temp_copy(owner)
+    copy = _contained_temp_copy(owner, app_dir)
     return copy is not None and _updater_process_alive(copy)
 
 
@@ -935,15 +1002,15 @@ def _poll_update_state(app_dir: Path, record_path: Path) -> Tuple[str, Optional[
     settle hold instead of treating that as settled instantly. ``inactive``
     means neither signal exists.
     """
-    record = _live_offer(record_path)
+    record = _live_offer(record_path, app_dir)
     if record is not None:
-        copy = _contained_temp_copy(record)
+        copy = _contained_temp_copy(record, app_dir)
         if copy is not None:
             return "live", copy, str(record.get("state") or "")
         return "endgame", None, str(record.get("state") or "")
     owner = _read_update_owner(app_dir)
     if owner is not None:
-        copy = _contained_temp_copy(owner)
+        copy = _contained_temp_copy(owner, app_dir)
         if copy is not None:
             return "live", copy, "owner"
         return "endgame", None, "owner"
@@ -1094,7 +1161,7 @@ def _record_target_version(app_dir: Path,
     temporarily absent during the swap. A dead-state record cannot name a
     live update and is never trusted as a handoff target.
     """
-    source = _live_offer(record_path)
+    source = _live_offer(record_path, app_dir)
     if source is None:
         source = _read_update_owner(app_dir)
     if not isinstance(source, dict):
@@ -1226,7 +1293,7 @@ def _consume_pending_record(app_dir: Path) -> Tuple[bool, bool]:
     record_path = app_dir / PORTABLE_DATA_DIR_NAME / PENDING_UPDATE_FILE
     if not record_path.is_file():
         return False, False
-    temp_cleared = _clear_recorded_temp(record_path)
+    temp_cleared = _clear_recorded_temp(record_path, app_dir)
     try:
         record_path.unlink()
         return True, temp_cleared
@@ -1234,14 +1301,14 @@ def _consume_pending_record(app_dir: Path) -> Tuple[bool, bool]:
         return False, temp_cleared
 
 
-def _clear_recorded_temp(record_path: Path) -> bool:
+def _clear_recorded_temp(record_path: Path, app_dir: Path) -> bool:
     try:
         record = json.loads(record_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         # An unreadable record is consumed all the same; without a name the
         # temp copy waits for the updater's own day-old sweep.
         return False
-    temp_path = _contained_temp_copy(record)
+    temp_path = _contained_temp_copy(record, app_dir)
     if temp_path is None:
         return False
     try:
