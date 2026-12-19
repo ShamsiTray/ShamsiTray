@@ -23,7 +23,8 @@ from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath
 from PySide6.QtWidgets import QApplication, QWidget
 
 from config import APP_CONFIG
-from utils.ui_helpers import FramelessDragMixin, HoverDriverMixin
+from utils.ui_helpers import (FramelessDragMixin, HoverDriverMixin,
+                              win32_covered_by_foreign)
 
 
 class BaseFramelessWindow(HoverDriverMixin, FramelessDragMixin, QWidget):
@@ -144,6 +145,48 @@ class BaseFramelessWindow(HoverDriverMixin, FramelessDragMixin, QWidget):
         """Whether this window is currently an unpinned popup."""
         return self.CLOSE_ON_OUTSIDE_CLICK_WHEN_UNPINNED and not self._always_on_top
 
+    def is_covered_by_another_program(self) -> bool:
+        """Whether another program's window sits above this one and over it.
+
+        The tray click reads this to tell "the user asked me to close" from
+        "the popup is behind something and the user is looking for it". Off
+        Windows there is nothing to measure and the answer is False."""
+        if not self.isVisible():
+            return False
+        return win32_covered_by_foreign(int(self.winId()))
+
+    def bring_to_front(self) -> None:
+        """Raise this window over whatever covers it, without touching geometry."""
+        self.raise_()
+        self.activateWindow()
+
+    def has_open_sub_window(self) -> bool:
+        """Whether a sub-window of this popup is open and must outlive focus loss.
+
+        A flyout that hosts its own editing surfaces (the calendar's event
+        editor, go-to-date window and confirm cards) must not dismiss itself
+        when focus moves away: closing the window would take the user's
+        unfinished input with it. While this answers True, ``changeEvent``
+        ignores the activation change a click elsewhere produces, and normal
+        click-away behavior returns once the sub-window is gone.
+        """
+        return False
+
+    def _restore_popup_activation(self) -> None:
+        """Take activation back once a popup's sub-window is done with it.
+
+        While a sub-window was open, an outside click was deliberately ignored
+        (``has_open_sub_window``), which can leave an unpinned popup visible and
+        inactive - the state no later click can dismiss, because the activation
+        change it needs has already been delivered. Re-activating the popup
+        when its sub-window closes is what puts the next click-away back in
+        charge.
+        """
+        if (self._dismisses_when_unpinned() and self.isVisible()
+                and not self.isActiveWindow()):
+            self.raise_()
+            self.activateWindow()
+
     @staticmethod
     def _is_owned_by(widget, owner) -> bool:
         """True when ``owner`` is ``widget`` or anywhere in its parent chain.
@@ -166,8 +209,12 @@ class BaseFramelessWindow(HoverDriverMixin, FramelessDragMixin, QWidget):
                 and not self.isActiveWindow()):
             # A dialog this window opened takes activation as well; only a
             # genuinely foreign window - or nothing at all - dismisses the popup.
+            # A sub-window still open is unfinished work, not a dismissal: the
+            # popup waits for it (``has_open_sub_window``).
             active = QApplication.activeWindow()
             if active is None or not self._is_owned_by(active, self):
+                if self.has_open_sub_window():
+                    return
                 self._record_outside_dismissal()
 
     def _record_outside_dismissal(self) -> None:

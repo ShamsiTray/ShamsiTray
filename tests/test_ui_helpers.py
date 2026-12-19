@@ -4,6 +4,7 @@ the shared stylesheet builders."""
 import pytest
 from PySide6.QtCore import QPoint, QPointF, QRect, Qt
 from PySide6.QtGui import QColor, QFont, QFontInfo, QFontMetrics, QPainter, QPixmap
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox,
                              QWidget)
 
@@ -13,22 +14,25 @@ from tests.qt_mousing import press, release
 from utils.asset_loader import load_fonts
 from utils.date_utils import to_persian_digits
 from utils.ui_helpers import (COPIED_WASH_ALPHA, ERROR_RED_DARK,
-                              ERROR_RED_MIN_CONTRAST, MENU_EDGE_MARGIN,
-                              TRAY_GLYPH_TO_ICON_RATIO,
-                              DigitsFirstCombo, FramelessDragMixin,
+                              ERROR_RED_MIN_CONTRAST, KEYBOARD_FOCUS_PROPERTY,
+                              MENU_EDGE_MARGIN, TRAY_GLYPH_TO_ICON_RATIO,
+                              DigitsFirstCombo, FittingCombo,
+                              FramelessDragMixin, KeyboardFocusRingMixin,
                               ReservedRailScrollArea, _error_floor_walk,
                               accent_button_stylesheet, center_combo_items,
                               center_on_screen, clamp_popup_to_work_area,
                               combo_stylesheet, contrast_ratio,
                               copied_pill_ground, create_tray_pixmap,
                               danger_button_stylesheet, error_color,
-                              error_line_edit_stylesheet, fit_combo_width,
+                              error_line_edit_stylesheet,
+                              ensure_popup_fits, fit_combo_width,
                               ghost_button_stylesheet, hover_border_color,
-                              line_edit_stylesheet, mix_colors,
-                              nudge_popup_inside_work_area,
+                              keyboard_focus_ring_css, line_edit_stylesheet,
+                              mix_colors, nudge_popup_inside_work_area,
                               on_accent_text_color, paint_rounded_card,
-                              palette_on_accent_text, rgba_string,
-                              scrollbar_stylesheet, set_popup_pixel_scroll,
+                              palette_on_accent_text, plain_menu_stylesheet,
+                              rgba_string, scrollbar_stylesheet,
+                              set_popup_pixel_scroll,
                               window_title_button_stylesheets)
 
 
@@ -396,6 +400,50 @@ def test_fit_combo_width_empty_combo_untouched():
     assert combo.minimumWidth() == 0  # default untouched
 
 
+def test_ensure_popup_fits_widens_view_past_widest_row():
+    """The show-time fit raises the popup view's minimum to at least the
+    widest item's measured hint, so the viewport can never clip a row - the
+    guarantee the static fit_combo_width cannot make on a wider raster."""
+    combo = QComboBox()
+    combo.addItems(["a", "b", "کلمه‌ی-بلند-برای-سنجش"])
+    content = combo.view().sizeHintForColumn(0)
+    assert content > 0
+    assert combo.view().minimumWidth() < content
+    ensure_popup_fits(combo)
+    assert combo.view().minimumWidth() >= content
+
+
+def test_ensure_popup_fits_never_narrows_or_churns():
+    combo = QComboBox()
+    combo.addItems(["x", "y"])
+    ensure_popup_fits(combo)
+    first = combo.view().minimumWidth()
+    ensure_popup_fits(combo)
+    assert combo.view().minimumWidth() == first
+
+
+def test_ensure_popup_fits_empty_combo_is_noop():
+    combo = QComboBox()
+    ensure_popup_fits(combo)
+    assert combo.view().minimumWidth() == 0  # no items, no measurement
+
+
+def test_fitting_combo_runs_the_fit_at_show():
+    combo = FittingCombo()
+    combo.addItem("۳۰ روز قبل")
+    combo.showPopup()
+    assert combo.view().minimumWidth() > 0
+    combo.hidePopup()
+
+
+def test_digits_first_combo_fits_its_popup_at_show():
+    combo = DigitsFirstCombo()
+    combo.addItem("۰۶ - شهریور")
+    combo.showPopup()
+    assert combo.view().minimumWidth() > 0
+    combo.hidePopup()
+
+
 # --- stylesheet builders ----------------------------------------------------------
 
 def test_accent_button_stylesheet_states(palette):
@@ -407,6 +455,103 @@ def test_accent_button_stylesheet_states(palette):
     assert "QPushButton:disabled" in style
     assert "font-size: 16px" in style
     assert APP_CONFIG.FONT_FAMILY in style
+
+
+# --- the keyboard-only focus ring ---------------------------------------------------
+
+def test_keyboard_focus_ring_css_gates_the_focus_clause(palette):
+    """The ring clause matches only when the widget's focus-reason property
+    says keyboard, and swaps a 1px base border's color (no geometry)."""
+    css = keyboard_focus_ring_css("QLineEdit", palette)
+    assert css == (f'QLineEdit[{KEYBOARD_FOCUS_PROPERTY}="true"]:focus '
+                   f'{{ border-color: {palette["ACCENT_COLOR"]}; }}')
+
+
+def test_keyboard_focus_ring_mixin_verdict(qtbot):
+    """Only Tab, Backtab and shortcut reasons arm the ring; a mouse click,
+    a window activation and a programmatic ``setFocus()`` do not. The
+    verdict is mirrored into the dynamic property the QSS clauses read."""
+    from PySide6.QtWidgets import QPushButton
+
+    class RingButton(KeyboardFocusRingMixin, QPushButton):
+        pass
+
+    button = RingButton("x")
+    qtbot.addWidget(button)
+    button.show()
+    QApplication.processEvents()
+    button.clearFocus()
+    QApplication.processEvents()
+    assert button._keyboard_focused is False
+    for reason, expected in ((Qt.FocusReason.TabFocusReason, True),
+                             (Qt.FocusReason.BacktabFocusReason, True),
+                             (Qt.FocusReason.ShortcutFocusReason, True),
+                             (Qt.FocusReason.MouseFocusReason, False),
+                             (Qt.FocusReason.OtherFocusReason, False),
+                             (Qt.FocusReason.ActiveWindowFocusReason, False)):
+        button.clearFocus()
+        QApplication.processEvents()
+        button.setFocus(reason)
+        QApplication.processEvents()
+        assert button._keyboard_focused is expected, reason
+        assert bool(button.property(KEYBOARD_FOCUS_PROPERTY)) is expected
+
+
+def test_a_mouse_press_clears_the_keyboard_ring(qtbot):
+    """S3: the ring is decided by how focus arrived, but a press that lands
+    on a control which ALREADY holds keyboard focus never re-enters
+    ``focusInEvent`` - the stale verdict kept the accent border painted over
+    a control the pointer is now driving. A real Tab press arms the ring and
+    a real click on the same control clears it."""
+    from PySide6.QtWidgets import QPushButton
+
+    class RingButton(KeyboardFocusRingMixin, QPushButton):
+        pass
+
+    host = QWidget()
+    qtbot.addWidget(host)
+    first = RingButton("a", host)
+    second = RingButton("b", host)
+    first.setGeometry(0, 0, 50, 30)
+    second.setGeometry(60, 0, 50, 30)
+    for button in (first, second):
+        button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+    host.resize(120, 40)
+    host.show()
+    QApplication.processEvents()
+    first.setFocus(Qt.FocusReason.OtherFocusReason)
+    QApplication.processEvents()
+    # The real Tab walk arms the ring on the second button.
+    QTest.keyClick(first, Qt.Key.Key_Tab)
+    QApplication.processEvents()
+    assert second.hasFocus()
+    assert second._keyboard_focused is True
+    assert bool(second.property(KEYBOARD_FOCUS_PROPERTY)) is True
+    # The press that lands on the control already holding focus is the
+    # stale case: no focus-in runs, so the press itself must clear it.
+    QTest.mouseClick(second, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert second.hasFocus()
+    assert second._keyboard_focused is False
+    assert bool(second.property(KEYBOARD_FOCUS_PROPERTY)) is False
+
+
+def test_accent_button_stylesheet_carries_the_keyboard_only_ring(palette):
+    """C1 on the filled buttons: a transparent 1px base border (so the ring
+    never moves geometry) and a ``:focus`` clause gated on the keyboard
+    property - the ring rides the label's own polarity color on an accent
+    fill, where the accent itself is invisible."""
+    style = accent_button_stylesheet(palette)
+    assert "border: 1px solid transparent;" in style
+    assert 'QPushButton[keyboardFocused="true"]:focus' in style
+    ring_line = style.split("QPushButton[", 1)[1]
+    assert on_accent_text_color(palette["ACCENT_COLOR"]) in ring_line
+
+
+def test_danger_button_stylesheet_carries_the_keyboard_only_ring(palette):
+    style = danger_button_stylesheet(palette)
+    assert "border: 1px solid transparent;" in style
+    assert 'QPushButton[keyboardFocused="true"]:focus' in style
 
 
 def _accent_button_hover_rule(palette, accent: str) -> tuple:
@@ -971,3 +1116,27 @@ def test_hover_border_color_never_hands_back_the_idle_border():
     for key, pack in THEMES.items():
         hover = hover_border_color(pack)
         assert QColor(hover).name() != QColor(pack["CALENDAR_BORDER_COLOR"]).name(), key
+
+
+def test_plain_menu_stylesheet_emits_the_separator_clause_once(palette):
+    """The spacing rows are one clause whatever the flags: a caller passing
+    both (or either) gets the 11px no-paint separator exactly once - the
+    duplicated clause Qt kept re-parsing was the second silent copy."""
+    for dividers, items in ((False, False), (True, False), (False, True),
+                            (True, True)):
+        sheet = plain_menu_stylesheet(palette, dividers=dividers, items=items)
+        expected = 1 if (dividers or items) else 0
+        assert sheet.count("QMenu::separator") == expected, (dividers, items)
+
+
+def test_plain_menu_stylesheet_braces_balance(palette):
+    """The items=True sheet is the one Qt refused to parse: a plain (non-f)
+    fragment closed its selector with ``}}``, so the sheet carried a stray
+    top-level brace. Balanced braces are the parse precondition, and the
+    item rule must end on exactly one closing brace."""
+    for dividers, items in ((False, False), (True, False), (False, True),
+                            (True, True)):
+        sheet = plain_menu_stylesheet(palette, dividers=dividers, items=items)
+        assert sheet.count("{") == sheet.count("}"), (dividers, items)
+        assert "}}" not in sheet, (dividers, items)
+

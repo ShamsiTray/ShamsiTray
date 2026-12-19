@@ -2,8 +2,9 @@
 custom tooltip lifecycle and the add/remove-event context menu."""
 import jdatetime
 import pytest
-from PySide6.QtCore import QPoint, QRect, Qt
-from PySide6.QtGui import QAction, QColor, QContextMenuEvent, QCursor, QFontMetrics, QImage, QPainter
+from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt
+from PySide6.QtGui import (QAction, QColor, QContextMenuEvent, QCursor, QFont, QFontMetrics,
+                           QImage, QPainter, QPixmap)
 from PySide6.QtWidgets import QApplication, QMenu, QWidget, QWidgetAction
 
 from config import APP_CONFIG
@@ -836,6 +837,180 @@ def test_the_copied_row_wipes_the_selected_hover_wash_under_the_pill(qtbot, dark
     m._finish_copy()
 
 
+def _device_rect(rect: QRect, dpr: float) -> QRect:
+    """The same rect in the device pixels a render at `dpr` produces."""
+    return QRect(int(round(rect.left() * dpr)), int(round(rect.top() * dpr)),
+                 int(round(rect.width() * dpr)), int(round(rect.height() * dpr)))
+
+
+def _rendered(menu: QMenu, dpr: float) -> QImage:
+    """The popup's paint at a fractional device ratio.
+
+    The suite runs offscreen at 1.0; a device-ratio-stamped pixmap asks what
+    125% / 150% Windows shows (the same trick the clock-cell tests use)."""
+    pixmap = QPixmap(int(round(menu.width() * dpr)),
+                     int(round(menu.height() * dpr)))
+    pixmap.setDevicePixelRatio(dpr)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    menu.render(painter, QPoint(0, 0))
+    painter.end()
+    return pixmap.toImage()
+
+
+def _rendered_menu(menu: QMenu, dpr: float) -> QImage:
+    menu.popup(QPoint(30, 30))
+    image = _rendered(menu, dpr)
+    menu.close()
+    return image
+
+
+def _caption_band(row: QRect, dpr: float) -> QRect:
+    """A row's middle band in device px, clear of the pill's rounded corners
+    (an inset rect still catches the menu background in all four of them)."""
+    half = int(round(10 * dpr))
+    inset = int(round(3 * dpr))
+    return QRect(row.left() + inset, row.center().y() - half,
+                 row.width() - 2 * inset, 2 * half)
+
+
+def _words_band(menu: QMenu, action: QAction, dpr: float) -> QRect:
+    geo = menu.actionGeometry(action)
+    words = action.text().partition(" ")[2]
+    words_width = QFontMetrics(menu.font()).horizontalAdvance(words)
+    left = QRectF(geo).center().x() - words_width / 2
+    band = _caption_band(_device_rect(geo, dpr), dpr)
+    band.setLeft(int((left - 1) * dpr))
+    return band
+
+
+def _painted_ink(text: str, font, dpr: float, size: QSize) -> QRect:
+    """The ink box of `text` centred by the app's own painter at `font`.
+
+    The reference render answers what a caption of this text, in this font, at
+    this device ratio looks like - so a row can be compared against the paint
+    it claims to be."""
+    image = QImage(int(round(size.width() * dpr)), int(round(size.height() * dpr)),
+                   QImage.Format.Format_ARGB32)
+    image.setDevicePixelRatio(dpr)
+    image.fill(QColor(255, 255, 255))
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setFont(font)
+    if text.startswith("✓"):
+        painter.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
+    painter.drawText(QRectF(0, 0, size.width(), size.height()),
+                     Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
+                     text)
+    painter.end()
+    box = _ink_bbox(image, QRect(0, 0, image.width() - 1, image.height() - 1),
+                    "#ffffff", tol=20)
+    assert box is not None
+    return box
+
+
+@pytest.mark.parametrize("theme", ["dark", "catppuccin_latte"])
+@pytest.mark.parametrize("dpr", [1.25, 1.5])
+def test_the_copied_row_centres_its_words_on_the_pill(qtbot, theme, dpr):
+    """The words, not the checkmark-and-words group, own the pill center."""
+    APP_CONFIG.set_theme(theme)
+    palette = APP_CONFIG.get_current_palette()
+    parent = QMenu()
+    qtbot.addWidget(parent)
+    menu = CopyDateMenu(parent)
+    menu.setStyleSheet(centered_menu_stylesheet(palette))
+    menu.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+    copied = menu.add_copy_action("تاریخ شمسی", "jalali")
+    menu.addSeparator()
+    menu.add_copy_action("هر دو", "both")
+    qtbot.addWidget(menu)
+
+    menu.show_copied_row(copied)
+    image = _rendered_menu(menu, dpr)
+    geo = menu.actionGeometry(copied)
+    row = _device_rect(geo, dpr)
+    pill = _device_rect(geo.adjusted(2, 2, -2, -2), dpr)
+    ground = QColor(copied_pill_ground(palette))
+
+    ink = _ink_bbox(image, _words_band(menu, copied, dpr), ground.name(), tol=12)
+    assert ink is not None, "no copied caption after the morph"
+    assert abs(ink.center().x() - row.center().x()) <= 2 * dpr, (
+        f"the copied caption is off the row's centre by "
+        f"{ink.center().x() - row.center().x():+.1f} device px: ink={ink} row={row}")
+    assert abs(ink.center().y() - row.center().y()) <= 2 * dpr, (
+        f"the copied caption is off the row's vertical centre by "
+        f"{ink.center().y() - row.center().y():+.1f} device px: ink={ink} row={row}")
+    assert pill.contains(ink), f"caption escaped the pill: ink={ink} pill={pill}"
+
+    mark_band = _caption_band(row, dpr)
+    mark_band.setRight(_words_band(menu, copied, dpr).left() - 1)
+    mark_ink = _ink_bbox(image, mark_band, ground.name(), tol=12)
+    assert mark_ink is not None
+    assert mark_ink.right() < ink.left()
+    assert pill.contains(mark_ink)
+
+    core, ratio = _extreme_pixel(image, ink, ground)
+    assert ratio >= 4.5, \
+        f"copied caption {core.name()} on {ground.name()} is under the floor"
+    menu._finish_copy()
+
+
+@pytest.mark.parametrize("theme", ["dark", "catppuccin_latte"])
+@pytest.mark.parametrize("dpr", [1.25, 1.5])
+def test_the_copied_row_paints_at_the_neighbours_font_size(qtbot, theme, dpr):
+    """F3: the copied caption measures like the untouched rows it sits between.
+
+    Every row of the menu is painted by one painter font, so the morphed row's
+    ink must reproduce that font's own reference box exactly as a neighbouring
+    row does - no second, smaller size on the confirmation row. The 12px probe
+    below proves the measurement can see a size change at all."""
+    APP_CONFIG.set_theme(theme)
+    palette = APP_CONFIG.get_current_palette()
+    parent = QMenu()
+    qtbot.addWidget(parent)
+    menu = CopyDateMenu(parent)
+    menu.setStyleSheet(centered_menu_stylesheet(palette))
+    menu.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+    copied = menu.add_copy_action("تاریخ شمسی", "jalali")
+    menu.addSeparator()
+    other = menu.add_copy_action("هر دو", "both")
+    qtbot.addWidget(menu)
+
+    menu.show_copied_row(copied)
+    image = _rendered_menu(menu, dpr)
+    font = menu.font()
+    ground = QColor(copied_pill_ground(palette))
+
+    def measured(action):
+        rect = _device_rect(menu.actionGeometry(action), dpr)
+        ground_name = (ground.name() if action is copied
+                       else palette["BACKGROUND_COLOR"])
+        band = _caption_band(rect, dpr)
+        if action is copied:
+            band = _words_band(menu, action, dpr)
+        return _ink_bbox(image, band, ground_name, tol=12)
+
+    words = copied.text().partition(" ")[2]
+    reference = _painted_ink(words, font, dpr, QSize(240, 40))
+    for action, box in ((copied, measured(copied)), (other, measured(other))):
+        assert box is not None, f"no caption on {action.text()!r}"
+        shape = _painted_ink(words if action is copied else action.text(),
+                             font, dpr, QSize(240, 40))
+        assert abs(box.width() - shape.width()) <= 2 * dpr, \
+            (f"{action.text()!r} is not painted at the menu font: ink "
+             f"{box.width()} vs its font's own {shape.width()} device px")
+        assert abs(box.height() - shape.height()) <= 2 * dpr, \
+            (f"{action.text()!r} is not painted at the menu font: ink "
+             f"{box.height()} vs its font's own {shape.height()} device px")
+
+    smaller = QFont(font)
+    smaller.setPixelSize(12)
+    scaled = _painted_ink(words, smaller, dpr, QSize(240, 40))
+    assert scaled.width() < reference.width() - 5 * dpr, \
+        "test setup: the probe cannot tell a 12px caption from the 14px one"
+    menu._finish_copy()
+
+
 def test_copied_row_ground_helper_wipes_then_insets_the_pill():
     """(Bug 1) The ground helper at painter level, with colors a stylesheet
     cannot be around: a loud hover tone already on the row must end wiped to
@@ -999,6 +1174,23 @@ def _lightest_pixel(image: QImage, rect: QRect) -> QColor:
             if s > best_sum:
                 best_sum, best = s, c
     return best
+
+
+def _extreme_pixel(image: QImage, rect: QRect, ground: QColor) -> tuple[QColor, float]:
+    """The pixel in `rect` that contrasts most with `ground`, with its ratio.
+
+    A glyph's core is the darkest point on a light wash and the lightest on a
+    dark one, so one rule answers both themes where `_lightest_pixel` cannot."""
+    from utils.ui_helpers import contrast_ratio
+
+    best, best_ratio = ground, 0.0
+    for y in range(rect.top(), rect.bottom() + 1):
+        for x in range(rect.left(), rect.right() + 1):
+            c = image.pixelColor(x, y)
+            ratio = contrast_ratio(QColor(c), ground)
+            if ratio > best_ratio:
+                best_ratio, best = ratio, c
+    return best, best_ratio
 
 
 def _close(a: QColor, b: QColor, tol: int = 8) -> bool:

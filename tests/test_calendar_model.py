@@ -176,10 +176,11 @@ def test_today_cell_gets_border():
 def test_event_saved_signal_payload(qtbot):
     calendar = make_calendar()
     target = jdatetime.date(1404, 6, 15)
+    reminder = {"days_before": 2, "time": "09:30"}
     with qtbot.waitSignal(calendar.event_added, timeout=2000) as blocker:
         calendar.editing_date = target
-        calendar._handle_event_saved("یادداشت", "yearly", True)
-    assert blocker.args == [target, "یادداشت", "yearly", True]
+        calendar._handle_event_saved("یادداشت", "yearly", True, reminder)
+    assert blocker.args == [target, "یادداشت", "yearly", True, reminder]
     assert calendar.editing_date is None
     assert not calendar.event_input_widget.isVisible()
 

@@ -31,7 +31,7 @@ from PySide6.QtCore import (QEasingCurve, QPointF, QRectF, QSize, Qt,
                           QVariantAnimation, Signal)
 from PySide6.QtGui import (QColor, QFont, QFontMetrics, QPainter, QPainterPath,
                          QPen, QPixmap)
-from PySide6.QtWidgets import QPushButton, QSizePolicy, QWidget
+from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from config import APP_CONFIG
 from utils.logger import setup_logging
@@ -425,50 +425,6 @@ def draw_star(painter: QPainter, center: QPointF, outer_radius: float, *,
     painter.setPen(pen)
     painter.setBrush(QColor(FAVORITE_COLOR) if filled else Qt.BrushStyle.NoBrush)
     painter.drawPath(path)
-
-
-class FavoriteStarButton(QPushButton):
-    """A round favorite-toggle button: gold and solid while checked, an
-    outline otherwise. (The gallery currently favorites through the card
-    badges, so the window places none; it is kept ready for a star beside the
-    apply button or on a name caption.)
-
-    It is painted, not a font glyph, so it needs no icon font and renders the
-    same everywhere. ``set_checked`` moves the state without emitting
-    ``clicked`` - only the user's click should write a preference."""
-
-    SIZE = 34
-
-    def __init__(self, parent: Optional[QWidget] = None):
-        super().__init__(parent)
-        self.setFixedSize(self.SIZE, self.SIZE)
-        self.setCheckable(True)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setAccessibleName("افزودن به علاقه‌مندی‌ها")
-        self._off_color = QColor("#808080")
-        self._hover_color = QColor(128, 128, 128, 40)
-
-    def set_checked(self, checked: bool) -> None:
-        self.setChecked(checked)
-        self.update()
-
-    def set_colors(self, off_color: QColor, hover_color: QColor) -> None:
-        self._off_color = QColor(off_color)
-        self._hover_color = QColor(hover_color)
-        self.update()
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if self.underMouse():
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(self._hover_color)
-            painter.drawEllipse(QRectF(self.rect()).adjusted(1, 1, -1, -1))
-        draw_star(painter, QPointF(self.width() / 2, self.height() / 2 + 0.5),
-                  self.width() * 0.30, filled=self.isChecked(),
-                  outline=self._off_color)
-        painter.end()
 
 
 # --- controls ---------------------------------------------------------------------

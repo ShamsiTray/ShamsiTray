@@ -1,6 +1,6 @@
 """Tests for ui.widgets.overlay_blocker: the dim must actually paint."""
 from PySide6.QtCore import QPoint
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QApplication, QWidget
 
 from ui.widgets.overlay_blocker import OverlayBlocker
 
@@ -27,8 +27,15 @@ def test_present_darkens_the_covered_host(qtbot):
     qtbot.addWidget(host)
 
     host.show()
+    # The stylesheet reaches the backing store on polish, not on show: an
+    # unpainted host grabbed too early reads as the un-themed ground and the
+    # scrim comparison below has nothing to darken (order-sensitive flake).
+    host.ensurePolished()
+    QApplication.processEvents()
     hidden = host.grab().toImage()
     blocker.present()
+    blocker.ensurePolished()
+    QApplication.processEvents()
     shown = host.grab().toImage()
 
     assert blocker.isVisible()

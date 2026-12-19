@@ -16,7 +16,8 @@ from utils.date_utils import (from_persian_digits, persian_month_name,
 from utils.ui_helpers import (DigitsFirstCombo, YearRangeValidationMixin,
                               accent_button_stylesheet, combo_stylesheet,
                               danger_button_stylesheet, error_color,
-                              palette_on_accent_text, set_popup_pixel_scroll)
+                              fit_combo_width, palette_on_accent_text,
+                              set_popup_pixel_scroll)
 
 # The «NN - month» items mix digits with Persian text, which is bidi-ambiguous:
 # their visual order depends on the base direction of whatever paints them.
@@ -76,7 +77,7 @@ class GoToDateWindow(YearRangeValidationMixin, QWidget):
         main_layout.addWidget(self.month_combo)
 
         self.year_input = QLineEdit()
-        self.year_input.setPlaceholderText("سال (از ۱۲۰۰ تا ۱۶۰۰)")
+        self.year_input.setPlaceholderText(self._year_placeholder())
         regex = QRegularExpression("^[0-9۰-۹]{0,4}$")
         validator = QRegularExpressionValidator(regex)
         self.year_input.setValidator(validator)
@@ -100,7 +101,7 @@ class GoToDateWindow(YearRangeValidationMixin, QWidget):
         main_layout.addStretch(1)
 
         button_layout = QHBoxLayout()
-        self.confirm_button = QPushButton("تایید")
+        self.confirm_button = QPushButton("تأیید")
         self.cancel_button = QPushButton("لغو")
         button_layout.addWidget(self.confirm_button)
         button_layout.addWidget(self.cancel_button)
@@ -108,7 +109,7 @@ class GoToDateWindow(YearRangeValidationMixin, QWidget):
         self.confirm_button.clicked.connect(self._on_confirm)
         self.cancel_button.clicked.connect(self.close)
         # Enter goes through the BUTTON, not straight to _on_confirm: a disabled
-        # تایید button then swallows the key on an empty/invalid year exactly
+        # «تأیید» button then swallows the key on an empty/invalid year exactly
         # like a click would. _on_confirm keeps its own guard for other callers.
         self.year_input.returnPressed.connect(self.confirm_button.click)
         self.year_input.textChanged.connect(self._clear_error)
@@ -125,6 +126,18 @@ class GoToDateWindow(YearRangeValidationMixin, QWidget):
 
     def _year_bounds(self):
         return self.MIN_YEAR, self.MAX_YEAR
+
+    def _year_placeholder(self) -> str:
+        """The field's own compact range hint, derived from the bounds it
+        validates against.
+
+        Deliberately not the shared ``year_range_hint`` sentence: that one is
+        166px in Vazirmatn at 1.25 DPR while this field's text area is 158px,
+        so it renders elided there. The bare range fits.
+        """
+        low, high = self._year_bounds()
+        return (f"سال (از {to_persian_digits(str(low))}"
+                f" تا {to_persian_digits(str(high))})")
 
     def _year_hint_text(self) -> str:
         return year_range_hint(self.MIN_YEAR, self.MAX_YEAR)
@@ -158,7 +171,7 @@ class GoToDateWindow(YearRangeValidationMixin, QWidget):
         self.setFixedSize(200, max(self._initial_height, needed))
 
     def _update_confirm_state(self, *_args):
-        """Grey the تایید button in and out with the input's submittability.
+        """Grey the «تأیید» button in and out with the input's submittability.
 
         Driven by textChanged (plus one initial call), it covers every case the
         out-of-range flip cannot see: the empty and non-numeric states never
@@ -229,6 +242,10 @@ class GoToDateWindow(YearRangeValidationMixin, QWidget):
             zero_drop_down=False))
         self.month_combo.view().setStyleSheet(f"QListView {{ background-color: {palette['BACKGROUND_COLOR']}; color: {palette['TEXT_COLOR']}; border: 1px solid {palette['MENU_BORDER_COLOR']}; selection-background-color: {palette['ACCENT_COLOR']}; selection-color: {palette_on_accent_text(palette)}; }}")
         set_popup_pixel_scroll(self.month_combo)
+        # The QSS font lands after Qt's sizeHint, so enforce a measured width
+        # or the closed combo elides its caption. Items exist before this
+        # runs (the fill is _setup_ui, this is its caller's next step).
+        fit_combo_width(self.month_combo)
 
         self._apply_year_style()
 
@@ -236,7 +253,7 @@ class GoToDateWindow(YearRangeValidationMixin, QWidget):
         self.cancel_button.setStyleSheet(danger_button_stylesheet(palette))
 
     def _on_confirm(self):
-        """Accept the displayed month/year (تایید click, or Enter via it).
+        """Accept the displayed month/year («تأیید» click, or Enter via it).
 
         Enter is wired to ``confirm_button.click`` so a disabled button swallows
         the key; this guard is the second layer - ANY path into here (a direct

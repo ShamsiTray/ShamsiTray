@@ -49,6 +49,14 @@ def test_month_items_are_digits_first_prefixed(popup):
     assert "اسفند" in last
 
 
+def test_month_combo_fitted_after_fill(popup):
+    """The items exist before update_styles runs (the fill is _setup_ui), so
+    the fit measures the real widest label: the combo carries a minimum, and
+    its popup can never open narrower than the content."""
+    assert popup.month_combo.minimumWidth() > 0
+    assert popup.month_combo.view().minimumWidth() == popup.month_combo.minimumWidth()
+
+
 def test_year_validator_allows_only_four_digits(popup):
     validator = popup.year_input.validator()
     state, _, _ = validator.validate("1404", 0)
@@ -205,7 +213,7 @@ def test_range_error_survives_each_keystroke_of_an_invalid_year(popup, qtbot):
 
 
 def test_enter_on_empty_year_submits_nothing(popup, qtbot):
-    """Enter is routed through the تایید button itself, and an empty year
+    """Enter is routed through the تأیید button itself, and an empty year
     keeps that button disabled: no submission, no confirm-time error text,
     and the card stays open."""
     received = []
@@ -236,7 +244,7 @@ def test_enter_respects_a_disabled_button_even_for_a_valid_year(popup, qtbot):
 
 
 def test_confirm_button_disabled_while_year_invalid(popup):
-    """The تایید button must be greyed out for an out-of-range year and come
+    """The تأیید button must be greyed out for an out-of-range year and come
     back the moment the year is valid again."""
     popup.year_input.setText("1999")
     assert popup._year_error is True
@@ -277,7 +285,7 @@ def test_invalid_year_return_pressed_does_not_emit(popup, qtbot):
     ("1404", True),     # comfortably inside
 ])
 def test_confirm_button_enabled_only_for_submittable_year(popup, year_text, expected_enabled):
-    """The تایید button derives from whether the CURRENT input is submittable:
+    """The تأیید button derives from whether the CURRENT input is submittable:
     empty / non-numeric / out of range all keep it greyed out; a year inside
     1200–1600 enables it. (Empty is distinct from out-of-range on purpose —
     the shared mixin must not flag an empty field with the red-border hint.)"""
@@ -288,7 +296,7 @@ def test_confirm_button_enabled_only_for_submittable_year(popup, year_text, expe
 def test_confirm_button_start_disabled_when_year_empty(popup):
     """The button state must derive from the actual input, not sit stale: an
     empty year field — the state before any valid year is present — keeps
-    تایید greyed out from the very first keystroke state."""
+    تأیید greyed out from the very first keystroke state."""
     popup.year_input.clear()
     assert not popup.confirm_button.isEnabled()
 

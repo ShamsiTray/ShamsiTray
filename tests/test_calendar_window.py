@@ -1,17 +1,24 @@
 """Tests for ui.windows.calendar_window: grid filling, navigation, day
 styling, the event editor overlay and the go-to-date popup."""
+import datetime
+
 import jdatetime
 import pytest
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QColor
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from config import APP_CONFIG, Config
-from ui.windows.calendar_window import DayStyle, PersianCalendarWidget
+from ui.windows import base_window as base_window_module
+from ui.windows import calendar_window as calendar_window_module
+from ui.windows.calendar_window import (EVENT_EDITOR_DRAFT_TTL_MS, DayStyle,
+                                        PersianCalendarWidget)
 from ui.widgets import confirm_dialog as confirm_dialog_module
 from ui.widgets.calendar_day_cell import ClickableLabel
 from ui.widgets.go_to_date import GoToDateWindow
 from utils.date_utils import to_persian_digits
+from utils.event_io import REMINDER_DAILY_FIELD, REMINDER_FIELD
 
 
 @pytest.fixture
@@ -257,6 +264,28 @@ def test_go_to_date_clamps_day(calendar):
     assert calendar.display_date.day == 30
 
 
+def test_go_to_date_with_a_day_selects_it(calendar):
+    """An explicit day also becomes the selection - the reminder jump's
+    path, so the calendar opens with the occurrence's day highlighted the
+    same way a click would leave it. An overlong day clamps to the
+    month's length."""
+    calendar.go_to_date(1404, 7, 18)
+    assert calendar.display_date == jdatetime.date(1404, 7, 18)
+    assert calendar.selected_date == jdatetime.date(1404, 7, 18)
+    calendar.go_to_date(1404, 7, 31)  # 30-day month
+    assert calendar.selected_date == jdatetime.date(1404, 7, 30)
+
+
+def test_go_to_date_without_a_day_keeps_the_selection(calendar):
+    """The go-to-date menu navigates only: the selection stays the user's
+    own click state, untouched by a bare month navigation."""
+    target = jdatetime.date(1404, 4, 20)
+    calendar._on_day_clicked(target)
+    calendar.go_to_date(1403, 5)
+    assert calendar.selected_date == target
+    assert calendar.display_date.year == 1403
+
+
 def test_go_to_date_invalid_input_is_swallowed(calendar):
     calendar.go_to_date("bogus", "data")  # must not raise
     assert calendar.overlay_blocker.isHidden()
@@ -475,10 +504,10 @@ def test_show_event_input_ignored_when_already_open(calendar, monkeypatch):
 
 def test_saved_event_emits_and_closes(calendar, qtbot):
     received = []
-    calendar.event_added.connect(lambda j, t, r, a: received.append((j, t, r, a)))
+    calendar.event_added.connect(lambda j, t, r, a, rem: received.append((j, t, r, a, rem)))
     calendar._show_event_input_widget(jdatetime.date(1404, 5, 10))
-    calendar._handle_event_saved("the text", "none", True)
-    assert received == [(jdatetime.date(1404, 5, 10), "the text", "none", True)]
+    calendar._handle_event_saved("the text", "none", True, None)
+    assert received == [(jdatetime.date(1404, 5, 10), "the text", "none", True, None)]
     assert not calendar.event_input_widget.isVisible()
     assert calendar.editing_date is None
     assert calendar.overlay_blocker.isHidden()
@@ -521,9 +550,9 @@ def test_specific_edit_saves_against_the_selected_key(calendar):
     keyed, generic = _capture_updates(calendar)
     calendar._show_event_input_for_specific(jdate, "0000-00-10", calendar.user_events["0000-00-10"])
 
-    calendar._handle_event_saved("Pay bills later", "monthly", False)
+    calendar._handle_event_saved("Pay bills later", "monthly", False, None)
 
-    assert keyed == [("0000-00-10", jdate, "Pay bills later", "monthly", False, "")]
+    assert keyed == [("0000-00-10", jdate, "Pay bills later", "monthly", False, "", None)]
     assert generic == []
     assert calendar._editing_event_key is None      # the key dies with the editor
 
@@ -538,9 +567,9 @@ def test_single_event_day_edits_that_event_by_key(calendar):
     calendar._show_event_input_for_specific(jdate, "1404-05-10", entry)
     assert calendar._editing_event_key == "1404-05-10"
 
-    calendar._handle_event_saved("Doctor", "monthly", False)
+    calendar._handle_event_saved("Doctor", "monthly", False, None)
 
-    assert keyed == [("1404-05-10", jdate, "Doctor", "monthly", False, "")]
+    assert keyed == [("1404-05-10", jdate, "Doctor", "monthly", False, "", None)]
     assert generic == []
 
 
@@ -552,10 +581,10 @@ def test_a_day_with_several_events_keeps_the_date_level_path(calendar):
     calendar._show_event_input_widget(jdate)
     assert calendar._editing_event_key is None
 
-    calendar._handle_event_saved("new", "none", False)
+    calendar._handle_event_saved("new", "none", False, None)
 
     assert keyed == []
-    assert generic == [(jdate, "new", "none", False)]
+    assert generic == [(jdate, "new", "none", False, None)]
 
 
 def test_new_event_still_saves_date_level(calendar):
@@ -564,10 +593,10 @@ def test_new_event_still_saves_date_level(calendar):
     keyed, generic = _capture_updates(calendar)
     calendar._show_event_input_widget(jdate)
 
-    calendar._handle_event_saved("brand new", "none", False)
+    calendar._handle_event_saved("brand new", "none", False, None)
 
     assert keyed == []
-    assert generic == [(jdate, "brand new", "none", False)]
+    assert generic == [(jdate, "brand new", "none", False, None)]
 
 
 def test_adding_to_a_recurring_date_emits_a_new_date_level_event(calendar):
@@ -579,10 +608,10 @@ def test_adding_to_a_recurring_date_emits_a_new_date_level_event(calendar):
     keyed, generic = _capture_updates(calendar)
     calendar._show_event_input_widget(jdate)
 
-    calendar._handle_event_saved("Doctor appointment", "none", False)
+    calendar._handle_event_saved("Doctor appointment", "none", False, None)
 
     assert keyed == []
-    assert generic == [(jdate, "Doctor appointment", "none", False)]
+    assert generic == [(jdate, "Doctor appointment", "none", False, None)]
 
 
 def test_edit_onto_an_occupied_key_asks_before_touching_the_store(calendar):
@@ -592,13 +621,13 @@ def test_edit_onto_an_occupied_key_asks_before_touching_the_store(calendar):
     keyed, generic = _capture_updates(calendar)
     calendar._show_event_input_for_specific(jdate, "1404-05-10", calendar.user_events["1404-05-10"])
 
-    calendar._handle_event_saved("Doctor", "monthly", False)
+    calendar._handle_event_saved("Doctor", "monthly", False, None)
 
     assert keyed == [] and generic == []
     assert calendar._merge_overlay.isVisible()
     assert calendar.overlay_blocker.isVisible()
     assert calendar._pending_merge == ("1404-05-10", jdate, "0000-00-10",
-                                       "Doctor", "monthly", False, "Doctor")
+                                       "Doctor", "monthly", False, "Doctor", None)
     assert not calendar.event_input_widget.isVisible()
 
 
@@ -618,23 +647,23 @@ def test_clamped_month_edit_asks_merge_for_the_occupied_clamped_anchor(calendar)
     calendar._show_event_input_for_specific(jdate, "1405-07-30",
                                             calendar.user_events["1405-07-30"])
 
-    calendar._handle_event_saved("One-time", "monthly", False)
+    calendar._handle_event_saved("One-time", "monthly", False, None)
 
     assert keyed == [] and generic == []
     assert calendar._merge_overlay.isVisible()
     assert calendar._pending_merge == ("1405-07-30", jdate, "0000-00-31",
-                                       "One-time", "monthly", False, "One-time")
+                                       "One-time", "monthly", False, "One-time", None)
 
 
 def test_confirmed_merge_saves_against_the_occupied_key(calendar):
     jdate = _two_events_on_one_date(calendar)
     keyed, _ = _capture_updates(calendar)
     calendar._show_event_input_for_specific(jdate, "1404-05-10", calendar.user_events["1404-05-10"])
-    calendar._handle_event_saved("Doctor", "monthly", False)
+    calendar._handle_event_saved("Doctor", "monthly", False, None)
 
     calendar._merge_overlay.confirm_button.click()
 
-    assert keyed == [("1404-05-10", jdate, "Doctor", "monthly", False, "0000-00-10")]
+    assert keyed == [("1404-05-10", jdate, "Doctor", "monthly", False, "0000-00-10", None)]
     assert not calendar._merge_overlay.isVisible()
     assert not calendar.overlay_blocker.isVisible()
     assert calendar._pending_merge is None
@@ -644,7 +673,7 @@ def test_cancelled_merge_changes_nothing(calendar):
     jdate = _two_events_on_one_date(calendar)
     keyed, generic = _capture_updates(calendar)
     calendar._show_event_input_for_specific(jdate, "1404-05-10", calendar.user_events["1404-05-10"])
-    calendar._handle_event_saved("Doctor", "monthly", False)
+    calendar._handle_event_saved("Doctor", "monthly", False, None)
 
     calendar._merge_overlay.cancel_button.click()
 
@@ -663,7 +692,7 @@ def test_merge_ask_previews_the_event_that_would_be_kept(calendar):
     jdate = _two_events_on_one_date(calendar)
     calendar._show_event_input_for_specific(jdate, "1404-05-10", calendar.user_events["1404-05-10"])
 
-    calendar._handle_event_saved("Doctor", "monthly", False)
+    calendar._handle_event_saved("Doctor", "monthly", False, None)
 
     overlay = calendar._merge_overlay
     assert overlay.message_label.text() == ("رویدادی با تکرار ماهانه از قبل روی این تاریخ "
@@ -680,9 +709,9 @@ def test_unchanged_recurrence_never_asks_even_with_another_event_on_the_date(cal
     keyed, _ = _capture_updates(calendar)
     calendar._show_event_input_for_specific(jdate, "0000-00-10", calendar.user_events["0000-00-10"])
 
-    calendar._handle_event_saved("Pay bills", "monthly", False)
+    calendar._handle_event_saved("Pay bills", "monthly", False, None)
 
-    assert keyed == [("0000-00-10", jdate, "Pay bills", "monthly", False, "")]
+    assert keyed == [("0000-00-10", jdate, "Pay bills", "monthly", False, "", None)]
     assert not calendar._merge_overlay.isVisible()
 
 
@@ -695,7 +724,7 @@ def test_merge_ask_is_dropped_when_the_source_entry_changed(calendar, monkeypatc
     keyed, generic = _capture_updates(calendar)
     calendar._show_event_input_for_specific(jdate, "1404-05-10",
                                             calendar.user_events["1404-05-10"])
-    calendar._handle_event_saved("Doctor", "monthly", False)
+    calendar._handle_event_saved("Doctor", "monthly", False, None)
     assert calendar._pending_merge is not None
 
     dialogs = []
@@ -721,7 +750,7 @@ def test_hiding_the_calendar_drops_a_pending_merge(calendar):
     jdate = _two_events_on_one_date(calendar)
     keyed, _ = _capture_updates(calendar)
     calendar._show_event_input_for_specific(jdate, "1404-05-10", calendar.user_events["1404-05-10"])
-    calendar._handle_event_saved("Doctor", "monthly", False)
+    calendar._handle_event_saved("Doctor", "monthly", False, None)
 
     calendar.hide()
     calendar._merge_overlay.confirm_button.click()
@@ -733,7 +762,7 @@ def test_merge_can_only_be_answered_once(calendar):
     jdate = _two_events_on_one_date(calendar)
     keyed, _ = _capture_updates(calendar)
     calendar._show_event_input_for_specific(jdate, "1404-05-10", calendar.user_events["1404-05-10"])
-    calendar._handle_event_saved("Doctor", "monthly", False)
+    calendar._handle_event_saved("Doctor", "monthly", False, None)
 
     calendar._merge_overlay.confirm_button.click()
     calendar._on_merge_choice(calendar._merge_overlay.confirm_button.text())
@@ -750,6 +779,190 @@ def test_edited_target_key_mirrors_the_store_rule(calendar):
     assert calendar._edited_target_key(jdate, "1404-05-10", "yearly") == "0000-05-10"
     # A new event has no key yet, so there is no target to reason about.
     assert calendar._edited_target_key(jdate, None, "monthly") is None
+
+
+# --- the reminder rides the calendar's flows -----------------------------------------
+
+def _prefilled_calendar(qtbot, provider):
+    widget = PersianCalendarWidget({}, {}, reminder_prefill=provider)
+    qtbot.addWidget(widget)
+    widget.show()
+    return widget
+
+
+def test_the_add_editor_inherits_the_pair_unticked(qtbot):
+    """E1: the remembered lead and clock are the Add's starting values, but
+    neither box opens ticked."""
+    calendar = _prefilled_calendar(qtbot, lambda: {"days_before": 1, "time": "09:00"})
+    # A live day: the prefill is the add flow's promise, and a past day would
+    # read as dead and suppress it (the editor's own tests pin that).
+    calendar._show_event_input_widget(jdatetime.date.today() + jdatetime.timedelta(days=10))
+    editor = calendar.event_input_widget
+    assert not editor.reminder_checkbox.isChecked()
+    assert not editor.daily_checkbox.isChecked()
+    assert editor.reminder() is None
+    qtbot.mouseClick(editor.reminder_checkbox, Qt.MouseButton.LeftButton)
+    assert editor.reminder() == {"days_before": 1, "time": "09:00"}
+
+
+def test_e1_sequence_one_edit_daily_then_cancel_then_add(qtbot):
+    """E1 sequence 1: an edit still shows the event's own daily reminder;
+    cancelling it and opening Add leaves both boxes unticked, with the pair
+    kept as the tick's starting values."""
+    daily = {"days_before": 2, "time": "09:30", REMINDER_DAILY_FIELD: True}
+    calendar = _prefilled_calendar(qtbot, lambda: daily)
+    jdate = jdatetime.date.today() + jdatetime.timedelta(days=10)
+    key = f"{jdate.year:04d}-{jdate.month:02d}-{jdate.day:02d}"
+    entry = {"text": "Daily thing", "recurrence": "none",
+             "remove_after_finish": False, REMINDER_FIELD: daily}
+    calendar.user_events = {key: entry}
+    calendar._show_event_input_for_specific(jdate, key, entry)
+    editor = calendar.event_input_widget
+    assert editor.reminder_checkbox.isChecked()
+    assert editor.daily_checkbox.isChecked()
+    assert editor.reminder() == daily
+    QTest.mouseClick(editor.cancel_button, Qt.MouseButton.LeftButton)
+    assert not calendar.event_input_widget.isVisible()
+    calendar._show_event_input_widget(jdate)
+    editor = calendar.event_input_widget
+    assert not editor.reminder_checkbox.isChecked()
+    assert not editor.daily_checkbox.isChecked()
+    assert editor.reminder() is None
+    assert editor.lead_picker.value() == 2
+    assert editor.time_field.time() == "09:30"
+    QTest.mouseClick(editor.reminder_checkbox, Qt.MouseButton.LeftButton)
+    assert editor.reminder() == {"days_before": 2, "time": "09:30"}
+    assert not editor.daily_checkbox.isChecked()
+
+
+def test_e1_sequence_two_saved_reminder_comes_back_unticked(qtbot):
+    """E1 sequence 2: add, tick, save, open Add again - the saved pair is
+    still the starting value, but the box comes back unticked."""
+    holder = {"pair": {"days_before": 2, "time": "09:30"}}
+    calendar = _prefilled_calendar(qtbot, lambda: holder["pair"])
+    calendar.event_added.connect(
+        lambda j, t, r, a, rem: holder.__setitem__("pair", rem))
+    jdate = jdatetime.date.today() + jdatetime.timedelta(days=10)
+    calendar._show_event_input_widget(jdate)
+    editor = calendar.event_input_widget
+    assert not editor.reminder_checkbox.isChecked()
+    QTest.mouseClick(editor.text_edit, Qt.MouseButton.LeftButton)
+    QTest.keyClicks(editor.text_edit, "Probe saved")
+    QApplication.processEvents()
+    QTest.mouseClick(editor.reminder_checkbox, Qt.MouseButton.LeftButton)
+    assert editor.reminder() == {"days_before": 2, "time": "09:30"}
+    QTest.mouseClick(editor.save_button, Qt.MouseButton.LeftButton)
+    assert holder["pair"] == {"days_before": 2, "time": "09:30"}
+    calendar._show_event_input_widget(jdate + jdatetime.timedelta(days=1))
+    editor = calendar.event_input_widget
+    assert not editor.reminder_checkbox.isChecked()
+    assert not editor.daily_checkbox.isChecked()
+    assert editor.reminder() is None
+    assert editor.lead_picker.value() == 2
+    assert editor.time_field.time() == "09:30"
+    QTest.mouseClick(editor.reminder_checkbox, Qt.MouseButton.LeftButton)
+    assert editor.reminder() == {"days_before": 2, "time": "09:30"}
+
+
+def test_e1_sequence_three_past_gate_then_live_date(qtbot):
+    """E1 sequence 3: a past Add disables the unticked box; the next Add on a
+    live day is enabled, still unticked, and ticks into the remembered pair."""
+    pair = {"days_before": 2, "time": "09:30"}
+    calendar = _prefilled_calendar(qtbot, lambda: pair)
+    today = jdatetime.date.today()
+    calendar._show_event_input_widget(today - jdatetime.timedelta(days=3))
+    editor = calendar.event_input_widget
+    assert not editor.reminder_checkbox.isChecked()
+    assert not editor.reminder_checkbox.isEnabled()
+    QTest.mouseClick(editor.cancel_button, Qt.MouseButton.LeftButton)
+    calendar._show_event_input_widget(today + jdatetime.timedelta(days=10))
+    editor = calendar.event_input_widget
+    assert editor.reminder_checkbox.isEnabled()
+    assert not editor.reminder_checkbox.isChecked()
+    assert editor.lead_picker.value() == 2
+    assert editor.time_field.time() == "09:30"
+    QTest.mouseClick(editor.reminder_checkbox, Qt.MouseButton.LeftButton)
+    assert editor.reminder() == pair
+
+
+def test_e1_sequence_four_subpage_daily_then_back_and_cancel(qtbot):
+    """E1 sequence 4: tick, open the sub-page, tick «هر روز», «بازگشت» (which
+    discards it), «لغو», then Add - both boxes unticked again."""
+    pair = {"days_before": 2, "time": "09:30"}
+    calendar = _prefilled_calendar(qtbot, lambda: pair)
+    jdate = jdatetime.date.today() + jdatetime.timedelta(days=10)
+    calendar._show_event_input_widget(jdate)
+    editor = calendar.event_input_widget
+    QTest.mouseClick(editor.reminder_checkbox, Qt.MouseButton.LeftButton)
+    QTest.mouseClick(editor._reminder_pill, Qt.MouseButton.LeftButton)
+    assert editor._reminder_stack.currentWidget() is editor._reminder_scroll
+    QTest.mouseClick(editor.lead_picker._chips[1], Qt.MouseButton.LeftButton)
+    QTest.mouseClick(editor.daily_checkbox, Qt.MouseButton.LeftButton)
+    assert editor.daily_checkbox.isChecked()
+    QTest.mouseClick(editor.cancel_button, Qt.MouseButton.LeftButton)  # «بازگشت»
+    assert editor._reminder_stack.currentWidget() is editor._reminder_home_page
+    assert not editor.daily_checkbox.isChecked()
+    assert editor.reminder() == pair
+    QTest.mouseClick(editor.cancel_button, Qt.MouseButton.LeftButton)  # «لغو»
+    assert not calendar.event_input_widget.isVisible()
+    calendar._show_event_input_widget(jdate)
+    editor = calendar.event_input_widget
+    assert not editor.reminder_checkbox.isChecked()
+    assert not editor.daily_checkbox.isChecked()
+    assert editor.lead_picker.value() == 2
+    assert editor.time_field.time() == "09:30"
+    QTest.mouseClick(editor.reminder_checkbox, Qt.MouseButton.LeftButton)
+    assert editor.reminder() == pair
+
+
+def test_the_add_flow_anchors_the_hint_to_the_clicked_day(qtbot):
+    """The picker is hidden in the calendar, so the hint measures the day the
+    editor was opened for."""
+    calendar = _prefilled_calendar(qtbot, lambda: {"days_before": 0, "time": "00:00"})
+    calendar._show_event_input_widget(jdatetime.date.today() + jdatetime.timedelta(days=10))
+    editor = calendar.event_input_widget
+    qtbot.mouseClick(editor.reminder_checkbox, Qt.MouseButton.LeftButton)
+    hint = editor.reminder_hint_label
+    assert not hint.isHidden()
+    # The clock joins «ساعت» with a no-break space: a wrapped hint never
+    # strands the time on its own line.
+    assert "ساعت\u00a0۰۰:۰۰" in hint.text()
+
+
+def test_an_edit_prefills_the_events_own_reminder(qtbot):
+    """An edit shows what the event carries - a provider answer must not
+    surprise one onto an event that never had a reminder. The event sits on
+    a live day: a past one-time is gated off by design (the editor's own
+    tests pin that)."""
+    calendar = _prefilled_calendar(qtbot, lambda: {"days_before": 7, "time": "06:00"})
+    jdate = jdatetime.date.today() + jdatetime.timedelta(days=10)
+    key = f"{jdate.year:04d}-{jdate.month:02d}-{jdate.day:02d}"
+    entry = {"text": "Doctor", "recurrence": "none", "remove_after_finish": False,
+             REMINDER_FIELD: {"days_before": 2, "time": "10:15"}}
+    calendar.user_events = {key: entry}
+    calendar._show_event_input_for_specific(jdate, key, entry)
+    assert calendar.event_input_widget.reminder() == {"days_before": 2, "time": "10:15"}
+
+
+def test_an_edit_of_a_reminderless_event_stays_unchecked(qtbot):
+    calendar = _prefilled_calendar(qtbot, lambda: {"days_before": 7, "time": "06:00"})
+    jdate = jdatetime.date(1404, 5, 10)
+    entry = {"text": "Doctor", "recurrence": "none", "remove_after_finish": False}
+    calendar.user_events = {"1404-05-10": entry}
+    calendar._show_event_input_for_specific(jdate, "1404-05-10", entry)
+    assert calendar.event_input_widget.reminder() is None
+
+
+def test_a_confirmed_merge_carries_the_edited_reminder(calendar):
+    jdate = _two_events_on_one_date(calendar)
+    keyed, _ = _capture_updates(calendar)
+    calendar._show_event_input_for_specific(jdate, "1404-05-10",
+                                            calendar.user_events["1404-05-10"])
+    reminder = {"days_before": 1, "time": "09:00"}
+    calendar._handle_event_saved("Doctor", "monthly", False, reminder)
+    calendar._merge_overlay.confirm_button.click()
+    assert keyed == [("1404-05-10", jdate, "Doctor", "monthly", False,
+                      "0000-00-10", reminder)]
 
 
 def test_remove_event_requires_confirmation(calendar):
@@ -1092,6 +1305,525 @@ def test_normalize_day_hover_clears_stale_flag(calendar):
 def test_calendar_opts_into_popup_dismissal():
     """Tray-triggered flyout, not a form: unpinned, an outside click closes it."""
     assert PersianCalendarWidget.CLOSE_ON_OUTSIDE_CLICK_WHEN_UNPINNED is True
+
+
+# --- a sub-window outlives an outside click (P8) ---------------------------------------
+
+
+def _outside_click(calendar, monkeypatch, active=None):
+    """Deliver the activation change a click into another application sends."""
+    class _App:
+        @staticmethod
+        def activeWindow():
+            return active
+
+    monkeypatch.setattr(base_window_module, "QApplication", _App)
+    monkeypatch.setattr(calendar, "isActiveWindow", lambda: False)
+    calendar.changeEvent(QEvent(QEvent.Type.ActivationChange))
+
+
+def _unpinned(calendar):
+    """The calendar as an unpinned flyout, shown after the unpin."""
+    calendar.set_always_on_top(False)
+    calendar.show()
+    return calendar
+
+
+def test_the_popup_reports_its_open_sub_windows(calendar):
+    """The editor, the go-to-date window and the confirm cards are the popup's
+    unfinished work - the only sub-windows that hold it open."""
+    assert calendar.has_open_sub_window() is False
+    calendar._show_event_input_widget(calendar.current_date)
+    assert calendar.has_open_sub_window() is True
+    calendar._handle_event_canceled()
+    assert calendar.has_open_sub_window() is False
+    calendar._open_go_to_date_window()
+    assert calendar.has_open_sub_window() is True
+    calendar.go_to_window.close()
+    QTest.qWait(20)
+    assert calendar.has_open_sub_window() is False
+    calendar._ask_to_remove(jdate=calendar.current_date)
+    assert calendar.has_open_sub_window() is True
+    calendar._remove_overlay.cancel_button.click()
+    assert calendar.has_open_sub_window() is False
+
+
+def test_an_open_editor_survives_an_outside_click(calendar, monkeypatch):
+    """P8: with always-on-top off, a click elsewhere used to close the calendar
+    and take the half-written event with it."""
+    _unpinned(calendar)
+    calendar._show_event_input_widget(calendar.current_date)
+    calendar.event_input_widget.text_edit.setPlainText("نوشته نشده")
+
+    _outside_click(calendar, monkeypatch)
+
+    assert calendar.isVisible()
+    assert calendar.event_input_widget.isVisible()
+    assert calendar.event_input_widget.text_edit.toPlainText() == "نوشته نشده"
+
+
+def test_the_next_outside_click_closes_it_once_the_editor_is_cancelled(
+        calendar, monkeypatch):
+    """The protection ends with the sub-window: cancelling the editor hands the
+    popup back to normal click-away behavior."""
+    _unpinned(calendar)
+    calendar._show_event_input_widget(calendar.current_date)
+    _outside_click(calendar, monkeypatch)
+    assert calendar.isVisible()
+
+    calendar._handle_event_canceled()
+    assert not calendar.event_input_widget.isVisible()
+
+    _outside_click(calendar, monkeypatch)
+    assert not calendar.isVisible()
+
+
+def test_the_next_outside_click_closes_it_once_the_event_is_saved(
+        calendar, monkeypatch):
+    """A save tears the editor down the same way a cancel does."""
+    saved = []
+    calendar.event_added.connect(lambda *args: saved.append(args))
+    _unpinned(calendar)
+    calendar._show_event_input_widget(calendar.current_date)
+    calendar.event_input_widget.text_edit.setPlainText("رویداد تازه")
+    _outside_click(calendar, monkeypatch)
+    assert calendar.isVisible()
+
+    calendar.event_input_widget.save_button.click()
+    assert saved and not calendar.event_input_widget.isVisible()
+
+    _outside_click(calendar, monkeypatch)
+    assert not calendar.isVisible()
+
+
+def test_the_go_to_date_window_survives_an_outside_click(calendar, monkeypatch):
+    """P8's second surface: the go-to-date window is the popup's own dialog, so
+    a click elsewhere must not close it (or the calendar under it)."""
+    _unpinned(calendar)
+    calendar._open_go_to_date_window()
+    assert calendar.go_to_window is not None
+    year_field = calendar.go_to_window.year_input
+    year_field.setText("1403")
+
+    _outside_click(calendar, monkeypatch)
+
+    assert calendar.isVisible()
+    assert calendar.go_to_window.isVisible()
+    assert year_field.text() == "1403"
+
+    calendar.go_to_window.close()
+    QTest.qWait(20)
+    _outside_click(calendar, monkeypatch)
+    assert not calendar.isVisible()
+
+
+def test_a_confirm_card_survives_an_outside_click(calendar, monkeypatch):
+    """P8's third surface: a delete confirmation waiting for an answer is not
+    an idle flyout - losing focus must not throw the question away."""
+    _unpinned(calendar)
+    calendar._ask_to_remove(jdate=calendar.current_date)
+    assert calendar._active_overlay is calendar._remove_overlay
+
+    _outside_click(calendar, monkeypatch)
+
+    assert calendar.isVisible()
+    assert calendar._active_overlay is calendar._remove_overlay
+    assert calendar._remove_overlay.isVisible()
+
+    calendar._remove_overlay.cancel_button.click()
+    _outside_click(calendar, monkeypatch)
+    assert not calendar.isVisible()
+
+
+def test_the_pinned_calendar_never_dismisses_on_focus_loss(calendar, monkeypatch):
+    """Pinned, the popup ignores an outside click with a sub-window or without
+    one - the fix must not change that."""
+    calendar.show()
+    assert calendar._always_on_top is True
+    calendar._show_event_input_widget(calendar.current_date)
+    _outside_click(calendar, monkeypatch)
+    assert calendar.isVisible()
+    calendar._handle_event_canceled()
+    _outside_click(calendar, monkeypatch)
+    assert calendar.isVisible()
+
+
+# --- the popup keeps its band while a sub-window is open (F1a) -------------------------
+
+
+def _band_seam(monkeypatch):
+    """Record the band moves the popup asks Win32 for."""
+    calls = []
+
+    def _move(hwnd, enabled):
+        calls.append((hwnd, enabled))
+        return True
+
+    monkeypatch.setattr(calendar_window_module, "win32_set_topmost", _move)
+    return calls
+
+
+def test_an_unpinned_popup_holds_the_band_while_its_editor_is_open(
+        calendar, monkeypatch):
+    """F1a: with always-on-top off the popup is a flyout, so another window
+    covered it and the user - thinking it had closed - clicked the tray and lost
+    the half-written event. An open sub-window keeps the popup in the band."""
+    calls = _band_seam(monkeypatch)
+    _unpinned(calendar)
+    calls.clear()
+
+    calendar._show_event_input_widget(calendar.current_date)
+    assert calendar.sub_window_topmost is True
+    assert calls == [(int(calendar.winId()), True)]
+
+    calendar._handle_event_canceled()
+    assert calendar.sub_window_topmost is False
+    assert calls[-1] == (int(calendar.winId()), False)
+    # The band is the popup's, never the user's setting.
+    assert calendar._always_on_top is False
+    assert not (calendar.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+
+
+def test_the_band_is_released_only_with_the_last_sub_window(calendar, monkeypatch):
+    """A second surface opening over the first must not re-ask, and closing it
+    must not hand the band away while the editor still needs it."""
+    calls = _band_seam(monkeypatch)
+    _unpinned(calendar)
+    calls.clear()
+
+    calendar._show_event_input_widget(calendar.current_date)
+    calendar._present_notice("فاصله تا امروز")
+    assert [enabled for _, enabled in calls] == [True]
+
+    calendar._dismiss_active_overlay()
+    assert calendar.sub_window_topmost is True
+    assert [enabled for _, enabled in calls] == [True]
+
+    calendar._handle_event_canceled()
+    assert [enabled for _, enabled in calls] == [True, False]
+
+
+def test_the_go_to_date_window_claims_and_releases_the_band(calendar, monkeypatch):
+    calls = _band_seam(monkeypatch)
+    _unpinned(calendar)
+    calls.clear()
+
+    calendar._open_go_to_date_window()
+    assert calendar.go_to_window is not None
+    assert calendar.sub_window_topmost is True
+
+    calendar.go_to_window.close()
+    QTest.qWait(20)
+    assert calendar.sub_window_topmost is False
+    assert [enabled for _, enabled in calls] == [True, False]
+
+
+def test_a_pinned_popup_never_asks_for_its_own_band(calendar, monkeypatch):
+    """Pinned, Qt's own flag is the band; the temporary claim must not fight it."""
+    calls = _band_seam(monkeypatch)
+    calendar.set_always_on_top(True)
+    calendar.show()
+    calls.clear()
+
+    calendar._show_event_input_widget(calendar.current_date)
+    calendar._present_notice("فاصله تا امروز")
+    assert calendar.sub_window_topmost is False
+    assert calls == []
+
+
+def test_pinning_drops_the_temporary_claim_without_taking_the_band_away(
+        calendar, monkeypatch):
+    """Turning the setting on while a sub-window is open leaves the band to
+    Qt's flag: no second move, and the claim is forgotten."""
+    calls = _band_seam(monkeypatch)
+    _unpinned(calendar)
+    calendar._show_event_input_widget(calendar.current_date)
+    calls.clear()
+
+    calendar.set_always_on_top(True)
+
+    assert calls == []
+    assert calendar.sub_window_topmost is False
+    assert calendar.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+    assert calendar.isVisible()
+
+
+def test_hiding_the_popup_takes_the_temporary_band_back(calendar, monkeypatch):
+    """A hidden popup must not keep the band: the next open would be topmost
+    even though the user's setting says otherwise."""
+    calls = _band_seam(monkeypatch)
+    _unpinned(calendar)
+    calendar._show_event_input_widget(calendar.current_date)
+    calls.clear()
+
+    calendar.hide()
+
+    assert calendar.sub_window_topmost is False
+    assert [enabled for _, enabled in calls] == [False]
+
+
+# --- the editor's unsaved input outlives the popup (F1b) -------------------------------
+
+
+def _typed_editor(calendar, jdate, text="Buy bread"):
+    """Open the add editor on ``jdate`` and type into the real text box."""
+    calendar._show_event_input_widget(jdate)
+    editor = calendar.event_input_widget
+    QTest.mouseClick(editor.text_edit, Qt.MouseButton.LeftButton)
+    QTest.keyClicks(editor.text_edit, text)
+    QApplication.processEvents()
+    return editor
+
+
+def _pick_reminder(editor, lead=1, preset=0):
+    """Tick the reminder and pick through the compact sub-page's own chips."""
+    QTest.mouseClick(editor.reminder_checkbox, Qt.MouseButton.LeftButton)
+    editor._open_reminder_page()
+    QApplication.processEvents()
+    QTest.mouseClick(editor.lead_picker._chips[lead], Qt.MouseButton.LeftButton)
+    QTest.mouseClick(editor.time_presets._chips[preset], Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+
+
+def test_a_closed_popup_hands_the_typed_event_back_on_the_next_open(calendar):
+    """F1b: a tray click closes the popup and used to take the editor's input
+    with it. The session keeps the draft and reopens the editor on the next
+    open, focus in the text box."""
+    today = jdatetime.date.today()
+    editor = _typed_editor(calendar, today, "Buy bread")
+    _pick_reminder(editor, lead=1, preset=0)
+    QTest.mouseClick(editor.remove_after_finish_checkbox, Qt.MouseButton.LeftButton)
+    assert editor.reminder() == {"days_before": 1, "time": "08:00"}
+    assert editor.remove_after_finish_checkbox.isChecked()
+
+    calendar.hide()
+    calendar.show()
+
+    assert editor.isVisible()
+    assert editor.text_edit.toPlainText() == "Buy bread"
+    assert editor.reminder() == {"days_before": 1, "time": "08:00"}
+    assert editor.reminder_checkbox.isChecked()
+    assert editor.remove_after_finish_checkbox.isChecked()
+    assert editor.focusWidget() is editor.text_edit
+    assert calendar.editing_date == today
+    assert calendar._editing_event_key is None
+
+
+def test_the_draft_carries_the_recurrence_and_the_daily_flag(calendar):
+    """The draft is the editor's whole visible state, not only its text: the
+    picked recurrence and the chain flag come back with it."""
+    jdate = jdatetime.date.today() + jdatetime.timedelta(days=10)
+    editor = _typed_editor(calendar, jdate, "Water the plants")
+    editor.recurrence_combo.setCurrentIndex(2)  # yearly, through the same signal a key flip rides
+    _pick_reminder(editor, lead=7, preset=0)
+    QTest.mouseClick(editor.daily_checkbox, Qt.MouseButton.LeftButton)
+    assert editor.recurrence() == "yearly"
+    assert editor.reminder() == {"days_before": 7, "time": "08:00", REMINDER_DAILY_FIELD: True}
+
+    calendar.hide()
+    calendar.show()
+
+    assert editor.isVisible()
+    assert editor.recurrence() == "yearly"
+    assert editor.reminder() == {"days_before": 7, "time": "08:00", REMINDER_DAILY_FIELD: True}
+    assert editor.daily_checkbox.isChecked()
+
+
+def test_saving_the_restored_draft_clears_it(calendar):
+    editor = _typed_editor(calendar, jdatetime.date.today(), "Buy bread")
+    calendar.hide()
+    calendar.show()
+    assert editor.isVisible()
+    saved = []
+    calendar.event_added.connect(lambda *args: saved.append(args))
+
+    QTest.mouseClick(editor.save_button, Qt.MouseButton.LeftButton)
+
+    assert saved and saved[0][1] == "Buy bread"
+    assert calendar._editor_draft is None
+    calendar.hide()
+    calendar.show()
+    assert not calendar.event_input_widget.isVisible()
+
+
+def test_cancelling_the_restored_draft_clears_it(calendar):
+    editor = _typed_editor(calendar, jdatetime.date.today(), "Buy bread")
+    calendar.hide()
+    calendar.show()
+    assert editor.isVisible()
+
+    QTest.mouseClick(editor.cancel_button, Qt.MouseButton.LeftButton)
+
+    assert calendar._editor_draft is None
+    calendar.hide()
+    calendar.show()
+    assert not calendar.event_input_widget.isVisible()
+
+
+def test_an_empty_editor_leaves_no_draft(calendar):
+    """Nothing typed is nothing to lose: the next open must not greet the user
+    with a blank card they did not ask for."""
+    calendar._show_event_input_widget(jdatetime.date.today())
+
+    calendar.hide()
+    calendar.show()
+
+    assert calendar._editor_draft is None
+    assert not calendar.event_input_widget.isVisible()
+
+
+def test_the_draft_expires_after_the_session_ttl(calendar):
+    """Half an hour is one named constant, and the verdict reads the calendar's
+    injectable clock, so the expiry is testable without waiting for it."""
+    clock = [1000.0]
+    calendar._draft_clock = lambda: clock[0]
+    _typed_editor(calendar, jdatetime.date.today(), "Stale")
+
+    calendar.hide()
+
+    assert calendar._editor_draft is not None
+    assert calendar._draft_timer.interval() == EVENT_EDITOR_DRAFT_TTL_MS
+    assert calendar._draft_timer.isActive()
+
+    clock[0] += EVENT_EDITOR_DRAFT_TTL_MS / 1000.0
+    calendar.show()
+
+    assert calendar._editor_draft is None
+    assert not calendar._draft_timer.isActive()
+    assert not calendar.event_input_widget.isVisible()
+
+
+def test_the_draft_timer_drops_the_slot(calendar):
+    """The same constant arms a child timer, so a draft nobody comes back for
+    cannot outlive its half hour in memory either."""
+    _typed_editor(calendar, jdatetime.date.today(), "Stale")
+    calendar.hide()
+    assert calendar._editor_draft is not None
+
+    calendar._draft_timer.timeout.emit()
+
+    assert calendar._editor_draft is None
+
+
+def test_the_newest_unsaved_editor_wins_the_slot(calendar):
+    """One slot, and the newest unsaved work is what the next open must show:
+    work typed after a restore replaces the draft it came from."""
+    editor = _typed_editor(calendar, jdatetime.date.today(), "first")
+    calendar.hide()
+    calendar.show()
+    assert editor.text_edit.toPlainText() == "first"
+
+    editor.text_edit.clear()
+    QTest.keyClicks(editor.text_edit, "second")
+    calendar.hide()
+    calendar.show()
+
+    assert editor.text_edit.toPlainText() == "second"
+
+
+def test_a_restored_edit_saves_back_to_the_same_event(calendar):
+    """The draft remembers WHICH event it was editing, so the restored save
+    updates that entry instead of adding a second one."""
+    jdate = jdatetime.date.today() + jdatetime.timedelta(days=10)
+    key = f"{jdate.year:04d}-{jdate.month:02d}-{jdate.day:02d}"
+    entry = {"text": "Original", "recurrence": "none", "remove_after_finish": False}
+    calendar.user_events = {key: entry}
+    calendar._show_event_input_for_specific(jdate, key, entry)
+    editor = calendar.event_input_widget
+    QTest.mouseClick(editor.text_edit, Qt.MouseButton.LeftButton)
+    QTest.keyClick(editor.text_edit, Qt.Key.Key_End)
+    QTest.keyClicks(editor.text_edit, " edited")
+    assert editor.text_edit.toPlainText() == "Original edited"
+
+    calendar.hide()
+    calendar.show()
+
+    assert editor.isVisible()
+    assert calendar._editing_event_key == key
+    assert calendar.editing_date == jdate
+    assert editor.text_edit.toPlainText() == "Original edited"
+    updated = []
+    calendar.event_updated_by_key.connect(lambda *args: updated.append(args))
+    QTest.mouseClick(editor.save_button, Qt.MouseButton.LeftButton)
+    assert updated and updated[0][0] == key
+    assert updated[0][2] == "Original edited"
+
+
+def test_a_draft_whose_event_vanished_leaves_no_editor(calendar):
+    """An edit with no event left has no subject: restoring it would save onto
+    a key nobody owns, so the draft is dropped instead."""
+    jdate = jdatetime.date.today() + jdatetime.timedelta(days=10)
+    key = f"{jdate.year:04d}-{jdate.month:02d}-{jdate.day:02d}"
+    entry = {"text": "Original", "recurrence": "none", "remove_after_finish": False}
+    calendar.user_events = {key: entry}
+    calendar._show_event_input_for_specific(jdate, key, entry)
+    editor = calendar.event_input_widget
+    QTest.mouseClick(editor.text_edit, Qt.MouseButton.LeftButton)
+    QTest.keyClicks(editor.text_edit, " edited")
+
+    calendar.hide()
+    calendar.user_events = {}
+    calendar.show()
+
+    assert not editor.isVisible()
+    assert calendar._editor_draft is None
+
+
+def test_a_draft_whose_date_became_past_restores_with_the_gates_applied(calendar):
+    """Midnight can land between the popup closing and the next open: the draft
+    returns through the editor's own past-date gate - the reminder off and
+    disabled, its pair kept for the way back - never as a live tick."""
+    today = jdatetime.date.today()
+    editor = calendar.event_input_widget
+    editor._now = lambda: datetime.datetime.combine(
+        today.togregorian(), datetime.time(23, 50))
+    _typed_editor(calendar, today, "Late night")
+    _pick_reminder(editor, lead=1, preset=0)
+    assert editor.reminder_checkbox.isChecked()
+
+    calendar.hide()
+    editor._now = lambda: datetime.datetime.combine(
+        today.togregorian() + datetime.timedelta(days=1), datetime.time(0, 10))
+    calendar.show()
+
+    assert editor.text_edit.toPlainText() == "Late night"
+    assert not editor.reminder_checkbox.isChecked()
+    assert not editor.reminder_checkbox.isEnabled()
+    assert editor.reminder() is None
+    # The pair stays on the pickers for the way back to a live date.
+    assert editor.lead_picker.value() == 1
+    assert editor.time_field.time() == "08:00"
+
+
+def test_a_restored_draft_keeps_the_late_reminder_block(calendar):
+    """A draft restores through the late-reminder gate too: a reminder that was
+    already spent when the user picked it keeps «ذخیره» greyed."""
+    today = jdatetime.date.today()
+    editor = calendar.event_input_widget
+    editor._now = lambda: datetime.datetime.combine(
+        today.togregorian(), datetime.time(12, 0))
+    _typed_editor(calendar, today, "Late pick")
+    _pick_reminder(editor, lead=0, preset=0)  # today at 08:00, behind the noon clock
+    assert editor.reminder() == {"days_before": 0, "time": "08:00"}
+    assert not editor.save_button.isEnabled()
+
+    calendar.hide()
+    calendar.show()
+
+    assert editor.reminder() == {"days_before": 0, "time": "08:00"}
+    assert not editor.save_button.isEnabled()
+
+
+def test_a_setting_flip_keeps_the_typed_event(calendar):
+    """Any teardown the popup causes keeps the draft, not only its close:
+    turning always-on-top off re-shows the native window and tears the editor
+    down with it, and that must not cost the user the event either."""
+    editor = _typed_editor(calendar, jdatetime.date.today(), "Half written")
+
+    calendar.set_always_on_top(True)
+
+    assert editor.isVisible()
+    assert editor.text_edit.toPlainText() == "Half written"
 
 
 # --- dataclass -----------------------------------------------------------------------
