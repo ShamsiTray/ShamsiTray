@@ -178,9 +178,35 @@ class Config:
     # default: a missing key means the preference was never set, and the popup
     # stays pinned until the user says otherwise.
     ALWAYS_ON_TOP_SETTING_KEY = "Calendar/AlwaysOnTop"
+    # The event manager's «نمایش رویدادهای گذشته» filter. Read with a True
+    # default and written the moment the box is ticked: listing everything is
+    # the start state, and hiding passed one-time events is the user's own act.
+    EVENTS_SHOW_PAST_SETTING_KEY = "Events/ShowPast"
     UPDATE_CHECK_ENABLED_SETTING_KEY = "Updates/CheckEnabled"
     LAST_UPDATE_CHECK_SETTING_KEY = "Updates/LastCheckMs"
     IGNORED_UPDATE_VERSION_SETTING_KEY = "Updates/IgnoredVersion"
+    # Dismissed reminder occurrences, a list of the engine's ack-id strings.
+    # Read through value() with no type, like the favorites precedent - the
+    # caller cleans the list, JsonSettings only stores it.
+    REMINDERS_ACKED_SETTING_KEY = "Reminders/Acked"
+    # Snoozed reminder rows: a map of ack id -> the ISO datetime the row
+    # resurfaces at. Read through value() with no type, like the acked list -
+    # the caller cleans and prunes the map, JsonSettings only stores it.
+    REMINDERS_SNOOZE_SETTING_KEY = "Reminders/Snoozes"
+    # The editor's prefills: the last clock and lead the user saved a reminder
+    # with, so the next reminder starts where the last one ended.
+    REMINDERS_LAST_TIME_SETTING_KEY = "Reminders/LastTime"
+    REMINDERS_LAST_LEAD_SETTING_KEY = "Reminders/LastLead"
+    # The «هر روز» flag the last saved reminder carried, so a chain habit
+    # survives into the next add's prefill. Read through value() with no type
+    # like the pair beside it; an absent key is the old format and reads as
+    # plain, and a truthy-but-not-True value reads as plain rather than
+    # killing the pair.
+    REMINDERS_LAST_DAILY_SETTING_KEY = "Reminders/LastDaily"
+    # The reminder card's ping. Default ON: a reminder the user never saw is
+    # the failure the whole feature guards against, so sound is the start
+    # state and turning it off is the deliberate act.
+    REMINDERS_SOUND_ENABLED_SETTING_KEY = "Reminders/SoundEnabled"
 
     # --- Update Check Endpoints ---
     APP_RELEASES_API_URL = "https://api.github.com/repos/ShamsiTray/ShamsiTray/releases/latest"
@@ -348,6 +374,7 @@ class Config:
         FA_SQUARE_CHECK_SOLID = '\uf14a'
         FA_XMARK = '\uf00d'
         FA_MINUS = '\uf068'
+        FA_PLUS = '\uf067'
         FA_TRASH = '\uf1f8'
         FA_PEN = '\uf304'
         FA_ARROWS_ROTATE = '\uf021'  # f2f1 is the one-arrow arrow-rotate-right
@@ -360,5 +387,8 @@ class Config:
         FA_SAVE = '\uf0c7'
         FA_COPY = '\uf0c5'  # copy-all control on the distance card
         FA_CLOCK = '\uf017'
+        FA_BELL = '\uf0f3'  # the reminder card's header and the manager's bell
+        FA_CALENDAR_DAY = '\uf073'  # the reminder row's jump-to-date glyph
+        FA_CHEVRON_LEFT = '\uf053'  # the reminder pill's open-sub-page chevron
 
 APP_CONFIG = Config()

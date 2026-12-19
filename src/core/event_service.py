@@ -42,6 +42,7 @@ from typing import Callable, Dict, List, Optional
 import jdatetime
 
 from utils.event_io import (
+    REMINDER_FIELD,
     RECURRENCE_MODES,
     RECURRENCE_NONE,
     ImportPlan,
@@ -49,6 +50,7 @@ from utils.event_io import (
     clean_expired_keys,
     keys_matching_date,
     load_user_events,
+    normalize_reminder,
     recurrence_of_key,
     save_user_events,
     target_key_for,
@@ -179,13 +181,19 @@ class EventService:
         return target_key_for(self.events, jdate, recurrence)
 
     def add(self, jdate: jdatetime.date, text: str, recurrence: str = RECURRENCE_NONE,
-            remove_after_finish: bool = False) -> bool:
+            remove_after_finish: bool = False,
+            reminder: Optional[dict] = None) -> bool:
         """Add the event for ``jdate``, replacing the same-recurrence one if any.
 
         Keyed, not date-scoped: an existing event of the SAME recurrence is
         replaced (so re-adding is still an edit, never a duplicate), while
         events of other recurrences stay where they are. Recurring events ignore
         the auto-delete flag because they repeat forever.
+
+        ``reminder`` is the optional canonical reminder dict (see
+        ``normalize_reminder``); a malformed one is dropped with a warning, an
+        absent one is never written - the entry shape stays exactly what the
+        store held before reminders existed.
 
         Recurrence is validated HERE, not only in the UI: an arbitrary value
         would otherwise fall through key generation as a one-time key while
@@ -203,16 +211,21 @@ class EventService:
         key = self.target_key(jdate, recurrence)
         if recurrence != RECURRENCE_NONE:
             remove_after_finish = False
-        self.events[key] = {
+        entry = {
             "text": text,
             "recurrence": recurrence,
             "remove_after_finish": remove_after_finish,
         }
+        normalized_reminder = normalize_reminder(reminder)
+        if normalized_reminder is not None:
+            entry[REMINDER_FIELD] = normalized_reminder
+        self.events[key] = entry
         return self._commit(snapshot)
 
     def update_key(self, key: str, jdate: jdatetime.date, text: str,
                    recurrence: str = RECURRENCE_NONE, remove_after_finish: bool = False,
-                   merge_into: Optional[str] = None) -> bool:
+                   merge_into: Optional[str] = None,
+                   reminder: Optional[dict] = None) -> bool:
         """Edit the entry stored at ``key``, leaving every other event alone.
 
         The key-scoped sibling of :meth:`add`, for editing ONE of the events
@@ -231,7 +244,12 @@ class EventService:
 
         ``merge_into`` folds the edited text into the entry at that key as a new
         line (skipped when the text is already one of its lines) instead of
-        replacing it, so merging never loses either event's text.
+        replacing it, so merging never loses either event's text. The edited
+        event's reminder wins on a merge, like ``remove_after_finish`` - the
+        target's own reminder dies with its entry.
+
+        ``reminder`` carries through like in :meth:`add`: normalized here, and
+        omitted entirely when None.
         """
         if key not in self.events:
             logger.debug(f"Ignoring edit of unknown event key {key!r}.")
@@ -256,11 +274,15 @@ class EventService:
             text = _merge_text(self.events.get(merge_into, {}).get("text", ""), text)
         if target_key != key:
             del self.events[key]
-        self.events[target_key] = {
+        entry = {
             "text": text,
             "recurrence": recurrence,
             "remove_after_finish": remove_after_finish if recurrence == RECURRENCE_NONE else False,
         }
+        normalized_reminder = normalize_reminder(reminder)
+        if normalized_reminder is not None:
+            entry[REMINDER_FIELD] = normalized_reminder
+        self.events[target_key] = entry
         return self._commit(snapshot)
 
     def remove_for_date(self, jdate: jdatetime.date, *, commit: bool = True) -> bool:

@@ -767,7 +767,9 @@ class EventManagerWindow(BaseFramelessWindow):
         imported yearly «0000-08-01» taking over a stored one-time
         «1405-08-01»), a themed confirm lists the count first. Entries the
         store already holds identically (same key, same content) count as
-        skips, not replacements: they never reach the confirmation.
+        skips, not replacements: they never reach the confirmation. A
+        reminder a surviving entry carried malformed is dropped by the
+        normalizer and counted into the summary.
 
         The whole new state (merge + replaced-event removal + expiry cleanup) is
         computed in memory and saved EXACTLY ONCE, so a failed save can never
@@ -782,7 +784,7 @@ class EventManagerWindow(BaseFramelessWindow):
                                  "خواندن فایل رویدادها ناموفق بود.",
                                  danger=True, glyph=APP_CONFIG.FAS.FA_CIRCLE_EXCLAMATION)
             return False
-        imported, skipped = result
+        imported, skipped, dropped = result
         plan = self.event_store.plan_import(imported)
         if plan.replaced_existing:
             detail = self._import_collision_detail(plan)
@@ -809,6 +811,8 @@ class EventManagerWindow(BaseFramelessWindow):
             summary += f"\n{to_persian_digits(len(plan.unchanged))} مورد تکراری نادیده گرفته شد."
         if skipped:
             summary += f"\n{to_persian_digits(skipped)} ورودی نامعتبر نادیده گرفته شد."
+        if dropped:
+            summary += f"\n{to_persian_digits(dropped)} یادآوری نامعتبر نادیده گرفته شد."
         ConfirmDialog.notify(parent, "وارد کردن رویدادها", summary,
                              glyph=APP_CONFIG.FAS.FA_DOWNLOAD)
         return True

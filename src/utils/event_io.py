@@ -44,6 +44,7 @@ store already reflects neither replaces events nor asks about them.
  ``save_user_events``). The flag clears again on the first successful save, so
  the protection never outlives the state that triggered it.
 """
+import functools
 import json
 import logging
 import os
@@ -66,12 +67,27 @@ RECURRENCE_MONTHLY = "monthly"
 RECURRENCE_YEARLY = "yearly"
 RECURRENCE_MODES = (RECURRENCE_NONE, RECURRENCE_MONTHLY, RECURRENCE_YEARLY)
 
+# Optional per-entry reminder. The field is OMITTED entirely when the event
+# carries none - writing a null would change the entry shape every existing
+# exact-shape test pins. Validation bounds live here (the store layer owns
+# entry validity); the engine layers the firing semantics on top.
+REMINDER_FIELD = "reminder"
+REMINDER_MAX_DAYS_BEFORE = 30
+# The «هر روز تا رویداد» flag inside a reminder: fire every day from the lead
+# through the event day, each day its own ack. OMITTED when off, so a
+# non-daily reminder's stored shape is byte-identical to the pre-daily form.
+REMINDER_DAILY_FIELD = "daily"
+
 # Key sentinels: "0000" marks an unanchored year (yearly), "00" an
 # unanchored month (monthly).
 _YEARLY_YEAR_SENTINEL = "0000"
 _MONTHLY_MONTH_SENTINEL = "00"
 
 _LAST_LOAD_TRUSTED = True
+
+# Distinct keys the store holds at once: 2048 covers a very large event set
+# with room for the keys a long import walks past on the way.
+_PARSE_KEY_CACHE_SIZE = 2048
 
 
 def make_event_key(jdate: jdatetime.date, recurrence: str = RECURRENCE_NONE) -> str:
@@ -83,14 +99,10 @@ def make_event_key(jdate: jdatetime.date, recurrence: str = RECURRENCE_NONE) -> 
     return jdate.strftime("%Y-%m-%d")
 
 
-def parse_event_key(key: str) -> Optional[Tuple[Optional[int], Optional[int], int]]:
-    """Parse an event key into (year, month, day).
-
-    ``None`` marks the wildcard dimension: ``"1404-05-05"`` -> ``(1404, 5, 5)``,
-    ``"0000-05-05"`` -> ``(None, 5, 5)`` (yearly), ``"0000-00-05"`` ->
-    ``(None, None, 5)`` (monthly). Returns None for unparseable keys.
-    """
-    parts = str(key).split("-")
+@functools.lru_cache(maxsize=_PARSE_KEY_CACHE_SIZE)
+def _parse_event_key(key: str) -> Optional[Tuple[Optional[int], Optional[int], int]]:
+    """The parse itself (``parse_event_key`` is the memoised front)."""
+    parts = key.split("-")
     if len(parts) != 3:
         return None
     try:
@@ -106,6 +118,22 @@ def parse_event_key(key: str) -> Optional[Tuple[Optional[int], Optional[int], in
     if month is not None and not 1 <= month <= 12:
         return None
     return year, month, day
+
+
+def parse_event_key(key: str) -> Optional[Tuple[Optional[int], Optional[int], int]]:
+    """Parse an event key into (year, month, day).
+
+    ``None`` marks the wildcard dimension: ``"1404-05-05"`` -> ``(1404, 5, 5)``,
+    ``"0000-05-05"`` -> ``(None, 5, 5)`` (yearly), ``"0000-00-05"`` ->
+    ``(None, None, 5)`` (monthly). Returns None for unparseable keys.
+
+    Memoised: a month's grid asks the same handful of keys thousands of times
+    per fill (a key scan per cell against every date), and the answer is an
+    immutable tuple. The cache is bounded so a long import cannot grow it
+    without limit; anything not a string is stringified first, exactly as the
+    parse itself always did.
+    """
+    return _parse_event_key(str(key))
 
 
 def recurrence_of_key(key: str) -> str:
@@ -230,11 +258,6 @@ def free_recurrences_on_date(events: Dict[str, dict],
     return set(RECURRENCE_MODES) - recurrences_on_date(events, jdate)
 
 
-def count_events_on_date(events: Dict[str, dict], jdate: jdatetime.date) -> int:
-    """Count of events occurring on ``jdate``."""
-    return len(keys_matching_date(events, jdate))
-
-
 def events_for_date(events: Dict[str, dict], jdate: jdatetime.date) -> Optional[Tuple[str, dict]]:
     """The event shown for ``jdate``, as (key, entry).
 
@@ -336,6 +359,49 @@ def breakable(text: str) -> str:
         return "\u200b".join(pieces)
 
     return _UNBREAKABLE_RUN.sub(join_chunks, text)
+
+
+# Invisible bidi marks: RLM is a strong R, LRM a strong L; both carry no ink.
+_RLM_MARK = "\u200f"
+_LRM_MARK = "\u200e"
+_STRONG_BIDI_TYPES = ("L", "R", "AL")
+
+
+def _last_strong_direction(line: str) -> Optional[str]:
+    """``"L"`` or ``"R"`` for the line's last strong-directional character.
+
+    Strong types only: digits (EN/AN) and neutrals never decide - a line of
+    digits has no strong character at all, and a trailing number must not be
+    mistaken for the line's direction (the manager row's bell glyph is the
+    precedent for how badly a private-use L decides when nothing else does)."""
+    for char in reversed(line):
+        bidi = unicodedata.bidirectional(char)
+        if bidi in _STRONG_BIDI_TYPES:
+            return "L" if bidi == "L" else "R"
+    return None
+
+
+def anchored(text: str) -> str:
+    """The one display form for preview text in an RTL plain-text label.
+
+    Each line opens with RLM, so the paragraph is RTL whatever the text
+    starts with (a Latin word, a number - the first strong character would
+    otherwise decide the line's base direction against the reading order of
+    the surface it sits on). A line whose last strong character is Latin
+    also closes with LRM, so a trailing neutral (punctuation) resolves with
+    the Latin run it follows instead of jumping to the line's RTL end -
+    «Ali?» keeps its mark on the word's right side. A Persian line takes no
+    suffix: a trailing neutral belongs at the line's left end there, which
+    is exactly what the RTL base gives it.
+
+    Marks are display-only: callers keep the raw text in accessible names
+    and clipboard payloads, and logical tests read the un-anchored form.
+    """
+    anchored_lines = []
+    for line in text.split("\n"):
+        suffix = _LRM_MARK if _last_strong_direction(line) == "L" else ""
+        anchored_lines.append(_RLM_MARK + line + suffix)
+    return "\n".join(anchored_lines)
 
 
 def ask_is_stale(live_facts: dict, shown_facts: dict) -> bool:
@@ -487,14 +553,85 @@ def normalize_recurrence(value, legacy_yearly: bool = False) -> str:
     return RECURRENCE_NONE
 
 
-def normalize_event_entry(value) -> Optional[dict]:
-    """Coerce a stored/imported entry into the canonical v2 dict form, or None if unusable.
+def normalize_reminder(value) -> Optional[dict]:
+    """Coerce a stored/imported reminder into the canonical form, or None.
+
+    Canonical shape: ``{"days_before": int 0-30, "time": "HH:MM"}``, plus an
+    optional ``"daily": True`` (the «هر روز تا رویداد» chain) that is OMITTED
+    when absent or False, so a non-daily reminder's canonical form is exactly
+    the pre-daily shape. ``None``
+    means "no reminder" AND "malformed reminder" alike - the caller omits the
+    field either way, so the event survives a malformed one (fault isolation,
+    same policy as the entry itself) while an absent one never emits a key.
+    ``days_before`` is checked with ``type() is int`` on purpose: ``True``
+    passes ``isinstance(x, int)`` and a bool lead time would silently arm.
+    ``time`` accepts any valid ``HH:MM`` - int() reads Persian digits, so
+    ``"۰۹:۰۰"`` is normalized onto the canonical ASCII form the ack id and
+    the editor's time field both rely on. A ``daily`` that is neither
+    absent nor a bool is junk the same way, and drops the whole reminder -
+    half a reminder must never reach the store.
+    """
+    if not isinstance(value, dict):
+        if value is not None:
+            logger.warning(f"Dropping malformed reminder {value!r}.")
+        return None
+    days_before = value.get("days_before")
+    if type(days_before) is not int or not 0 <= days_before <= REMINDER_MAX_DAYS_BEFORE:
+        logger.warning(f"Dropping malformed reminder {value!r}.")
+        return None
+    hhmm = _parse_hhmm(value.get("time"))
+    if hhmm is None:
+        logger.warning(f"Dropping malformed reminder {value!r}.")
+        return None
+    daily = value.get(REMINDER_DAILY_FIELD)
+    if daily is not None and type(daily) is not bool:
+        logger.warning(f"Dropping malformed reminder {value!r}.")
+        return None
+    canonical = {"days_before": days_before, "time": hhmm}
+    if daily:
+        canonical[REMINDER_DAILY_FIELD] = True
+    return canonical
+
+
+def _parse_hhmm(value) -> Optional[str]:
+    """Validate a ``"HH:MM"`` time string, returning its canonical form.
+
+    Persian digits are accepted (int() reads them) and the answer is always
+    the zero-padded ASCII form, so one stored time cannot exist under two
+    spellings.
+    """
+    if not isinstance(value, str):
+        return None
+    parts = value.strip().split(":")
+    if len(parts) != 2:
+        return None
+    try:
+        hour, minute = (int(p) for p in parts)
+    except ValueError:
+        return None
+    if not 0 <= hour <= 23 or not 0 <= minute <= 59:
+        return None
+    return f"{hour:02d}:{minute:02d}"
+
+
+def normalize_event_entry(value) -> Tuple[Optional[dict], bool]:
+    """Coerce a stored/imported entry into the canonical v2 dict form.
+
+    Returns ``(entry, dropped_reminder)``: the canonical entry, or None when
+    the value is unusable, plus whether the value carried a reminder field
+    the normalizer rejected - the signal the import accounting counts into
+    the manager's summary. An absent reminder is not a drop (an explicit
+    null reads as "no reminder" the same way).
 
     Accepted shapes:
     - plain string (oldest form) -> one-time event
     - v1 dict: text/yearly/remove_after_finish
     - v2 dict: text/recurrence/remove_after_finish (unknown recurrence falls
       back to the legacy ``yearly`` flag, then to ``"none"``)
+
+    The optional ``reminder`` field rides through its own normalizer: a
+    malformed one is dropped with a warning and the event survives, an absent
+    one is never emitted (no null - the entry shape is pinned elsewhere).
 
     Both text shapes are trimmed, and a blank text is not an event in either of
     them — the calendar otherwise shows an unnamed event that nothing can
@@ -504,23 +641,29 @@ def normalize_event_entry(value) -> Optional[dict]:
     if isinstance(value, str):
         text = value.strip()
         if not text:
-            return None
-        return {"text": text, "recurrence": RECURRENCE_NONE, "remove_after_finish": False}
+            return None, False
+        return {"text": text, "recurrence": RECURRENCE_NONE,
+                "remove_after_finish": False}, False
     if isinstance(value, dict):
         text = value.get("text")
         if not isinstance(text, str) or not text.strip():
-            return None
+            return None, False
         legacy_yearly = bool(value.get("yearly", False))
         recurrence = normalize_recurrence(value.get("recurrence"), legacy_yearly)
         remove_after_finish = bool(value.get("remove_after_finish", False))
         if recurrence != RECURRENCE_NONE:
             remove_after_finish = False
-        return {
+        entry = {
             "text": text,
             "recurrence": recurrence,
             "remove_after_finish": remove_after_finish,
         }
-    return None
+        raw_reminder = value.get(REMINDER_FIELD)
+        reminder = normalize_reminder(raw_reminder)
+        if reminder is not None:
+            entry[REMINDER_FIELD] = reminder
+        return entry, reminder is None and raw_reminder is not None
+    return None, False
 
 
 def normalize_event_key(key) -> Optional[str]:
@@ -586,8 +729,13 @@ def _key_for_recurrence(parsed: Tuple[Optional[int], Optional[int], int],
     return None
 
 
-def normalize_events_mapping(raw) -> Tuple[Dict[str, dict], int]:
-    """Normalize a raw events mapping, skipping malformed entries. Returns (events, skipped).
+def normalize_events_mapping(raw) -> Tuple[Dict[str, dict], int, int]:
+    """Normalize a raw events mapping, skipping malformed entries.
+
+    Returns (events, skipped, dropped_reminders): the unusable entries
+    counted, plus the reminder fields that surviving entries carried
+    malformed - the entry survives them by fault isolation, and the count
+    travels to the import accounting rather than being silent.
 
     Every surviving entry has a canonical, parseable key: unparseable keys (and
     legacy slash formats after normalization) go through ``normalize_event_key``,
@@ -607,11 +755,14 @@ def normalize_events_mapping(raw) -> Tuple[Dict[str, dict], int]:
     a collision is marked untrusted and never bulldozed with an empty save.
     """
     if not isinstance(raw, dict):
-        return {}, 1 if raw is not None else 0
+        return {}, 1 if raw is not None else 0, 0
     events: Dict[str, dict] = {}
     skipped = 0
+    dropped_reminders = 0
     for key, value in raw.items():
-        entry = normalize_event_entry(value)
+        entry, reminder_dropped = normalize_event_entry(value)
+        if reminder_dropped:
+            dropped_reminders += 1
         canonical_key = normalize_event_key(key) if entry is not None else None
         if entry is None or canonical_key is None:
             skipped += 1
@@ -638,11 +789,12 @@ def normalize_events_mapping(raw) -> Tuple[Dict[str, dict], int]:
                 f"User event key collision on {canonical_key!r}: entry {key!r} "
                 f"replaces an earlier normalized entry (last write wins).")
         events[canonical_key] = entry
-    return events, skipped
+    return events, skipped, dropped_reminders
 
 
-def _parse_store_payload(raw) -> Tuple[Dict[str, dict], int]:
-    """Split a loaded JSON payload into (events, skipped) for both store versions."""
+def _parse_store_payload(raw) -> Tuple[Dict[str, dict], int, int]:
+    """Split a loaded JSON payload into (events, skipped, dropped_reminders)
+    for both store versions."""
     if isinstance(raw, dict) and isinstance(raw.get("events"), dict):
         return normalize_events_mapping(raw.get("events"))
     return normalize_events_mapping(raw)
@@ -699,7 +851,7 @@ def load_user_events() -> Dict[str, dict]:
         logger.error(f"Events file unreadable, starting with an empty event set: {e}")
         _LAST_LOAD_TRUSTED = False
         return {}
-    events, skipped = _parse_store_payload(raw)
+    events, skipped, _dropped = _parse_store_payload(raw)
     if skipped:
         logger.warning(f"Loaded user events with {skipped} malformed entr{'y' if skipped == 1 else 'ies'} skipped.")
         _LAST_LOAD_TRUSTED = False
@@ -746,12 +898,12 @@ def export_events_to_file(events: Dict[str, dict], path) -> bool:
     return _write_events(path, events)
 
 
-def import_events_from_file(path) -> Optional[Tuple[Dict[str, dict], int]]:
+def import_events_from_file(path) -> Optional[Tuple[Dict[str, dict], int, int]]:
     """Read events from an arbitrary path with per-entry fault isolation.
 
     Accepts both the versioned v2 envelope and legacy bare-mapping files.
-    Returns (events, skipped_count), or None when the file itself is unreadable
-    or is not a JSON object.
+    Returns (events, skipped_count, dropped_reminders), or None when the file
+    itself is unreadable or is not a JSON object.
     """
     try:
         with open(path, "r", encoding="utf-8") as f:

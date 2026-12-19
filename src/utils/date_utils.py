@@ -365,6 +365,24 @@ def ms_until_midnight(now: datetime.datetime) -> int:
     return max(0, int((next_midnight.timestamp() - now.timestamp()) * 1000))
 
 
+def ms_until_next_minute(now: datetime.datetime) -> int:
+    """Milliseconds from ``now`` local time until the next minute boundary.
+
+    Always positive: an exact boundary answers a whole minute (the same
+    convention ``ms_until_midnight`` uses for midnight), so the caller never
+    arms a zero-delay timer that would fire twice in one minute.
+    """
+    return (60 - now.second) * 1000 - now.microsecond // 1000
+
+
+def format_jalali_day_month(jdate) -> str:
+    """«۲۳ آبان» - the long form's day and month, without the year.
+
+    The short date every surface that names a day beside a clock uses (the
+    reminder card's late line, the editor's daily span)."""
+    return f"{to_persian_digits(jdate.day)} {persian_month_name(jdate.month)}"
+
+
 def format_jalali_long(jdate, *, persian_digits=True, with_weekday=True):
     day_str = to_persian_digits(jdate.day) if persian_digits else str(jdate.day)
     year_str = to_persian_digits(jdate.year) if persian_digits else str(jdate.year)

@@ -272,6 +272,59 @@ def test_truncate_preview_cuts_long_text_with_ellipsis():
     assert event_io.truncate_preview("و" * 40) == "و" * 40  # exactly at the limit fits
 
 
+def test_truncate_preview_keeps_newlines_and_counts_across_them():
+    """Event text comes from a QTextEdit, so it can carry hard breaks; the
+    cap counts the whole text and the breaks survive into the preview, where
+    the card's per-line anchoring renders them as its own lines."""
+    multi = "یکی\nدو\nسه"
+    assert event_io.truncate_preview(multi) == multi
+    lines = ["خط اول بلند " * 3, "خط دوم بلند " * 3]
+    joined = "\n".join(lines)
+    cut = event_io.truncate_preview(joined)
+    assert len(joined) > 40
+    assert cut == joined[:40] + "…"
+
+
+# --- the anchored display form ---
+
+def test_anchored_pins_the_paragraph_right_to_left():
+    """The first strong character would otherwise decide the line's base
+    direction: «۲۰۲۶ plan» starts with digits and «Doctor» with Latin, and
+    both must still read on the RTL surface they sit on."""
+    for raw in ("Doctor", "۲۰۲۶ plan", "جلسه با تیم"):
+        display = event_io.anchored(raw)
+        assert display.startswith("\u200f")
+        assert raw in display
+        assert "\u200b" not in display  # no word-wrap aid mixed in
+
+
+def test_anchored_suffix_follows_a_latin_run():
+    """A line ending on a Latin strong character closes with LRM so a
+    trailing neutral (punctuation) stays with the Latin run - «Ali?» keeps
+    its mark on the word's right side - while a Persian line takes none."""
+    assert event_io.anchored("جلسه با Ali?").endswith("Ali?\u200e")
+    assert event_io.anchored("ادامه دارد").endswith("ادامه دارد")
+    assert not event_io.anchored("۲۰۲۶").endswith("\u200e")  # digits never decide
+
+
+def test_anchored_anchors_each_line():
+    """A newline is a paragraph boundary for bidi too, so every line is
+    judged on its own last strong character."""
+    display = event_io.anchored("جلسه با Ali?\nادامه دارد")
+    lines = display.split("\n")
+    assert lines[0].endswith("Ali?\u200e")
+    assert lines[1].endswith("ادامه دارد")
+    assert all(line.startswith("\u200f") for line in lines)
+
+
+def test_anchored_keeps_the_marks_out_of_the_length():
+    """Anchoring is applied after truncation, so the marks never eat the
+    preview's 40-character budget."""
+    long = "و" * 45
+    anchored = event_io.anchored(event_io.truncate_preview(long))
+    assert anchored == "\u200f" + "و" * 40 + "…"
+
+
 # --- ask-window revalidation ---
 
 def test_ask_is_stale_verdicts():
@@ -305,3 +358,72 @@ def test_normalize_recurrence():
     assert event_io.normalize_recurrence("weekly") == "none"
     assert event_io.normalize_recurrence(None, legacy_yearly=True) == "yearly"
     assert event_io.normalize_recurrence("bogus", legacy_yearly=True) == "yearly"
+
+
+# --- key parse memoisation ---
+
+def test_parse_event_key_answers_a_repeated_key_from_the_cache():
+    """The parse is pure, so the same key is parsed once and shared after.
+
+    Identity is the pin: a cache hit hands back the very tuple the first ask
+    produced, where a re-parse would build an equal-but-distinct one.
+    """
+    event_io._parse_event_key.cache_clear()
+    first = event_io.parse_event_key("1404-05-05")
+    assert event_io._parse_event_key.cache_info().misses == 1
+    second = event_io.parse_event_key("1404-05-05")
+    assert first is second
+    assert event_io._parse_event_key.cache_info().hits == 1
+
+    # Junk is cached too: the grid asks the same unparseable key repeatedly.
+    assert event_io.parse_event_key("not-a-date") is None
+    assert event_io.parse_event_key("not-a-date") is None
+    info = event_io._parse_event_key.cache_info()
+    assert (info.misses, info.hits) == (2, 2)
+    # Anything not a string still parses through the string form, as before.
+    assert event_io.parse_event_key(None) is None
+    assert event_io.parse_event_key(14040505) is None
+
+
+def test_the_parse_cache_is_bounded():
+    """A long import may walk many keys; the cache must not grow without end."""
+    event_io._parse_event_key.cache_clear()
+    for index in range(event_io._PARSE_KEY_CACHE_SIZE + 50):
+        key = "%04d-01-01" % (1300 + index)
+        assert event_io.parse_event_key(key) == (1300 + index, 1, 1)
+    info = event_io._parse_event_key.cache_info()
+    assert info.maxsize == event_io._PARSE_KEY_CACHE_SIZE
+    assert info.currsize == event_io._PARSE_KEY_CACHE_SIZE
+
+
+def test_a_grid_fill_parses_each_key_once_per_fill(qtbot):
+    """A 200-event month fill asks thousands of times, parses once per key.
+
+    The fill scans every cell's date against every key, so each key is asked
+    a few dozen times per fill; only the first ask is a parse. A second fill
+    (same month, same store) parses nothing new.
+    """
+    from ui.windows.calendar_window import PersianCalendarWidget
+
+    jdate = jdatetime.date(1404, 5, 1)
+    events = {}
+    for index in range(200):
+        day = jdate + jdatetime.timedelta(days=index - 100)
+        events[event_io.make_event_key(day)] = {
+            "text": "event %d" % index,
+            "recurrence": event_io.RECURRENCE_NONE,
+            "remove_after_finish": False,
+        }
+
+    calendar = PersianCalendarWidget({}, events)
+    qtbot.addWidget(calendar)
+    event_io._parse_event_key.cache_clear()
+
+    calendar.fill_calendar_grid()
+    first = event_io._parse_event_key.cache_info()
+    assert first.misses <= len(events) + 1
+    assert first.hits > 1000
+
+    calendar.fill_calendar_grid()
+    second = event_io._parse_event_key.cache_info()
+    assert second.misses == first.misses
