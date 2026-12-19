@@ -430,3 +430,27 @@ def test_two_portable_copies_stage_distinct_updater_copies(
     assert consumed is True and temp_cleared is True
     assert not temp_copy.exists()
     assert other_copy.read_bytes() == UPDATER_BYTES
+
+
+def test_verify_zip_hashes_and_extracts_the_same_open_file(tree):
+    """The digest check and the extraction read one open handle: replacing
+    the path after verification cannot change the bytes being extracted."""
+    _app_dir, zip_path, _temp_copy = tree
+    record = {
+        "zip_path": zip_path,
+        "zip_sha256": pc.sha256_file(zip_path),
+        "target_version": "2.0.0.1",
+    }
+    replacement = zip_path.with_name("replacement.zip")
+    with zipfile.ZipFile(replacement, "w") as zf:
+        zf.writestr(pc.APP_EXE_NAME, b"tampered")
+        zf.writestr(pc.MANIFEST_NAME, "tampered\n")
+
+    with um._verify_zip(record) as zf:
+        try:
+            os.replace(replacement, zip_path)
+        except OSError:
+            # Windows refuses replacing a path whose handle is open.
+            pass
+        assert zf.read(pc.APP_EXE_NAME) == b"new-exe-bytes"
+        assert pc.APP_EXE_NAME in zf.namelist()

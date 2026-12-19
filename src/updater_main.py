@@ -38,6 +38,7 @@ staged record, which the next boot's self-heal
 (portable_common.heal_interrupted_update, run by main) repairs or
 consumes.
 """
+import hashlib
 import json
 import os
 import shutil
@@ -46,6 +47,7 @@ import subprocess
 import sys
 import time
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -260,24 +262,51 @@ def _sweep_stale_updater_copy(record: dict) -> None:
         _unlink_best_effort(candidate)
 
 
-def _verify_zip(record: dict) -> zipfile.ZipFile:
-    """The staged zip exists, verifies against the record's digest, opens."""
+@contextmanager
+def _verify_zip(record: dict):
+    """Open the staged zip once, verify THAT handle's bytes, yield it open.
+
+    Hashing the path and then reopening it would let another writer swap the
+    file between verification and extraction; hashing and extracting the same
+    open handle (kept open across both) closes that window.
+    """
     zip_path: Path = record["zip_path"]
-    if not zip_path.is_file():
-        raise Refusal(f"the staged update zip is missing: {zip_path}")
-    digest = pc.sha256_file(zip_path)
-    if digest is None:
-        raise Refusal("the staged update zip could not be read for its "
-                      "checksum")
-    if digest != record["zip_sha256"]:
-        raise Refusal(f"the staged update zip failed its sha256 verification "
-                      f"(expected {record['zip_sha256'][:12]}..., got "
-                      f"{digest[:12]}...) - the download is corrupt; check "
-                      "for updates again to re-stage")
     try:
-        return zipfile.ZipFile(zip_path)
-    except (zipfile.BadZipFile, OSError) as e:
-        raise Refusal(f"the staged update zip cannot be opened ({e})") from e
+        handle = open(zip_path, "rb")
+    except FileNotFoundError:
+        raise Refusal(f"the staged update zip is missing: {zip_path}") from None
+    except OSError as e:
+        raise Refusal(f"the staged update zip could not be opened for its "
+                      f"checksum ({e})") from e
+    try:
+        digest = hashlib.sha256()
+        try:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        except OSError as e:
+            raise Refusal(f"the staged update zip could not be read for its "
+                          f"checksum ({e})") from e
+        actual = digest.hexdigest()
+        if actual != record["zip_sha256"]:
+            raise Refusal(f"the staged update zip failed its sha256 verification "
+                          f"(expected {record['zip_sha256'][:12]}..., got "
+                          f"{actual[:12]}...) - the download is corrupt; check "
+                          "for updates again to re-stage")
+        try:
+            handle.seek(0)
+            zf = zipfile.ZipFile(handle)
+        except (zipfile.BadZipFile, OSError) as e:
+            raise Refusal(f"the staged update zip cannot be opened ({e})") from e
+        try:
+            yield zf
+        finally:
+            # ZipFile does not close a file object handed to it.
+            try:
+                zf.close()
+            except OSError:
+                pass
+    finally:
+        handle.close()
 
 
 def _tree_size(path: Path) -> int:
@@ -295,10 +324,13 @@ def _disk_free(path: Path) -> int:
     return shutil.disk_usage(path).free
 
 
-def _verify_space(app_dir: Path, record: dict) -> None:
+def _verify_space(app_dir: Path, zf: zipfile.ZipFile) -> None:
     """Free bytes >= zip + the tree twice (staging copy + the swap's backup)."""
-    needed = (Path(record["zip_path"]).stat().st_size
-              + 2 * _tree_size(app_dir))
+    try:
+        zip_size = os.fstat(zf.fp.fileno()).st_size
+    except (AttributeError, OSError, ValueError) as e:
+        raise Refusal(f"the staged update zip could not be measured ({e})") from e
+    needed = zip_size + 2 * _tree_size(app_dir)
     free = _disk_free(app_dir)
     if free < needed:
         raise Refusal(f"not enough free space for the update: {needed:,} B "
@@ -756,7 +788,7 @@ def _apply_update(app_dir: Path, record: dict, record_path: Path,
     """The staged apply itself, under a visible ownership marker."""
     _sweep_stale_updater_copy(record)
     with _verify_zip(record) as zf:
-        _verify_space(app_dir, record)
+        _verify_space(app_dir, zf)
         _stage_new_tree(staging, record, app_dir, zf)
 
     _write_record(record_path, record, "applying")
