@@ -8,6 +8,7 @@ verification, loads necessary resources like fonts, and launches the system
 tray icon controller.
 """
 import ctypes
+import os
 import sys
 
 from PySide6.QtCore import QLockFile, Qt
@@ -15,6 +16,12 @@ from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 from config import APP_CONFIG
+from portable_common import (ALREADY_RUNNING_EXIT, HANDOFF_FAILED_EXIT,
+                             PORTABLE_DATA_DIR_NAME, UPDATE_READY_TOKEN_ENV,
+                             await_update_ready, heal_interrupted_update,
+                             live_update_owner, record_boot_failure,
+                             relaunch_app, signal_update_ready,
+                             update_scratch_dirs, valid_update_token)
 from utils.asset_loader import verify_assets, load_fonts
 from utils.json_settings import JsonSettings
 from utils.logger import install_qt_message_handler, setup_logging
@@ -24,20 +31,292 @@ from ui.widgets.confirm_dialog import ConfirmDialog
 from ui.windows.tutorial_window import TutorialWindow
 
 logger = setup_logging(__name__)
+# The Qt-free heal module cannot import utils.logger (that imports config),
+# so its wait-start diagnostics ride the shared handlers from here.
+setup_logging("portable_common")
+
+def _handoff_failure_notice() -> None:
+    """A native message box: no QApplication exists yet at handoff time."""
+    try:
+        ctypes.windll.user32.MessageBoxW(
+            None, "بروزرسانی اعمال شد. لطفا برنامه را دوباره اجرا کنید.",
+            APP_CONFIG.APP_NAME, 0x00000040)  # MB_ICONINFORMATION
+    except Exception:
+        # The handoff failure path must never break the exit itself; the
+        # log line beside it carries the same fact.
+        pass
+
+
+def _ensure_qapp(app):
+    """Build the one QApplication on first need.
+
+    QApplication is constructed only after the lock and the boot heal; the
+    early handoff may exit without ever creating one (its failure notice is
+    native). Branches that need a themed notice ask for it here.
+    """
+    if app is not None:
+        return app
+    QApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    return app
+
+
+def _log_portable_fallback_reason() -> None:
+    reason = getattr(APP_CONFIG, "PORTABLE_FALLBACK_REASON", "")
+    if reason:
+        logger.warning(reason)
+
+
+def _manual_recovery_notice_args(app_dir):
+    """The failed Data-restore notice: names the actual backup sibling and,
+    when something already stands at Data, tells the user to move it aside
+    without deleting it before restoring the backup's Data. Built before
+    any replacement Data folder exists so the wording matches the disk."""
+    _, backup = update_scratch_dirs(app_dir)
+    live_data = app_dir / PORTABLE_DATA_DIR_NAME
+    detail = "بروزرسانی وسط جابجایی پوشه داده ها نیمه کاره قطع شده است. "
+    if live_data.exists():
+        detail += (f"برنامه را ببندید، مسیر {PORTABLE_DATA_DIR_NAME} فعلی را "
+                   f"بدون حذف کردن کنار بگذارید، سپس پوشه "
+                   f"{PORTABLE_DATA_DIR_NAME} را از داخل {backup} کنار فایل "
+                   f"های برنامه منتقل کنید.")
+    else:
+        detail += (f"برای بازیابی دستی، پوشه {PORTABLE_DATA_DIR_NAME} را از "
+                   f"داخل {backup} کنار فایل های برنامه منتقل کنید.")
+    return ("بروزرسانی", f"داده های شما در پوشه {backup} است.",
+            {"detail": detail, "danger": True,
+             "glyph": APP_CONFIG.FAS.FA_CIRCLE_EXCLAMATION})
+
+
+def _manual_recovery_notice(app_dir) -> None:
+    title, message, kwargs = _manual_recovery_notice_args(app_dir)
+    ConfirmDialog.notify(None, title, message, **kwargs)
+
 
 def main():
     """Initialize and run the ShamsiTray application."""
 
-    QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    # Single-instance guard, acquired BEFORE QApplication construction and
+    # any user-state work - including the portable boot self-heal below.
+    # Without it, the installer's auto-run plus a manual launch produce two
+    # tray icons racing on the same settings and events files; with it, a
+    # boot racing a live updater's swap cannot heal under that swap
+    # (contention skips the heal entirely - the instance holding the lock
+    # either has healthy data or ran its own heal at its own boot). For an
+    # installed copy the lock file lives inside the user-data dir, so that
+    # dir must exist first; for a portable copy the lock lives in the
+    # machine's temp dir, so taking it pre-creates nothing the heal needs to
+    # observe absent. The lock must also cover the one-time registry->JSON
+    # migration, and auto-heals when a crashed process leaves it behind
+    # (QLockFile tests staleness itself).
+    if not APP_CONFIG.IS_PORTABLE_BUILD:
+        APP_CONFIG.ensure_user_data_dirs()
+    ready_token = valid_update_token(
+        os.environ.get(UPDATE_READY_TOKEN_ENV))
+    manual_portable = (ready_token is None
+                       and APP_CONFIG.IS_PORTABLE_BUILD
+                       and APP_CONFIG.APP_DIR)
+    if manual_portable:
+        # A manual launch must not take the successor's lock while an updater
+        # owns the swap/launch-confirm window (the updater's own child would
+        # exit on contention before running a check). It yields until the
+        # updater removes its ownership marker, without creating Data or
+        # logging; busy means the cap expired with the updater still alive.
+        if await_update_ready(APP_CONFIG.APP_DIR):
+            sys.exit(1)
+    app = None
+    lock = QLockFile(str(APP_CONFIG.instance_lock_path()))
+    # The lock guards the app for its whole runtime, so it must never expire by
+    # age: Qt documents that a resource protected indefinitely should always
+    # call setStaleLockTime(0). Zero only turns the timestamp expiry off - a
+    # lock whose owner is gone is still detected and healed through the pid
+    # check, so a crashed instance does not block the next launch.
+    lock.setStaleLockTime(0)
+    while True:
+        if not lock.tryLock(0):
+            if lock.error() != QLockFile.LockError.LockFailedError:
+                # A lock failure other than contention has a cause of its own: an
+                # unwritable temp/data dir (PermissionError) or a full disk
+                # (UnknownError) fails the lock with no other instance around, and
+                # reporting that as "already running" while exiting 0 would make
+                # the launch look fine while nothing actually started. For a
+                # portable copy the interrupted-update repair still runs first:
+                # the lock's failure says nothing about Data, and the repair must
+                # run before any log write can pre-create the dirs it needs
+                # absent (the repair itself never logs). The dirs are created
+                # after the repair so the log gets a sink.
+                heal = None
+                if APP_CONFIG.IS_PORTABLE_BUILD and APP_CONFIG.APP_DIR:
+                    if ready_token is not None:
+                        heal = heal_interrupted_update(
+                            APP_CONFIG.APP_DIR,
+                            running_version=APP_CONFIG.APP_VERSION,
+                            launched_by_updater=True)
+                    else:
+                        heal = heal_interrupted_update(APP_CONFIG.APP_DIR)
+                if heal is not None and heal.updater_busy:
+                    # The updater still owns the mid-swap tree; leave every file
+                    # untouched and exit without creating Data.
+                    sys.exit(1)
+                if heal is not None and heal.data_error:
+                    # Leave Data absent so a later boot can retry the restore.
+                    # The danger notice names the actual backup sibling and the
+                    # manual move; raw OSError text stays out of the dialog, and
+                    # an updater-launched copy shows nothing so no modal blocks
+                    # its launch-confirm window. The rotating log lives inside
+                    # Data, so the temp-side sink keeps the failure diagnosable
+                    # without pre-creating the absent folder.
+                    record_boot_failure(
+                        f"portable boot heal: Data restore failed: "
+                        f"{heal.data_error}")
+                    if ready_token is None:
+                        app = _ensure_qapp(app)
+                        _manual_recovery_notice(APP_CONFIG.APP_DIR)
+                    sys.exit(1)
+                APP_CONFIG.ensure_user_data_dirs()
+                _log_portable_fallback_reason()
+                logger.error(f"Cannot acquire the single-instance lock ({lock.error().name}); exiting.")
+                if ready_token is None:
+                    app = _ensure_qapp(app)
+                    ConfirmDialog.notify(
+                        None, "خطای اجرا",
+                        "برنامه نتوانست قفل اجرا را ایجاد کند. دسترسی به پوشه داده‌ها را بررسی کنید.",
+                        glyph=APP_CONFIG.FAS.FA_CIRCLE_EXCLAMATION,
+                        danger=True)
+                sys.exit(1)
+            logger.warning("Another ShamsiTray instance is already running; exiting.")
+            if ready_token is not None:
+                # The updater's launch-confirm reads this code as "another
+                # instance already runs the updated tree"; a modal notice would
+                # only hold the process alive past that window.
+                sys.exit(ALREADY_RUNNING_EXIT)
+            app = _ensure_qapp(app)
+            ConfirmDialog.notify(None, "اجرای برنامه",
+                                 "یک نسخه دیگر از برنامه در حال اجرا است.",
+                                 glyph=APP_CONFIG.FAS.FA_CIRCLE_INFO)
+            # A distinct code, not 0: the portable updater's launch-confirm
+            # window reads ANY exit as a crashed boot and would roll back a
+            # good update - this one means "another instance already runs the
+            # updated tree" there.
+            sys.exit(ALREADY_RUNNING_EXIT)
+        # The updater may have published its ownership marker between the
+        # pre-lock wait and taking the lock; holding the lock through its
+        # launch-confirm window would starve the updater's own child. Yield
+        # again, then retry the lock once it settles.
+        if manual_portable and live_update_owner(APP_CONFIG.APP_DIR):
+            lock.unlock()
+            if await_update_ready(APP_CONFIG.APP_DIR):
+                sys.exit(1)
+            continue
+        break
 
-    app = QApplication(sys.argv)
-    app.setQuitOnLastWindowClosed(False)
+    launched_by_updater = ready_token is not None
+    pending_notices = []
+
+    def show_notice(title, message, **kwargs):
+        # A boot launched by the updater must reach its ready signal before
+        # any modal notice blocks the event loop; notices show right after.
+        if launched_by_updater:
+            pending_notices.append((title, message, kwargs))
+        else:
+            ConfirmDialog.notify(None, title, message, **kwargs)
+
+    # The portable boot self-heal, now under the lock: the interrupted-update
+    # repair only observes the user's store ABSENT, so no data-dir
+    # pre-creation may happen ahead of it - the logger's file handler is
+    # delayed (delay=True) precisely so neither its import-time build nor a
+    # first record can create the dirs first, and the lock-failure paths
+    # above order their own writes the same way. Inside the repair, a record
+    # the updater may still be acting on makes the boot WAIT for it to settle
+    # (heal_interrupted_update) instead of repairing under a live swap. A
+    # busy or failed-restore verdict exits before the ensure below, leaving
+    # Data absent for the next boot; a clean heal has repaired the store, so
+    # pre-creating the dirs is just what every boot already did.
+    heal = None
+    if APP_CONFIG.IS_PORTABLE_BUILD and APP_CONFIG.APP_DIR:
+        if launched_by_updater:
+            heal = heal_interrupted_update(
+                APP_CONFIG.APP_DIR,
+                running_version=APP_CONFIG.APP_VERSION,
+                launched_by_updater=True)
+        else:
+            heal = heal_interrupted_update(
+                APP_CONFIG.APP_DIR,
+                running_version=APP_CONFIG.APP_VERSION)
+    if heal is not None and heal.updater_busy:
+        # The settle cap expired with the updater still live: it still owns
+        # the mid-swap tree and may resume at any moment. Exit nonzero without
+        # restoring, consuming, logging into or creating Data so the swap
+        # is not disturbed; the next launch retries the heal.
+        sys.exit(1)
+    if heal is not None and heal.handoff_required:
+        # This boot healed AFTER the updater's swap: the tree on disk holds
+        # the target version and this process is still the old image. Hand
+        # the boot over - release the lock, spawn the updated exe, exit.
+        # The spawned exe runs its own (no-op) heal and takes the lock back.
+        if heal.apply_wait_s > 0:
+            logger.info("portable boot heal: waited %.1fs for the updater to "
+                        "settle (reason=%s).", heal.apply_wait_s,
+                        heal.apply_settle_reason)
+        logger.info("portable boot heal: the staged update is live on disk "
+                    "while this process is the old image; handing off.")
+        lock.unlock()
+        try:
+            relaunch_app(APP_CONFIG.APP_DIR)
+        except OSError as e:
+            logger.error("portable handoff: relaunching the updated app "
+                         "failed (%s).", e)
+            _handoff_failure_notice()
+            sys.exit(HANDOFF_FAILED_EXIT)
+        # The updated tree takes the boot from here; this process is done.
+        return 0
+    if heal is not None and heal.data_error:
+        # Stop before ensure_user_data_dirs can create a replacement Data
+        # folder over the absent one: leaving Data absent lets a later boot
+        # retry the restore. A manual launch reports the manual recovery
+        # path (its wording is built before any replacement folder exists);
+        # an updater-launched boot exits without signaling readiness so the
+        # updater rolls the apply back and the notice stays unshown. The
+        # rotating log lives inside Data, so the temp-side sink is the only
+        # place the OSError text can be recorded without creating it.
+        record_boot_failure(
+            f"portable boot heal: Data restore failed: {heal.data_error}")
+        if not launched_by_updater:
+            app = _ensure_qapp(app)
+            _manual_recovery_notice(APP_CONFIG.APP_DIR)
+        sys.exit(1)
+    APP_CONFIG.ensure_user_data_dirs()
+    if heal is not None:
+        # The waited boot is the diagnosable case ("the app took a while to
+        # start"): the seconds and the verdict go to the log even when the
+        # settle ended without a repair to report.
+        if heal.apply_wait_s > 0:
+            logger.info("portable boot heal: waited %.1fs for the updater to "
+                        "settle (reason=%s).", heal.apply_wait_s,
+                        heal.apply_settle_reason)
+        if heal.record_consumed or heal.data_restored:
+            logger.info("portable boot heal: %s", heal)
+        if heal.data_restored:
+            logger.info("portable boot heal: Data restored from the backup sibling.")
+        if heal.version_read_failed:
+            # Diagnostics AFTER the ensure: a handoff verdict that could not
+            # read the updated exe's version refused it, and the boot
+            # proceeds as plain - the user should find that in the log.
+            logger.warning("portable boot heal: the updated exe's version "
+                           "could not be read; no handoff was attempted.")
+    _log_portable_fallback_reason()
+
     # Route Qt's own diagnostics into the rotating log and drop the two
     # known-benign internals warnings (QSslSocket teardown, QSS font resolve)
     # that kept popping up as stderr noise after normal operations.
     install_qt_message_handler()
 
-    logger.info(f"Starting {APP_CONFIG.APP_NAME} v{APP_CONFIG.APP_VERSION}")
+    logger.info(f"Starting {APP_CONFIG.APP_NAME} v{APP_CONFIG.APP_VERSION} "
+                f"({'portable' if APP_CONFIG.IS_PORTABLE_BUILD else 'installed'} flavor)")
+
+    app = _ensure_qapp(app)
 
     try:
         verify_assets()
@@ -77,40 +356,6 @@ def main():
                              danger=True, glyph=APP_CONFIG.FAS.FA_CIRCLE_EXCLAMATION)
         sys.exit(1)
 
-    # Single-instance guard, acquired BEFORE any user-state work: without it, the
-    # installer's auto-run plus a manual launch produce two tray icons racing on
-    # the same settings and events files. The lock must also cover the one-time
-    # registry->JSON migration, which is exactly the kind of stateful step two
-    # near-simultaneous launches could both run before either acquired a later
-    # lock. The lock lives in the user-data dir and auto-heals when a crashed
-    # process leaves it behind (QLockFile tests staleness itself).
-    APP_CONFIG.ensure_user_data_dirs()
-    lock = QLockFile(str(APP_CONFIG.USER_DATA_DIR / "app.lock"))
-    # The lock guards the app for its whole runtime, so it must never expire by
-    # age: Qt documents that a resource protected indefinitely should always
-    # call setStaleLockTime(0). Zero only turns the timestamp expiry off - a
-    # lock whose owner is gone is still detected and healed through the pid
-    # check, so a crashed instance does not block the next launch.
-    lock.setStaleLockTime(0)
-    if not lock.tryLock(0):
-        if lock.error() != QLockFile.LockError.LockFailedError:
-            # A lock failure other than contention has a cause of its own: an
-            # unwritable data dir (PermissionError) or a full disk
-            # (UnknownError) fails the lock with no other instance around, and
-            # reporting that as "already running" while exiting 0 would make
-            # the launch look fine while nothing actually started.
-            logger.error(f"Cannot acquire the single-instance lock ({lock.error().name}); exiting.")
-            ConfirmDialog.notify(None, "خطای اجرا",
-                                 "برنامه نتوانست قفل اجرا را ایجاد کند. دسترسی به پوشه داده‌ها را بررسی کنید.",
-                                 glyph=APP_CONFIG.FAS.FA_CIRCLE_EXCLAMATION,
-                                 danger=True)
-            sys.exit(1)
-        logger.warning("Another ShamsiTray instance is already running; exiting.")
-        ConfirmDialog.notify(None, "اجرای برنامه",
-                             "یک نسخه دیگر از برنامه در حال اجرا است.",
-                             glyph=APP_CONFIG.FAS.FA_CIRCLE_INFO)
-        sys.exit(0)
-
     settings = JsonSettings()
     migrate_from_registry(settings)
 
@@ -122,8 +367,8 @@ def main():
     # the settings they change in this run look saved and are gone at exit.
     if settings.recovery_backup:
         if settings.read_only:
-            ConfirmDialog.notify(
-                None, "خطا در ذخیره تنظیمات",
+            show_notice(
+                "خطا در ذخیره تنظیمات",
                 "فایل تنظیمات قابل خواندن نیست و امکان تهیه نسخه پشتیبان از آن وجود ندارد.",
                 detail="برای جلوگیری از آسیب به فایل اصلی، ذخیره تنظیمات در این اجرای برنامه "
                        "غیرفعال شده است. تغییراتی که اکنون در تنظیمات ایجاد می‌کنید، پس از بستن "
@@ -132,16 +377,35 @@ def main():
             logger.warning("Settings are read-only: the unreadable store could not be kept aside, "
                            "so no preference change will be saved this session.")
         else:
-            ConfirmDialog.notify(
-                None, "بازنشانی تنظیمات",
+            show_notice(
+                "بازنشانی تنظیمات",
                 "فایل تنظیمات خوانده نشد و تنظیمات به حالت پیش‌فرض بازگشت.",
                 detail=f"فایل قبلی با نام «{settings.recovery_backup}» در پوشه داده‌های برنامه نگه داشته شد.",
                 glyph=APP_CONFIG.FAS.FA_CIRCLE_INFO)
             logger.warning(f"Settings were reset; the unreadable store is at {settings.recovery_backup!r}.")
 
-    tray_icon = SystemTrayIcon(settings=settings)
+    # User-facing half of the portable boot self-heal (the repair itself ran
+    # before ensure_user_data_dirs, above). The .old backup is never deleted
+    # and never renamed by the app - its fate stays with the user.
+    if heal is not None and heal.data_restored:
+        _, backup = update_scratch_dirs(APP_CONFIG.APP_DIR)
+        show_notice(
+            "بروزرسانی", "داده های شما بازیابی شد.",
+            detail=f"پوشه {backup} نسخه قبلی برنامه را نگه می دارد؛ "
+                   f"بعد از بررسی می توانید حذفش کنید.",
+            glyph=APP_CONFIG.FAS.FA_CIRCLE_INFO)
+
+    tray_icon = SystemTrayIcon(settings=settings,
+                              launched_by_updater=launched_by_updater)
     tray_icon.show()
     logger.info("System tray icon initialized")
+    if ready_token is not None:
+        if signal_update_ready(ready_token):
+            logger.info("Signaled updater readiness.")
+        else:
+            logger.warning("Could not signal updater readiness.")
+    for title, message, kwargs in pending_notices:
+        ConfirmDialog.notify(None, title, message, **kwargs)
 
     if not settings.value(APP_CONFIG.TUTORIAL_SHOWN_SETTING_KEY, False, type=bool):
         logger.info("First run detected: Showing tutorial window")

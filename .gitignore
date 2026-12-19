@@ -11,6 +11,9 @@ __pycache__/
 build/
 !build/
 !build/*
+# PyInstaller's default ad-hoc workpaths (the freeze's analysis tocs/pyz)
+build/ShamsiTray/
+build/seatbelt_probe/
 develop-eggs/
 dist/
 downloads/

@@ -37,7 +37,10 @@ def migrate_from_registry(settings: JsonSettings, legacy=None) -> None:
     Idempotent: skipped entirely when the flag is already set. JSON values win if
     both stores hold data (i.e. the app already ran on the new store): a setting
     is only copied when the JSON store does not have that key yet, and the event
-    store is only written when it does not exist yet. On failure the flag is not
+    store is only written when it does not exist yet. A portable copy never
+    copies the local registry's event blob onto its drive (it skips that key
+    and the event migration; events ride only the event manager's explicit
+    import). On failure the flag is not
     set, so the next launch retries. ``legacy`` may be injected (anything with
     ``.value(key)``); it defaults to QSettings.
     """
@@ -51,6 +54,13 @@ def migrate_from_registry(settings: JsonSettings, legacy=None) -> None:
     migrated: list = []
     try:
         for key in _SETTING_KEYS:
+            # The autostart preference belongs to the flavor that registered
+            # the Run entry: a portable copy starting on this machine must not
+            # inherit the installed copy's opt-in (config's flavor-scoped
+            # autostart policy) - the copied Run value would silently point a
+            # second copy into a path that may not even exist here.
+            if key == APP_CONFIG.AUTO_START_SETTING_KEY and APP_CONFIG.IS_PORTABLE_BUILD:
+                continue
             value = legacy.value(key)
             # JSON wins: a key already living in the JSON store (the app ran
             # on the new store before, or a partial migration retried) must
@@ -63,7 +73,13 @@ def migrate_from_registry(settings: JsonSettings, legacy=None) -> None:
         logger.error(f"Registry settings migration failed (will retry on next launch): {e}")
         return
 
-    if not _migrate_user_events(legacy):
+    if APP_CONFIG.IS_PORTABLE_BUILD:
+        # The legacy event blob belongs to this Windows profile, not the
+        # portable drive: copying it onto removable media would move private
+        # calendar data there without the user asking. Events reach a
+        # portable copy only through the event manager's explicit import.
+        logger.info("Portable copy: skipping automatic registry event migration.")
+    elif not _migrate_user_events(legacy):
         logger.error("User events migration failed (will retry on next launch).")
         return
 

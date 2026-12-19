@@ -479,7 +479,9 @@ def test_auto_popup_without_holiday_refresh_has_no_extra_line(tray, monkeypatch)
 
 def test_download_update_wires_dialog_and_installer(tray, monkeypatch):
     """The dialog cancel signal must be wired to cancel_download and the
-    installer download must target ShamsiTraySetup-<version>.exe."""
+    download must target the asset's own release name (the offer URL's
+    basename) - a reused copy is the file the release shipped, never a
+    renamed stand-in."""
     canceled_slots = []
 
     class FakeDialog:
@@ -530,13 +532,15 @@ def test_download_update_wires_dialog_and_installer(tray, monkeypatch):
 
     monkeypatch.setattr(tray, "_tray_screen", _counted_screen)
     download_calls = []
-    monkeypatch.setattr(tray.update_checker, "download_installer",
-                        lambda url, dest, sha: download_calls.append((url, dest, sha)) or True)
+    monkeypatch.setattr(tray.update_checker, "download_update",
+                        lambda url, dest, sha, ver:
+                        download_calls.append((url, dest, sha, ver)) or True)
 
-    tray._download_update("1.4.1", "http://x/installer.exe", "sha")
+    tray._download_update("1.4.1", "http://x/ShamsiTraySetup-1.4.1.exe", "sha")
 
     assert len(download_calls) == 1
-    url, dest, sha = download_calls[0]
+    url, dest, sha, ver = download_calls[0]
+    assert ver == "1.4.1"
     assert dest.name == "ShamsiTraySetup-1.4.1.exe"
     # The Downloads dir is missing in this container; the app falls back to
     # the (temp) user-data dir rather than failing.
@@ -574,27 +578,216 @@ def test_download_progress_forwards_to_dialog(tray):
     assert tray._download_dialog.updates == [(25, 100)]
 
 
-def test_installer_downloaded_runs_installer_on_confirm(tray, monkeypatch):
+def test_update_downloaded_runs_installer_on_confirm(tray, monkeypatch):
     monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
                         staticmethod(lambda *a, **k: True))
     opened = []
     monkeypatch.setattr(controller_module.QDesktopServices, "openUrl",
                         staticmethod(lambda url: opened.append(url)))
     tray._download_dialog = None
-    tray._on_installer_downloaded("/tmp/ShamsiTraySetup-9.9.9.exe")
+    tray._on_update_downloaded("/tmp/ShamsiTraySetup-9.9.9.exe", "9.9.9")
     assert len(opened) == 1
     assert opened[0].toString().endswith("ShamsiTraySetup-9.9.9.exe")
     assert tray._download_dialog is None
 
 
-def test_installer_downloaded_deferred_on_decline(tray, monkeypatch):
+def test_update_downloaded_deferred_on_decline(tray, monkeypatch):
     monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
                         staticmethod(lambda *a, **k: False))
     opened = []
     monkeypatch.setattr(controller_module.QDesktopServices, "openUrl",
                         staticmethod(lambda url: opened.append(url)))
-    tray._on_installer_downloaded("/tmp/installer.exe")
+    tray._on_update_downloaded("/tmp/installer.exe", "9.9.9")
     assert opened == []  # installer NOT launched without consent
+
+
+# --- portable flavor: the downloaded zip stages through the updater --------------
+
+
+def test_update_downloaded_portable_stages_and_quits_after_launch(
+        tray, monkeypatch):
+    """The portable fork renames the file to its identity: quit is the LAST
+    step, after stage_and_launch returned - i.e. only once the OS accepted
+    the updater launch. The order here is the whole safety property."""
+    order = []
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", r"D:\ShamsiTrayPortable")
+    monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
+                        staticmethod(lambda *a, **k: True))
+    monkeypatch.setattr(controller_module.portable_update,
+                        "stage_and_launch",
+                        lambda app_dir, zip_path, version, sha256: order.append(
+                            ("stage", str(app_dir), str(zip_path), version,
+                             sha256)))
+    monkeypatch.setattr(controller_module.QApplication, "quit",
+                        staticmethod(lambda: order.append("quit")))
+    tray._on_update_downloaded(
+        r"C:\Downloads\ShamsiTrayPortable-9.9.9.zip", "9.9.9", "ab" * 32)
+
+    assert order == [("stage", r"D:\ShamsiTrayPortable",
+                      r"C:\Downloads\ShamsiTrayPortable-9.9.9.zip", "9.9.9.0",
+                      "ab" * 32),
+                     "quit"]
+
+
+def test_update_downloaded_portable_keeps_release_label_for_ask(
+        tray, monkeypatch):
+    """The user sees the release label; staging gets the numeric bundle target."""
+    asked, staged = [], []
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", r"D:\ShamsiTrayPortable")
+    monkeypatch.setattr(
+        controller_module.ConfirmDialog, "ask",
+        staticmethod(lambda *a, **k: asked.append(a) or True))
+    monkeypatch.setattr(
+        controller_module.portable_update, "stage_and_launch",
+        lambda app_dir, zip_path, version, sha256: staged.append(version))
+    monkeypatch.setattr(controller_module.QApplication, "quit",
+                        staticmethod(lambda: None))
+
+    tray._on_update_downloaded(r"C:\Downloads\bundle.zip", "1.4.2")
+
+    assert "1.4.2" in asked[0][2]
+    assert staged == ["1.4.2.0"]
+
+
+def test_update_downloaded_portable_derives_numeric_target_from_suffixed_label(
+        tray, monkeypatch):
+    """A stable release with a suffix still applies: the prompt shows the
+    release label and staging receives its numeric base's version resource."""
+    asked, staged = [], []
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", r"D:\ShamsiTrayPortable")
+    monkeypatch.setattr(
+        controller_module.ConfirmDialog, "ask",
+        staticmethod(lambda *a, **k: asked.append(a) or True))
+    monkeypatch.setattr(
+        controller_module.portable_update, "stage_and_launch",
+        lambda app_dir, zip_path, version, sha256: staged.append(version))
+    monkeypatch.setattr(controller_module.QApplication, "quit",
+                        staticmethod(lambda: None))
+
+    tray._on_update_downloaded(r"C:\Downloads\bundle.zip", "v1.4.2-hotfix")
+
+    assert "v1.4.2-hotfix" in asked[0][2]
+    assert staged == ["1.4.2.0"]
+
+
+def test_update_downloaded_portable_refuses_a_non_numeric_target(
+        tray, monkeypatch):
+    """A label with no numeric base has no version resource target: staging
+    would make the updater refuse after the tray quit, so refuse here."""
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", r"D:\ShamsiTrayPortable")
+    monkeypatch.setattr(
+        controller_module.ConfirmDialog, "ask",
+        staticmethod(lambda *a, **k: pytest.fail("must not ask")))
+    monkeypatch.setattr(
+        controller_module.portable_update, "stage_and_launch",
+        lambda *a, **k: pytest.fail("must not stage"))
+    notices = []
+    monkeypatch.setattr(
+        controller_module.ConfirmDialog, "notify",
+        staticmethod(lambda parent, title, msg, detail='', **k:
+                     notices.append((msg, detail, k))))
+    quits = []
+    monkeypatch.setattr(controller_module.QApplication, "quit",
+                        staticmethod(lambda: quits.append(True)))
+
+    tray._on_update_downloaded(r"C:\Downloads\bundle.zip", "nightly")
+
+    assert len(notices) == 1
+    msg, detail, kwargs = notices[0]
+    assert msg == "بروزرسانی اعمال نشد."
+    assert "nightly" in detail
+    assert kwargs.get("danger") is True
+    assert quits == []
+
+
+def test_update_downloaded_portable_refuses_components_above_16_bits(
+        tray, monkeypatch):
+    """A target with any component above 65535 can never match a Windows
+    VERSIONINFO resource; refuse before asking/staging/quit."""
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", r"D:\ShamsiTrayPortable")
+    monkeypatch.setattr(
+        controller_module.ConfirmDialog, "ask",
+        staticmethod(lambda *a, **k: pytest.fail("must not ask")))
+    monkeypatch.setattr(
+        controller_module.portable_update, "stage_and_launch",
+        lambda *a, **k: pytest.fail("must not stage"))
+    notices = []
+    monkeypatch.setattr(
+        controller_module.ConfirmDialog, "notify",
+        staticmethod(lambda parent, title, msg, detail='', **k:
+                     notices.append((msg, detail, k))))
+    quits = []
+    monkeypatch.setattr(controller_module.QApplication, "quit",
+                        staticmethod(lambda: quits.append(True)))
+
+    tray._on_update_downloaded(r"C:\Downloads\bundle.zip", "1.65536.0")
+
+    assert len(notices) == 1
+    msg, detail, kwargs = notices[0]
+    assert msg == "بروزرسانی اعمال نشد."
+    assert "1.65536.0" in detail
+    assert kwargs.get("danger") is True
+    assert quits == []
+
+
+def test_update_downloaded_portable_decline_never_stages(tray, monkeypatch):
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", r"D:\ShamsiTrayPortable")
+    monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
+                        staticmethod(lambda *a, **k: False))
+
+    def must_not_stage(*a, **k):
+        raise AssertionError("a declined apply must never stage anything")
+
+    monkeypatch.setattr(controller_module.portable_update, "stage_and_launch",
+                        must_not_stage)
+    quits = []
+    monkeypatch.setattr(controller_module.QApplication, "quit",
+                        staticmethod(lambda: quits.append(True)))
+    tray._on_update_downloaded(
+        r"C:\Downloads\ShamsiTrayPortable-9.9.9.zip", "9.9.9")
+
+    assert quits == []
+
+
+def test_update_downloaded_portable_failure_notifies_and_stays(
+        tray, monkeypatch):
+    """A refused staging never kills the app: the themed notice carries the
+    reason and quit is never reached."""
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", r"D:\ShamsiTrayPortable")
+    monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
+                        staticmethod(lambda *a, **k: True))
+    monkeypatch.setattr(
+        controller_module.portable_update, "stage_and_launch",
+        lambda *a, **k: (_ for _ in ()).throw(
+            controller_module.portable_update.PortableApplyError(
+                "temp updater copy could not be staged (locked file)")))
+
+    notices = []
+    monkeypatch.setattr(
+        controller_module.ConfirmDialog, "notify",
+        staticmethod(
+            lambda parent, title, msg, detail='', **k:
+            notices.append((title, msg, detail, k))))
+
+    quits = []
+    monkeypatch.setattr(controller_module.QApplication, "quit",
+                        staticmethod(lambda: quits.append(True)))
+    tray._on_update_downloaded(
+        r"C:\Downloads\ShamsiTrayPortable-9.9.9.zip", "9.9.9")
+
+    assert len(notices) == 1
+    title, msg, detail, kwargs = notices[0]
+    assert msg == "بروزرسانی اعمال نشد."
+    assert "locked file" in detail
+    assert kwargs.get("danger") is True
+    assert quits == []
 
 
 def test_download_failed_canceled_is_quiet(tray, monkeypatch):
@@ -1411,7 +1604,8 @@ def test_validate_startup_setting_early_return_off_windows(tray, fake_startup_re
 
 # --- autostart opt-out default (fresh install = ON) --------------------------------------
 
-def _boot_tray(user_data, settings_overrides=None, registry=None):
+def _boot_tray(user_data, settings_overrides=None, registry=None,
+               launched_by_updater=False):
     """Boot a tray with a fresh (or pre-seeded) settings store.
 
     Always boots against an in-memory autostart registry: the boot runs the real
@@ -1426,7 +1620,8 @@ def _boot_tray(user_data, settings_overrides=None, registry=None):
         settings.setValue(key, value)
     return SystemTrayIcon(
         settings=settings,
-        startup_registry=registry if registry is not None else FakeStartupRegistry())
+        startup_registry=registry if registry is not None else FakeStartupRegistry(),
+        launched_by_updater=launched_by_updater)
 
 
 def _patch_windows(monkeypatch):
@@ -1436,6 +1631,19 @@ def _patch_windows(monkeypatch):
     never reach the developer's real hive.
     """
     monkeypatch.setattr(controller_module.sys, "platform", "win32")
+
+
+def _patch_portable_flavor(monkeypatch, on=True):
+    """Drive the flavor verdicts the autostart policy reads at call time.
+
+    The policy asks config for the Run value name and the first-run default
+    (and the migration keys off IS_PORTABLE_BUILD), so the portable shape
+    needs no module reload - flipping the attrs before the boot is enough.
+    """
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", on)
+    monkeypatch.setattr(APP_CONFIG, "AUTOSTART_RUN_VALUE_NAME",
+                        "ShamsiTray Portable" if on else APP_CONFIG.APP_NAME)
+    monkeypatch.setattr(APP_CONFIG, "AUTOSTART_FIRST_RUN_DEFAULT", not on)
 
 
 def _executable_value():
@@ -1468,6 +1676,104 @@ def test_fresh_install_registry_failure_leaves_preference_unset(user_data, qtbot
     assert tray.is_open_at_login is False
     assert not tray.settings.contains(APP_CONFIG.AUTO_START_SETTING_KEY)
     assert fake_startup_registry.entry_exists is False
+
+
+def test_portable_first_run_defaults_autostart_off(user_data, qtbot, monkeypatch, fake_startup_registry):
+    """Portable flavor, fresh data: the first-run default is OFF - nothing is
+    ever written to the Run key (a stick must not silently turn itself on on
+    every machine it meets) and the OFF verdict is persisted so later boots
+    take the explicit-OFF path instead of re-deriving the default."""
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+
+    tray = _boot_tray(user_data, registry=fake_startup_registry)
+
+    assert tray.is_open_at_login is False
+    assert fake_startup_registry.writes == []
+    assert tray.settings.value(APP_CONFIG.AUTO_START_SETTING_KEY, True, type=bool) is False
+
+
+def test_portable_default_off_failed_delete_leaves_preference_unset(user_data, qtbot, monkeypatch, fake_startup_registry):
+    """The failing-op symmetry of the portable default: a delete that cannot
+    complete keeps the preference unset (next launch retries the default)
+    instead of persisting an OP whose outcome the registry disowns."""
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    fake_startup_registry.fail_deletes = True
+
+    tray = _boot_tray(user_data, registry=fake_startup_registry)
+
+    assert tray.is_open_at_login is False
+    assert not tray.settings.contains(APP_CONFIG.AUTO_START_SETTING_KEY)
+
+
+def test_portable_preference_off_heals_only_its_own_stale_entry(user_data, qtbot, monkeypatch, fake_startup_registry):
+    """An explicit OFF on a portable copy heals a stale Run entry naming this
+    copy under the portable value name and never re-enables - the portable
+    copy's whole relationship with the hive goes through its own name."""
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    fake_startup_registry.value = _executable_value()  # own stale entry
+
+    tray = _boot_tray(user_data, {APP_CONFIG.AUTO_START_SETTING_KEY: False},
+                      registry=fake_startup_registry)
+
+    assert tray.is_open_at_login is False
+    assert fake_startup_registry.deletes == 1
+    assert fake_startup_registry.writes == []
+
+
+def test_portable_explicit_off_preserves_another_copys_entry(
+        user_data, qtbot, monkeypatch, fake_startup_registry):
+    """The shared portable Run value name may point at a different portable
+    copy; this copy's explicit OFF must leave that entry alone."""
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    foreign = r'"C:\portable\ShamsiTray.exe"'
+    fake_startup_registry.value = foreign
+
+    tray = _boot_tray(user_data, {APP_CONFIG.AUTO_START_SETTING_KEY: False},
+                      registry=fake_startup_registry)
+
+    assert tray.is_open_at_login is False
+    assert fake_startup_registry.deletes == 0
+    assert fake_startup_registry.writes == []
+    assert fake_startup_registry.value == foreign
+
+
+def test_portable_default_off_removes_its_own_stale_entry(
+        user_data, qtbot, monkeypatch, fake_startup_registry):
+    """The portable first-run default OFF still heals a stale entry that
+    belongs to this copy, then persists the explicit OFF preference."""
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    fake_startup_registry.value = _executable_value()
+
+    tray = _boot_tray(user_data, registry=fake_startup_registry)
+
+    assert tray.is_open_at_login is False
+    assert fake_startup_registry.deletes == 1
+    assert fake_startup_registry.writes == []
+    assert fake_startup_registry.entry_exists is False
+    assert tray.settings.value(APP_CONFIG.AUTO_START_SETTING_KEY, True, type=bool) is False
+
+
+def test_portable_default_off_preserves_another_copys_entry(
+        user_data, qtbot, monkeypatch, fake_startup_registry):
+    """The portable first-run default OFF must not delete a Run entry owned
+    by a different portable copy sharing the same value name."""
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    foreign = r'"C:\portable\ShamsiTray.exe"'
+    fake_startup_registry.value = foreign
+
+    tray = _boot_tray(user_data, registry=fake_startup_registry)
+
+    assert tray.is_open_at_login is False
+    assert fake_startup_registry.deletes == 0
+    assert fake_startup_registry.writes == []
+    assert fake_startup_registry.value == foreign
+    assert tray.settings.value(APP_CONFIG.AUTO_START_SETTING_KEY, True, type=bool) is False
 
 
 def test_existing_disabled_preference_stays_off(user_data, qtbot, monkeypatch, fake_startup_registry):
@@ -1538,6 +1844,97 @@ def test_existing_enabled_preference_with_drifted_entry_is_repaired(user_data, q
     assert fake_startup_registry.read() == _executable_value()
 
 
+def test_portable_explicit_toggle_reassigns_another_copys_entry(
+        user_data, qtbot, monkeypatch, fake_startup_registry, tmp_path):
+    """The explicit toggle is the user's reassignment choice: it overwrites
+    another portable copy's live Run entry."""
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    other = tmp_path / "OtherCopy" / "ShamsiTray.exe"
+    other.parent.mkdir()
+    other.write_bytes(b"MZ")
+    fake_startup_registry.value = f'"{other}"'
+
+    tray = _boot_tray(user_data, {APP_CONFIG.AUTO_START_SETTING_KEY: False},
+                      registry=fake_startup_registry)
+    fake_startup_registry.reset()
+    tray._toggle_open_at_boot(True)
+
+    assert fake_startup_registry.writes == [_executable_value()]
+    assert fake_startup_registry.read() == _executable_value()
+    assert tray.is_open_at_login is True
+
+
+def test_portable_enabled_preference_leaves_another_live_copys_entry(
+        user_data, qtbot, monkeypatch, fake_startup_registry, tmp_path):
+    """Automatic ON reconciliation must not steal the shared Run entry from
+    another portable copy whose executable still exists."""
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    other = tmp_path / "OtherCopy" / "ShamsiTray.exe"
+    other.parent.mkdir()
+    other.write_bytes(b"MZ")
+    foreign = f'"{other}"'
+    fake_startup_registry.value = foreign
+
+    tray = _boot_tray(user_data, {APP_CONFIG.AUTO_START_SETTING_KEY: True},
+                      registry=fake_startup_registry)
+
+    assert tray.is_open_at_login is True
+    assert fake_startup_registry.writes == []
+    assert fake_startup_registry.value == foreign
+
+
+def test_portable_automatic_reconcile_rechecks_ownership_under_the_lock(
+        user_data, qtbot, monkeypatch, fake_startup_registry, tmp_path):
+    """Automatic ON reconciliation that read a missing entry before taking the
+    shared lock must re-check inside it: another portable copy may have
+    published its live Run entry in between, and that entry is still kept."""
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    other = tmp_path / "OtherCopy" / "ShamsiTray.exe"
+    other.parent.mkdir()
+    other.write_bytes(b"MZ")
+    foreign = f'"{other}"'
+
+    tray = _boot_tray(user_data, {APP_CONFIG.AUTO_START_SETTING_KEY: True},
+                      registry=fake_startup_registry)
+    fake_startup_registry.reset()
+    fake_startup_registry.value = foreign
+    reads = []
+    real_read = fake_startup_registry.read
+
+    def read_with_stale_first_look():
+        reads.append(None)
+        return None if len(reads) == 1 else real_read()
+
+    monkeypatch.setattr(fake_startup_registry, "read",
+                        read_with_stale_first_look)
+
+    tray._validate_and_apply_startup_setting()
+
+    assert len(reads) >= 2
+    assert fake_startup_registry.writes == []
+    assert fake_startup_registry.value == foreign
+
+
+def test_portable_enabled_preference_repairs_a_stale_entry(
+        user_data, qtbot, monkeypatch, fake_startup_registry, tmp_path):
+    """A moved stick left the entry pointing at a missing path: automatic ON
+    reconciliation repairs that stale entry to this copy."""
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    gone = tmp_path / "Gone" / "ShamsiTray.exe"
+    fake_startup_registry.value = f'"{gone}"'
+
+    tray = _boot_tray(user_data, {APP_CONFIG.AUTO_START_SETTING_KEY: True},
+                      registry=fake_startup_registry)
+
+    assert tray.is_open_at_login is True
+    assert fake_startup_registry.writes == [_executable_value()]
+    assert fake_startup_registry.read() == _executable_value()
+
+
 def test_toggle_then_restart_keeps_disabled_state(user_data, qtbot, monkeypatch, fake_startup_registry):
     """Test B/C — disable via the toggle, then reboot: the preference must
     persist and the boot path must keep it OFF (never re-default it)."""
@@ -1573,6 +1970,194 @@ def test_startup_executable_value_frozen_uses_executable(monkeypatch):
     monkeypatch.setattr(controller_module.sys, "frozen", True, raising=False)
     monkeypatch.setattr(controller_module.sys, "executable", r"C:\Program Files\ShamsiTray\ShamsiTray.exe")
     assert controller_module._startup_executable_value() == '"C:\\Program Files\\ShamsiTray\\ShamsiTray.exe"'
+
+
+def _win_short_path(path):
+    """The 8.3 spelling of `path`, or None when the volume has none."""
+    import ctypes
+    import os
+
+    if os.name != "nt":
+        return None
+    buf = ctypes.create_unicode_buffer(32768)
+    n = ctypes.windll.kernel32.GetShortPathNameW(
+        str(path), buf, len(buf))
+    if not n:
+        return None
+    short = buf.value
+    if os.path.normcase(short) == os.path.normcase(str(path)):
+        return None
+    return short
+
+
+def test_same_startup_executable_accepts_spelling_variants():
+    import os
+
+    exe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "x.exe")
+    expected = f'"{exe}"'
+    assert controller_module._same_startup_executable(f'"{exe}"', expected)
+    assert controller_module._same_startup_executable(
+        str(exe).upper() if os.name == "nt" else exe, expected)
+    assert controller_module._same_startup_executable(
+        str(exe).replace("\\", "/"), expected)
+
+
+def test_same_startup_executable_resolves_short_and_long_spellings(tmp_path):
+    """An 8.3 spelling of this copy's exe is still this copy's entry."""
+    exe = tmp_path / "ShamsiTray.exe"
+    exe.write_bytes(b"MZ")
+    short = _win_short_path(exe)
+    if short is None:
+        pytest.skip("this volume has no 8.3 short names")
+
+    assert controller_module._same_startup_executable(f'"{short}"', f'"{exe}"')
+    assert controller_module._same_startup_executable(f'"{exe}"', f'"{short}"')
+
+
+def test_same_startup_executable_rejects_a_different_existing_copy(tmp_path):
+    one = tmp_path / "One" / "ShamsiTray.exe"
+    two = tmp_path / "Two" / "ShamsiTray.exe"
+    for exe in (one, two):
+        exe.parent.mkdir()
+        exe.write_bytes(b"MZ")
+
+    assert not controller_module._same_startup_executable(
+        f'"{one}"', f'"{two}"')
+
+
+def test_same_startup_executable_rejects_a_hard_link_in_another_folder(
+        tmp_path):
+    """Same file identity in a different folder is still another copy's path;
+    identity alone must not authorize deleting its Run entry."""
+    import os
+
+    one = tmp_path / "One" / "ShamsiTray.exe"
+    two = tmp_path / "Two" / "ShamsiTray.exe"
+    one.parent.mkdir()
+    two.parent.mkdir()
+    one.write_bytes(b"MZ")
+    try:
+        os.link(one, two)
+    except OSError as exc:
+        pytest.skip(f"hard links unavailable: {exc}")
+    assert os.path.samefile(one, two)
+
+    assert not controller_module._same_startup_executable(
+        f'"{two}"', f'"{one}"')
+
+
+def test_same_startup_executable_is_conservative_for_missing_paths(tmp_path):
+    """An entry whose identity cannot be established is never treated as ours
+    (the portable OFF must not delete another copy's unknown entry)."""
+    missing_one = tmp_path / "Gone" / "ShamsiTray.exe"
+    missing_two = tmp_path / "Other" / "ShamsiTray.exe"
+
+    assert not controller_module._same_startup_executable(
+        f'"{missing_one}"', f'"{missing_two}"')
+    assert controller_module._same_startup_executable(
+        f'"{missing_one}"', f'"{missing_one}"')
+
+
+def test_portable_autostart_op_refuses_while_the_shared_lock_is_held(
+        tray, fake_startup_registry, monkeypatch):
+    """The host-wide autostart lock serializes Run-value reads/writes across
+    copies; while another holder keeps it past the bounded wait the op
+    refuses (False) and touches neither the registry nor the value."""
+    import portable_common as pc
+
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    monkeypatch.setattr(pc, "AUTOSTART_LOCK_WAIT_S", 0.05)
+    fake_startup_registry.value = _executable_value()
+    fake_startup_registry.reset()
+
+    with pc.autostart_run_lock(APP_CONFIG.AUTOSTART_RUN_VALUE_NAME):
+        assert tray._set_startup_registry(False) is False
+        assert tray._set_startup_registry(True) is False
+
+    assert fake_startup_registry.value == _executable_value()
+    assert fake_startup_registry.deletes == 0
+    assert fake_startup_registry.writes == []
+    assert fake_startup_registry.reads == 0
+
+
+def test_portable_autostart_op_refuses_when_the_lock_cannot_be_opened(
+        tray, fake_startup_registry, monkeypatch, tmp_path):
+    """A lock-setup OSError is a refused op (False), never a startup crash;
+    the registry is left untouched."""
+    import portable_common as pc
+
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    monkeypatch.setattr(
+        pc, "autostart_lock_path",
+        lambda value_name: tmp_path / "missing" / "autostart.lock")
+    fake_startup_registry.value = _executable_value()
+    fake_startup_registry.reset()
+
+    assert tray._set_startup_registry(True) is False
+    assert tray._set_startup_registry(False) is False
+
+    assert fake_startup_registry.value == _executable_value()
+    assert fake_startup_registry.reads == 0
+    assert fake_startup_registry.deletes == 0
+    assert fake_startup_registry.writes == []
+
+
+def test_autostart_registry_oserror_is_not_swallowed(
+        tray, fake_startup_registry, monkeypatch):
+    """Only lock setup/acquisition is refused; an OSError from the registry
+    operation itself propagates and the lock is released on the way out."""
+    import portable_common as pc
+
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+
+    def fail_write(value):
+        raise OSError("registry exploded")
+
+    monkeypatch.setattr(fake_startup_registry, "write", fail_write)
+    with pytest.raises(OSError, match="registry exploded"):
+        tray._set_startup_registry(True)
+    with pc.autostart_run_lock(APP_CONFIG.AUTOSTART_RUN_VALUE_NAME):
+        pass
+
+
+def test_updater_launched_boot_reconciles_with_a_nonblocking_lock(
+        user_data, qtbot, monkeypatch, fake_startup_registry):
+    """Updater-launched startup reconciliation tries the autostart lock
+    non-blockingly; a lock held by another copy defers reconciliation instead
+    of pushing the boot past the updater's readiness window."""
+    import contextlib
+
+    import portable_common as pc
+
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    monkeypatch.setattr(pc, "AUTOSTART_LOCK_WAIT_S", 0.05)
+    monkeypatch.setattr(pc, "_autostart_lock_dir", lambda: user_data)
+    wait_calls = []
+    real_lock = pc.autostart_run_lock
+
+    @contextlib.contextmanager
+    def recording_lock(value_name, wait_s=None):
+        wait_calls.append(wait_s)
+        with real_lock(value_name, wait_s) as path:
+            yield path
+
+    monkeypatch.setattr(controller_module, "autostart_run_lock",
+                        recording_lock)
+    fake_startup_registry.reset()
+    with pc.autostart_run_lock(APP_CONFIG.AUTOSTART_RUN_VALUE_NAME):
+        tray = _boot_tray(user_data, registry=fake_startup_registry,
+                          launched_by_updater=True)
+
+    assert wait_calls == [0.0]
+    assert fake_startup_registry.reads == 0
+    assert fake_startup_registry.writes == []
+    assert fake_startup_registry.deletes == 0
+    assert tray._autostart_pref_exists is False
+    assert tray.is_open_at_login is False
 
 
 # --- windows lifecycle --------------------------------------------------------------------
@@ -2161,13 +2746,14 @@ def test_download_update_reuses_verified_existing_installer(tray, monkeypatch, t
     digest = hashlib.sha256(payload).hexdigest()
 
     download_calls = []
-    monkeypatch.setattr(tray.update_checker, "download_installer",
-                        lambda url, dest, sha: download_calls.append((url, dest, sha)))
+    monkeypatch.setattr(tray.update_checker, "download_update",
+                        lambda url, dest, sha, ver:
+                        download_calls.append((url, dest, sha, ver)))
     reuse_offers = []
-    monkeypatch.setattr(tray, "_on_installer_downloaded",
-                        lambda path: reuse_offers.append(path))
+    monkeypatch.setattr(tray, "_on_update_downloaded",
+                        lambda path, ver, sha: reuse_offers.append(path))
 
-    tray._download_update("1.4.1", "http://x/installer.exe", digest)
+    tray._download_update("1.4.1", "http://x/ShamsiTraySetup-1.4.1.exe", digest)
 
     assert download_calls == []            # no re-download
     assert reuse_offers == [str(destination)]
@@ -2182,10 +2768,10 @@ def test_download_update_redownloads_on_digest_mismatch(tray, monkeypatch, tmp_p
     destination.write_bytes(b"stale bytes")
 
     download_calls = []
-    monkeypatch.setattr(tray.update_checker, "download_installer",
-                        lambda url, dest, sha: download_calls.append((url, dest, sha)))
+    monkeypatch.setattr(tray.update_checker, "download_update",
+                        lambda *a, **k: download_calls.append(a))
 
-    tray._download_update("1.4.1", "http://x/installer.exe",
+    tray._download_update("1.4.1", "http://x/ShamsiTraySetup-1.4.1.exe",
                           hashlib.sha256(b"fresh").hexdigest())
 
     assert len(download_calls) == 1        # stale file: re-download
@@ -2369,10 +2955,10 @@ def test_download_update_ignored_while_download_in_progress(tray, monkeypatch):
 
     monkeypatch.setattr(controller_module, "DownloadUpdateDialog", MustNotBuild)
     calls = []
-    monkeypatch.setattr(tray.update_checker, "download_installer",
+    monkeypatch.setattr(tray.update_checker, "download_update",
                         lambda *a, **k: calls.append(a))
 
-    tray._download_update("1.4.1", "http://x/installer.exe", "a" * 64)
+    tray._download_update("1.4.1", "http://x/ShamsiTraySetup-1.4.1.exe", "a" * 64)
 
     assert calls == []
 
@@ -2426,9 +3012,9 @@ def test_download_update_rejected_request_closes_dialog(tray, monkeypatch):
     monkeypatch.setattr(controller_module, "DownloadUpdateDialog", _build_dialog)
     monkeypatch.setattr(tray, "_tray_screen", lambda: fake_screen)
     monkeypatch.setattr(tray.update_checker, "is_downloading", lambda: False)
-    monkeypatch.setattr(tray.update_checker, "download_installer", lambda *a, **k: False)
+    monkeypatch.setattr(tray.update_checker, "download_update", lambda *a, **k: False)
 
-    tray._download_update("1.4.1", "http://x/installer.exe", "a" * 64)
+    tray._download_update("1.4.1", "http://x/ShamsiTraySetup-1.4.1.exe", "a" * 64)
 
     # The recorded move is the real centering: on the work area of the screen
     # the tray hands over.

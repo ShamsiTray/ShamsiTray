@@ -16,7 +16,9 @@ from core.update_checker import (APP_STATE_CURRENT, APP_STATE_FAILED,
                                  APP_STATE_UPDATE_FOUND,
                                  HOLIDAYS_STATE_CURRENT, HOLIDAYS_STATE_FAILED,
                                  HOLIDAYS_STATE_UPDATED, HOLIDAYS_URL_ENV,
-                                 NETWORK_TIMEOUT_MS, UpdateChecker, digest_hex,
+                                 NETWORK_TIMEOUT_MS, PORTABLE_ZIP_ASSET_PREFIX,
+                                 PORTABLE_ZIP_ASSET_SUFFIX, UpdateChecker,
+                                 _find_update_asset, digest_hex,
                                  is_newer_version, is_prerelease_tag,
                                  is_safe_download_url, should_notify)
 
@@ -150,10 +152,12 @@ def http_server():
     server.server_close()
 
 
-def _release_payload(tag="v99.0.0", asset=True, prerelease=None):
+def _release_payload(tag="v99.0.0", asset=True, prerelease=None, zip_asset=False):
     payload = {"tag_name": tag}
+    if asset or zip_asset:
+        payload["assets"] = []
     if asset:
-        payload["assets"] = [{
+        payload["assets"].append({
             "name": f"ShamsiTraySetup-{tag.lstrip('v')}.exe",
             # Offers from other hosts/schemes are refused at the offer boundary,
             # so the stub payload has to carry a pinned-safe URL.
@@ -161,7 +165,15 @@ def _release_payload(tag="v99.0.0", asset=True, prerelease=None):
                 "https://github.com/ShamsiTray/ShamsiTray/releases/download/"
                 f"{tag}/ShamsiTraySetup-{tag.lstrip('v')}.exe"),
             "digest": "sha256:" + "ab" * 32,
-        }]
+        })
+    if zip_asset:
+        payload["assets"].append({
+            "name": f"ShamsiTrayPortable-{tag.lstrip('v')}.zip",
+            "browser_download_url": (
+                "https://github.com/ShamsiTray/ShamsiTray/releases/download/"
+                f"{tag}/ShamsiTrayPortable-{tag.lstrip('v')}.zip"),
+            "digest": "sha256:" + "cd" * 32,
+        })
     if prerelease is not None:
         payload["prerelease"] = prerelease
     return json.dumps(payload).encode()
@@ -340,10 +352,10 @@ def test_check_bad_json_counts_as_failed(http_server, checker, qtbot, monkeypatc
     assert got["concluded"] == [True]
 
 
-def test_check_release_without_installer_asset_is_unavailable(http_server, checker, qtbot, monkeypatch, user_data):
-    """A newer release with no installer asset is UNAVAILABLE, not "current": a
-    manual check must not say «بروز است» while a newer release sits on the
-    server, and no clean "last checked" is stamped."""
+def test_check_release_without_a_flavor_asset_is_unavailable(http_server, checker, qtbot, monkeypatch, user_data):
+    """A newer release with no update asset for the running flavor is
+    UNAVAILABLE, not "current": a manual check must not say «بروز است» while a
+    newer release sits on the server, and no clean "last checked" is stamped."""
     handler, base = http_server
     handler.routes["/api"] = (200, {}, _release_payload("99.0.0", asset=False))
     handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
@@ -357,6 +369,47 @@ def test_check_release_without_installer_asset_is_unavailable(http_server, check
     assert got["app"] == []            # no installer -> no offer
     assert got["none"] == 0            # and NOT a clean "no updates" answer
     assert got["concluded"] == [True]  # no clean stamp: re-checked later
+    assert got["rounds"] == [(APP_STATE_UNAVAILABLE, HOLIDAYS_STATE_CURRENT)]
+
+
+def test_portable_check_offers_the_zip_not_the_installer(http_server, checker, qtbot, monkeypatch, user_data):
+    """A portable copy's round picks the portable zip: a release carrying both
+    assets offers the zip (whose payload the updater stages), never the exe -
+    an update offer of an installer it cannot apply would read as an
+    installer-shaped dead end."""
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    handler, base = http_server
+    handler.routes["/api"] = (200, {}, _release_payload("99.0.0", zip_asset=True))
+    handler.routes["/holidays.json"] = (200, {}, _holidays_payload())
+    monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
+
+    got = _collect(checker)
+    checker.check()
+    qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
+
+    assert len(got["app"]) == 1
+    version, url, sha = got["app"][0]
+    assert version == "99.0.0"
+    assert url.endswith("ShamsiTrayPortable-99.0.0.zip")
+    assert sha == "cd" * 32
+
+
+def test_portable_check_reports_unavailable_on_installer_only_release(http_server, checker, qtbot, monkeypatch, user_data):
+    """A portable copy is never offered the installer: an exe-only release is
+    UNAVAILABLE for it (a portable zip has not been published), and a manual
+    check does not answer «بروز است» for lack of the right asset."""
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    handler, base = http_server
+    handler.routes["/api"] = (200, {}, _release_payload("99.0.0"))
+    handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
+    monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
+    stale_checker = UpdateChecker(current_data_version=990002)
+
+    got = _collect(stale_checker)
+    stale_checker.check()
+    qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
     assert got["rounds"] == [(APP_STATE_UNAVAILABLE, HOLIDAYS_STATE_CURRENT)]
 
 
@@ -402,29 +455,79 @@ def test_is_valid_sha256_rules():
     assert not is_valid_sha256("sha256:" + "ab" * 32)  # raw field, not the digest
 
 
-def test_find_installer_asset_matching_rules():
+def test_find_update_asset_matching_rules():
     payload = {"assets": [
         {"name": "ShamsiTray-1.4.0.zip"},
         {"name": "ShamsiTraySetup-1.4.0.exe", "browser_download_url": "u"},
         {"name": "OtherSetup-1.4.0.exe"},
     ]}
-    assert UpdateChecker._find_installer_asset(payload)["name"] == "ShamsiTraySetup-1.4.0.exe"
-    assert UpdateChecker._find_installer_asset({"assets": []}) is None
-    assert UpdateChecker._find_installer_asset({}) is None
+    assert UpdateChecker._find_update_asset(payload)["name"] == "ShamsiTraySetup-1.4.0.exe"
+    assert UpdateChecker._find_update_asset({"assets": []}) is None
+    assert UpdateChecker._find_update_asset({}) is None
 
 
-def test_find_installer_asset_prefers_tag_version():
-    """UPD-2: with duplicate installer assets, the release's own version wins."""
+def test_find_update_asset_prefers_tag_version():
+    """UPD-2: with duplicate installer assets, the release's own version wins,
+    matched as a complete version token so v1.4.1 never selects v1.4.10."""
     payload = {"tag_name": "v99.0.0", "assets": [
         {"name": "ShamsiTraySetup-98.0.0.exe", "browser_download_url": "stale"},
         {"name": "ShamsiTraySetup-99.0.0.exe", "browser_download_url": "fresh"},
     ]}
-    assert UpdateChecker._find_installer_asset(payload)["name"] == "ShamsiTraySetup-99.0.0.exe"
+    assert UpdateChecker._find_update_asset(payload)["name"] == "ShamsiTraySetup-99.0.0.exe"
     # No tag match (or no tag at all) falls back to the first candidate.
     no_tag = {"assets": payload["assets"]}
-    assert UpdateChecker._find_installer_asset(no_tag)["name"] == "ShamsiTraySetup-98.0.0.exe"
+    assert UpdateChecker._find_update_asset(no_tag)["name"] == "ShamsiTraySetup-98.0.0.exe"
     other = {"tag_name": "v100.0.0", "assets": payload["assets"]}
-    assert UpdateChecker._find_installer_asset(other)["name"] == "ShamsiTraySetup-98.0.0.exe"
+    assert UpdateChecker._find_update_asset(other) is None
+    # A version token must match in full: 1.4.1 is not a prefix-match for 1.4.10.
+    boundary = {"tag_name": "v1.4.1", "assets": [
+        {"name": "ShamsiTraySetup-1.4.10.exe", "browser_download_url": "future"},
+        {"name": "ShamsiTraySetup-1.4.1.exe", "browser_download_url": "fresh"},
+    ]}
+    assert UpdateChecker._find_update_asset(boundary)["name"] == \
+        "ShamsiTraySetup-1.4.1.exe"
+    no_exact = {"tag_name": "v1.4.1", "assets": [
+        {"name": "ShamsiTraySetup-1.4.10.exe", "browser_download_url": "future"},
+    ]}
+    assert UpdateChecker._find_update_asset(no_exact) is None
+
+
+def test_find_update_asset_rejects_a_conflicting_version_on_a_sole_zip():
+    """A release that only lists another version's portable zip must not offer
+    it: the updater refuses an executable whose version differs from the target."""
+    payload = {"tag_name": "v1.4.2", "assets": [
+        {"name": "ShamsiTrayPortable-1.4.1.zip", "browser_download_url": "u"},
+    ]}
+    assert _find_update_asset(
+        payload, PORTABLE_ZIP_ASSET_PREFIX, PORTABLE_ZIP_ASSET_SUFFIX) is None
+    # A name with no version token stays eligible; a conflicting one does not.
+    untagged = {"tag_name": "v1.4.2", "assets": [
+        {"name": "ShamsiTrayPortable-latest.zip", "browser_download_url": "u"},
+        {"name": "ShamsiTrayPortable-1.4.1.zip", "browser_download_url": "stale"},
+    ]}
+    assert _find_update_asset(
+        untagged, PORTABLE_ZIP_ASSET_PREFIX,
+        PORTABLE_ZIP_ASSET_SUFFIX)["name"] == "ShamsiTrayPortable-latest.zip"
+
+
+def test_find_update_asset_shape_is_flavor_scoped(monkeypatch):
+    """A release carries the installer AND the portable zip; each flavor must
+    land on its own asset - a portable copy must never be offered the exe it
+    cannot apply, an installed copy never the zip it does not stage."""
+    payload = {"tag_name": "v1.4.0", "assets": [
+        {"name": "ShamsiTraySetup-1.4.0.exe"},
+        {"name": "ShamsiTrayPortable-1.4.0.zip"},
+    ]}
+    # The dev/CI run is the installed flavor.
+    assert UpdateChecker._find_update_asset(payload)["name"] == "ShamsiTraySetup-1.4.0.exe"
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    assert UpdateChecker._find_update_asset(payload)["name"] == "ShamsiTrayPortable-1.4.0.zip"
+    # A stale zip re-uploaded under both flavors' names matches only its own.
+    twin = {"tag_name": "v1.4.0", "assets": [
+        {"name": "ShamsiTrayPortable-1.3.9.zip"},
+        {"name": "ShamsiTrayPortable-1.4.0.zip"},
+    ]}
+    assert UpdateChecker._find_update_asset(twin)["name"] == "ShamsiTrayPortable-1.4.0.zip"
 
 
 def test_check_returns_true_only_when_a_round_starts(checker, monkeypatch):
@@ -457,10 +560,10 @@ def test_file_sha256_matches_hashlib(tmp_path):
     assert file_sha256(tmp_path / "missing.bin") is None
 
 
-# --- installer download ----------------------------------------------------------
+# --- update download ----------------------------------------------------------
 
 
-def test_download_installer_streams_and_verifies(http_server, checker, qtbot, tmp_path):
+def test_download_update_streams_and_verifies(http_server, checker, qtbot, tmp_path):
     handler, base = http_server
     payload = b"A" * 70000 + b"B" * 30000  # 100 KB: several readyRead chunks
     handler.routes["/installer.exe"] = (200, {}, payload)
@@ -470,11 +573,12 @@ def test_download_installer_streams_and_verifies(http_server, checker, qtbot, tm
     checker.download_progress.connect(lambda r, t: progress.append((r, t)))
     checker.download_failed.connect(lambda reason: failed.append(reason))
 
-    with qtbot.waitSignal(checker.installer_downloaded, timeout=15000) as blocker:
-        checker.download_installer(f"{base}/installer.exe", destination,
+    with qtbot.waitSignal(checker.update_downloaded, timeout=15000) as blocker:
+        checker.download_update(f"{base}/installer.exe", destination,
                                    hashlib.sha256(payload).hexdigest())
 
-    assert blocker.args == [str(destination)]
+    assert blocker.args == [str(destination), "",
+                            hashlib.sha256(payload).hexdigest()]
     assert destination.read_bytes() == payload          # byte-exact
     assert not destination.with_name(destination.name + ".part").exists()
     assert failed == []
@@ -489,8 +593,8 @@ def test_download_progress_reports_totals(http_server, checker, qtbot, tmp_path)
 
     progress = []
     checker.download_progress.connect(lambda r, t: progress.append((r, t)))
-    with qtbot.waitSignal(checker.installer_downloaded, timeout=15000):
-        checker.download_installer(f"{base}/installer.exe", destination, "")
+    with qtbot.waitSignal(checker.update_downloaded, timeout=15000):
+        checker.download_update(f"{base}/installer.exe", destination, "")
 
     received, total = progress[-1]
     assert received == len(payload)
@@ -505,12 +609,12 @@ def test_download_sha_mismatch_discards_file(http_server, checker, qtbot, tmp_pa
 
     failed, downloaded = [], []
     checker.download_failed.connect(lambda reason: failed.append(reason))
-    checker.installer_downloaded.connect(lambda path: downloaded.append(path))
+    checker.update_downloaded.connect(lambda path, ver, sha: downloaded.append(path))
 
-    checker.download_installer(f"{base}/installer.exe", destination, "00" * 32)
+    checker.download_update(f"{base}/installer.exe", destination, "00" * 32)
     qtbot.waitUntil(lambda: bool(failed), timeout=15000)
 
-    assert failed == ["Downloaded installer failed the sha256 check; it was not saved."]
+    assert failed == ["Downloaded update failed the sha256 check; it was not saved."]
     assert downloaded == []
     assert not destination.exists()                     # never saved
     assert not destination.with_name(destination.name + ".part").exists()
@@ -525,7 +629,7 @@ def test_download_truncated_body_fails_and_cleans_part(http_server, checker, qtb
 
     failed = []
     checker.download_failed.connect(lambda reason: failed.append(reason))
-    checker.download_installer(f"{base}/installer.exe", destination,
+    checker.download_update(f"{base}/installer.exe", destination,
                                hashlib.sha256(payload).hexdigest())
     qtbot.waitUntil(lambda: bool(failed), timeout=15000)
 
@@ -566,7 +670,7 @@ def test_cancel_download_aborts_and_cleans_up(http_server, checker, qtbot, tmp_p
         failed = []
         checker.download_failed.connect(lambda reason: failed.append(reason))
 
-        checker.download_installer(f"http://127.0.0.1:{server2.server_address[1]}/exe",
+        checker.download_update(f"http://127.0.0.1:{server2.server_address[1]}/exe",
                                    destination, "")
         assert gate.wait(timeout=5), "server never saw the request"
         checker.cancel_download()
@@ -581,7 +685,7 @@ def test_cancel_download_aborts_and_cleans_up(http_server, checker, qtbot, tmp_p
 
 
 def test_download_ignored_while_another_is_in_progress(checker, tmp_path):
-    """UPD-7: a second download_installer call must fail fast (False, and NO
+    """UPD-7: a second download_update call must fail fast (False, and NO
     signal) instead of overwriting the shared reply/hasher state of the
     running one. Emitting download_failed here used to close the live
     download dialog and show "download failed" while the first transfer was
@@ -589,7 +693,7 @@ def test_download_ignored_while_another_is_in_progress(checker, tmp_path):
     failed = []
     checker.download_failed.connect(lambda reason: failed.append(reason))
     checker._download_reply = object()  # simulate an in-flight download
-    started = checker.download_installer("http://127.0.0.1:9/x.exe", tmp_path / "out.exe", "")
+    started = checker.download_update("http://127.0.0.1:9/x.exe", tmp_path / "out.exe", "")
     assert started is False
     assert failed == []  # the running download's dialog must stay untouched
     assert not (tmp_path / "out.exe").exists()
@@ -606,7 +710,7 @@ def test_unwritable_destination_fails_fast(checker, tmp_path):
     destination = blocked / "sub" / "installer.exe"  # parent is a file
     failed = []
     checker.download_failed.connect(lambda reason: failed.append(reason))
-    checker.download_installer("http://127.0.0.1:9/installer.exe", destination, "")
+    checker.download_update("http://127.0.0.1:9/installer.exe", destination, "")
     assert failed  # emitted synchronously, no network attempt
 
 

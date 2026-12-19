@@ -60,6 +60,31 @@ def test_second_run_is_a_noop(events_path, tmp_path):
     assert s.value(APP_CONFIG.CURRENT_THEME_CHOICE_SETTING_KEY) == "light"
 
 
+def test_portable_migration_skips_autostart_and_registry_events(
+        events_path, tmp_path, monkeypatch):
+    """A portable copy must not inherit the installed copy's autostart opt-in,
+    and must never copy the local profile's event blob onto its drive: the
+    Run key belongs to the flavor that registered it, and the event records
+    belong to this Windows account, not the removable media (events reach a
+    portable copy only through the event manager's explicit import). Other
+    preferences still migrate and the flag sets (this is not a retry)."""
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    legacy = FakeLegacy({
+        APP_CONFIG.AUTO_START_SETTING_KEY: "true",
+        APP_CONFIG.CURRENT_THEME_CHOICE_SETTING_KEY: "dark",
+        LEGACY_USER_EVENTS_SETTING_KEY: {"1403-07-07": {"text": "x"}},
+    })
+    s = JsonSettings(tmp_path / "settings.json")
+
+    migrate_from_registry(s, legacy=legacy)
+
+    assert not s.contains(APP_CONFIG.AUTO_START_SETTING_KEY)
+    assert s.value(APP_CONFIG.CURRENT_THEME_CHOICE_SETTING_KEY) == "dark"
+    assert not events_path.exists()
+    assert event_io.load_user_events() == {}
+    assert s.value(_MIGRATION_FLAG_KEY, False, type=bool) is True
+
+
 def test_migrates_serialized_string_event_blob(events_path, tmp_path):
     legacy = FakeLegacy({
         LEGACY_USER_EVENTS_SETTING_KEY: json.dumps({"1403/07/07": {"text": "from string"}}),

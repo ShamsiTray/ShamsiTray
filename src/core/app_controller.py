@@ -15,6 +15,7 @@ import sys
 import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, Optional
+from urllib.parse import urlparse
 
 import jdatetime
 from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer, QUrl, Qt
@@ -23,6 +24,9 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 from config import APP_CONFIG
 from core.event_service import EventService
+from core import portable_update
+from portable_common import (AutostartBusyError, autostart_run_lock,
+                             normalize_version, version_fits_file_resource)
 from ui.windows.calendar_window import PersianCalendarWidget
 from ui.windows.converter_window import DateConverterWindow
 from ui.windows.date_distance_window import DateDistanceWindow
@@ -105,12 +109,11 @@ WINDOWS_TOOLTIP_MAX_CHARS = 127
 NOMINAL_TASKBAR_LIGHT_GROUND = "#f3f3f3"
 NOMINAL_TASKBAR_DARK_GROUND = "#202020"
 
-# Autostart is OPT-OUT: a brand-new installation has no saved preference yet and
-# defaults to ENABLED. An existing explicit False must never be read as "missing"
-# and re-enabled, which is why the missing-vs-False distinction is made with
-# JsonSettings.contains() instead of a value() default.
-AUTOSTART_FIRST_RUN_DEFAULT = True
-
+# Autostart is OPT-OUT for the installed flavor and OFF for the portable one:
+# a flavor-scoped verdict that lives in config (AUTOSTART_FIRST_RUN_DEFAULT)
+# next to the Run value name the flavor selects. An existing explicit False
+# must never be read as "missing" and re-enabled - the missing-vs-False
+# distinction is made with JsonSettings.contains() in _load_settings.
 
 def _startup_executable_value() -> str:
     """The quoted executable path the autostart Run entry should hold.
@@ -125,6 +128,72 @@ def _startup_executable_value() -> str:
         return f'"{sys.executable}"'
     return f'"{Path(sys.argv[0]).resolve()}"'
 
+
+def _unquote_run_value(value: object) -> str:
+    """A Run value with its surrounding quotes removed (or '' if not a string)."""
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if len(text) >= 2 and text[0] == text[-1] == '"':
+        text = text[1:-1]
+    return text
+
+
+def _same_startup_executable(entry: object, expected: str) -> bool:
+    """Whether two Run values name the same executable path.
+
+    Quoting, case, separator and 8.3-vs-long spelling are irrelevant on
+    Windows; the portable Run value name is shared by every portable copy, so
+    an entry naming a different path belongs to another copy. A path whose
+    identity cannot be established compares as different (conservative: an
+    unknown entry is never deleted as "ours").
+    """
+    if not isinstance(entry, str):
+        return False
+
+    left, right = _unquote_run_value(entry), _unquote_run_value(expected)
+    if not left or not right:
+        return False
+    if os.path.normcase(os.path.normpath(left)) == \
+            os.path.normcase(os.path.normpath(right)):
+        return True
+    # Resolving realpath turns a 16-bit 8.3 spelling into its long form when
+    # the file exists; it never raises, so a missing path just stays unequal.
+    try:
+        if os.path.normcase(os.path.realpath(left)) == \
+                os.path.normcase(os.path.realpath(right)):
+            return True
+    except OSError:
+        pass
+    # Same file identity when both exist IN THE SAME FOLDER (case/8.3
+    # aliases); a hard link in another folder names that copy's path, not ours.
+    try:
+        if os.path.normcase(os.path.realpath(os.path.dirname(left))) != \
+                os.path.normcase(os.path.realpath(os.path.dirname(right))):
+            return False
+        return os.path.samefile(left, right)
+    except OSError:
+        return False
+
+
+def _startup_entry_names_a_live_copy(entry: object, expected: str) -> bool:
+    """Whether a shared portable Run entry points at another existing copy.
+
+    Automatic ON reconciliation may repair this copy's own entry (spelling
+    drift) or a stale path (a moved stick), but must not reassign an entry
+    that names a live executable of a different copy - only the user's
+    explicit toggle does that. A missing path is stale, not another owner.
+    """
+    if _same_startup_executable(entry, expected):
+        return False
+    target = _unquote_run_value(entry)
+    if not target:
+        return False
+    try:
+        return os.path.isfile(target)
+    except OSError:
+        return False
+
 # Test hook for the holiday updater: pretend the local store has this data
 # version instead of the real one. Set to 0 to force the updater to see the
 # remote file (currently version 140500) as newer and apply it.
@@ -135,9 +204,13 @@ class SystemTrayIcon(QSystemTrayIcon):
 
     def __init__(self, settings: Optional[JsonSettings] = None,
                  startup_registry: Optional[StartupRegistry] = None,
-                 theme_backend: Optional[WindowsThemeBackend] = None):
+                 theme_backend: Optional[WindowsThemeBackend] = None,
+                 launched_by_updater: bool = False):
         super().__init__()
         self.settings = settings if settings is not None else JsonSettings()
+        # An updater-launched successor has a bounded readiness deadline; its
+        # boot reconciliation must not wait on another copy's autostart lock.
+        self._launched_by_updater = launched_by_updater
         # Every autostart registry operation goes through this seam, so the
         # policy below can be driven against an in-memory backend in tests
         # without touching the real HKCU hive.
@@ -273,7 +346,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         if self._autostart_pref_exists:
             self.is_open_at_login = self.settings.value(APP_CONFIG.AUTO_START_SETTING_KEY, False, type=bool)
         else:
-            self.is_open_at_login = AUTOSTART_FIRST_RUN_DEFAULT
+            self.is_open_at_login = APP_CONFIG.AUTOSTART_FIRST_RUN_DEFAULT
 
         self.always_on_top = self.settings.value(APP_CONFIG.ALWAYS_ON_TOP_SETTING_KEY, True, type=bool)
         self.calendar_widget.set_always_on_top(self.always_on_top)
@@ -451,7 +524,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         self.update_checker.round_finished.connect(self._on_round_finished)
         self.update_checker.check_concluded.connect(self._on_check_concluded)
         self.update_checker.download_progress.connect(self._on_download_progress)
-        self.update_checker.installer_downloaded.connect(self._on_installer_downloaded)
+        self.update_checker.update_downloaded.connect(self._on_update_downloaded)
         self.update_checker.download_failed.connect(self._on_download_failed)
         QTimer.singleShot(30000, self._auto_check_updates)
         # Re-arm the auto check hourly. The method still enforces the enabled
@@ -518,7 +591,7 @@ class SystemTrayIcon(QSystemTrayIcon):
                 f"{self._auto_check_retries}/{AUTO_CHECK_MAX_RETRIES} in {AUTO_CHECK_RETRY_DELAY_MS // 60000} minutes.")
             QTimer.singleShot(AUTO_CHECK_RETRY_DELAY_MS, self._auto_check_updates)
 
-    def _on_app_update_available(self, version: str, installer_url: str, sha256: str):
+    def _on_app_update_available(self, version: str, asset_url: str, sha256: str):
         if not self._manual_update_check:
             ignored = self.settings.value(APP_CONFIG.IGNORED_UPDATE_VERSION_SETTING_KEY, None)
             if not should_notify(version, ignored):
@@ -547,7 +620,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         # The payload rides the controller and the slot is its own bound
         # method - the receiver-aware deferral shape
         # (CalendarDayCell._emit_after_menu_close documents the rule).
-        self._popup_payload = (version, installer_url, sha256)
+        self._popup_payload = (version, asset_url, sha256)
         self._popup_timer = QTimer(self)
         self._popup_timer.setSingleShot(True)
         self._popup_timer.timeout.connect(self._show_deferred_update_popup)
@@ -565,11 +638,11 @@ class SystemTrayIcon(QSystemTrayIcon):
         return QApplication.screenAt(geometry.center())
 
     def _show_deferred_update_popup(self):
-        version, installer_url, sha256 = self._popup_payload
+        version, asset_url, sha256 = self._popup_payload
         self._popup_payload = None
-        self._show_update_popup(version, installer_url, sha256)
+        self._show_update_popup(version, asset_url, sha256)
 
-    def _show_update_popup(self, version: str, installer_url: str, sha256: str):
+    def _show_update_popup(self, version: str, asset_url: str, sha256: str):
         """Present the release as a tray-owned three-way ask (download /
         ignore / remind later), built by hand so a manual round landing
         mid-popup can raise it instead of stacking a second window.
@@ -577,7 +650,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         The popup outranks the round notices: an open update-check notice is
         dismissed before the ask appears, and the re-entrancy guard answers
         any second arrival while one is up. The chosen download begins the
-        verified installer download; the chose-ignore persists the version so
+        verified asset download; the chose-ignore persists the version so
         automatic checks stop announcing it; remind-later only closes.
         """
         self._update_popup_pending = False
@@ -621,18 +694,18 @@ class SystemTrayIcon(QSystemTrayIcon):
             self._update_dialog_open = False
             self._active_update_popup = None
         if choice == "دانلود":
-            self._download_update(version, installer_url, sha256)
+            self._download_update(version, asset_url, sha256)
         elif choice == "نادیده گرفتن":
             self.settings.setValue(APP_CONFIG.IGNORED_UPDATE_VERSION_SETTING_KEY, version)
             logger.info(f"Update to {version} will no longer be announced automatically.")
 
-    def _download_update(self, version: str, installer_url: str, sha256: str):
-        """Start the verified installer download for a release, or land on an
+    def _download_update(self, version: str, asset_url: str, sha256: str):
+        """Start the verified update download for a release, or land on an
         existing copy of it.
 
         A request arriving while another download runs is refused before any
         dialog is built: the live card owns the real progress and a second
-        one would sit frozen. A previous installer in Downloads whose digest
+        one would sit frozen. A previous asset in Downloads whose digest
         still matches the release is reused as-is; otherwise the progress
         card (narrowed and centered from one screen decision on the tray's
         screen) opens and the download streams to Downloads - falling back to
@@ -645,16 +718,21 @@ class SystemTrayIcon(QSystemTrayIcon):
         if self.update_checker.is_downloading():
             logger.warning("Download request ignored: a download is already in progress.")
             return
+        # The download lands under the asset's own release name (the shape the
+        # offer URL already carries), so a reused copy is the file GitHub
+        # shipped - same name, verified digest - never a renamed stand-in.
         downloads_dir = Path.home() / 'Downloads'
-        destination = (downloads_dir if downloads_dir.exists() else APP_CONFIG.USER_DATA_DIR) / f"ShamsiTraySetup-{version}.exe"
-        # Reuse an already-downloaded installer when its digest matches the
+        destination = (downloads_dir if downloads_dir.exists()
+                       else APP_CONFIG.USER_DATA_DIR) / Path(
+                       urlparse(asset_url).path).name
+        # Reuse an already-downloaded asset when its digest matches the
         # release. Without a digest there is nothing to verify against, so the
         # safe path is a fresh download.
         if sha256 and destination.exists():
             existing_digest = file_sha256(destination)
             if existing_digest is not None and existing_digest.lower() == sha256.lower():
-                logger.info(f"Installer for {version} already downloaded and verified: {destination}")
-                self._on_installer_downloaded(str(destination))
+                logger.info(f"Update for {version} already downloaded and verified: {destination}")
+                self._on_update_downloaded(str(destination), version, sha256)
                 return
         # Same ruler as the popup above: no owner window, so the progress card
         # decides its own geometry - centered on the tray's screen, never
@@ -675,11 +753,11 @@ class SystemTrayIcon(QSystemTrayIcon):
         self._download_dialog = dialog
         dialog.show()
         logger.info(f"Downloading update {version} to {destination}")
-        if not self.update_checker.download_installer(installer_url, destination, sha256):
+        if not self.update_checker.download_update(asset_url, destination, sha256, version):
             # Defense in depth: the dialog opened here has no download behind it
             # and would freeze on screen if the guard ever races, so it is never
             # left orphaned.
-            logger.warning("Installer download request rejected; a download is already in progress.")
+            logger.warning("Update download request rejected; a download is already in progress.")
             self._close_download_dialog()
 
     def _on_download_progress(self, received: int, total: int):
@@ -700,14 +778,23 @@ class SystemTrayIcon(QSystemTrayIcon):
             # pin_dialog_wrappers keeps for the teardown sweep.
             dialog.deleteLater()
 
-    def _on_installer_downloaded(self, path: str):
-        """Close the progress card and ask whether to run the installer now.
+    def _on_update_downloaded(self, path: str, version: str,
+                              expected_sha256: str = ""):
+        """Close the progress card and hand the verified file to its flavor.
 
-        The downloaded file is never executed without the user's consent;
-        declining leaves the verified installer where it stands (logged), so
-        a later run is still possible.
+        An installed copy asks before running the installer, and the
+        installer is never executed without the user's consent; declining
+        leaves the verified file where it stands (logged), so a later run is
+        still possible. A portable copy never takes the installer path at
+        all - the zip opened as an "installer" is just a viewer over an
+        archive - and offers the updater staging instead. The release's
+        expected sha256 travels with the file so staging compares the zip
+        against the trusted offer digest rather than trusting the file.
         """
         self._close_download_dialog()
+        if APP_CONFIG.IS_PORTABLE_BUILD:
+            self._offer_portable_apply(path, version, expected_sha256)
+            return
         # The installer is never run unless the user asks for it here.
         run_requested = ConfirmDialog.ask(
             None, "دانلود کامل شد", "نصب‌کننده اجرا شود؟",
@@ -719,6 +806,65 @@ class SystemTrayIcon(QSystemTrayIcon):
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
         else:
             logger.info(f"Installer saved to {path}")
+
+    def _offer_portable_apply(self, zip_path: str, version: str,
+                              expected_sha256: str = ""):
+        """The portable half of a verified download: user ask, stage, launch,
+        quit - in that order, and only that far.
+
+        The ask names the version so a declined apply is an informed no; the
+        zip stays where the download left it and a later offer re-verifies it
+        by digest. The release label may carry a suffix; the bundle target
+        recorded for the updater must be the numeric version resource, so the
+        numeric base is derived and validated before the ask.
+        Staging failures (missing updater exe, locked temp copy, record write,
+        launch refusal) surface here and the app STAYS running: quitting is
+        step four, after the OS accepted the launch - from then on the updater
+        owns the swap and this process only dies.
+        """
+        numeric_base = str(version).strip().lstrip("vV ").split("-", 1)[0]
+        target_version = normalize_version(numeric_base)
+        if target_version is None:
+            detail = f"نسخه بسته قابل تشخیص نیست: {version}"
+        elif not version_fits_file_resource(target_version):
+            # Every component of a Windows version resource is a 16-bit
+            # word; a target with a larger part can never match the staged
+            # exe's resource, so refuse before asking/staging/quit.
+            detail = f"نسخه بسته قابل پشتیبانی نیست: {version}"
+        else:
+            detail = None
+        if detail is not None:
+            logger.error(
+                "Portable update refused: release label %r has no usable "
+                "numeric bundle version (%s).", version, target_version)
+            ConfirmDialog.notify(
+                None, "بروزرسانی", "بروزرسانی اعمال نشد.",
+                detail=detail,
+                danger=True, glyph=APP_CONFIG.FAS.FA_CIRCLE_EXCLAMATION,
+                screen=self._tray_screen())
+            return
+        apply_requested = ConfirmDialog.ask(
+            None, "دانلود کامل شد", f"بروزرسانی به نسخه {version} اعمال شود؟",
+            glyph=APP_CONFIG.FAS.FA_ARROWS_ROTATE, danger=False,
+            confirm_text="اعمال", cancel_text="بعداً",
+            screen=self._tray_screen())
+        if not apply_requested:
+            logger.info(f"Update zip kept at {zip_path} for a later apply.")
+            return
+        try:
+            portable_update.stage_and_launch(
+                Path(APP_CONFIG.APP_DIR), Path(zip_path), target_version,
+                expected_sha256)
+        except portable_update.PortableApplyError as e:
+            logger.error(f"Portable update apply refused: {e}")
+            ConfirmDialog.notify(
+                None, "بروزرسانی", "بروزرسانی اعمال نشد.",
+                detail=str(e), danger=True,
+                glyph=APP_CONFIG.FAS.FA_CIRCLE_EXCLAMATION,
+                screen=self._tray_screen())
+            return
+        logger.info("Update staged and updater launched; quitting this copy.")
+        QApplication.quit()
 
     def _on_download_failed(self, reason: str):
         """Close the progress card and report a failed download - silently
@@ -738,7 +884,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         ConfirmDialog.notify(
             None, "دانلود بروزرسانی",
             "دانلود بروزرسانی ناموفق بود.",
-            detail="می‌توانید نصب‌کننده را به‌صورت دستی از صفحه Releases دریافت کنید.",
+            detail="می‌توانید فایل بروزرسانی را به‌صورت دستی از صفحه Releases دریافت کنید.",
             danger=True, glyph=APP_CONFIG.FAS.FA_CIRCLE_EXCLAMATION,
             screen=self._tray_screen())
 
@@ -1214,21 +1360,66 @@ class SystemTrayIcon(QSystemTrayIcon):
         QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
         self.calendar_widget.hide()
 
-    def _set_startup_registry(self, enable: bool) -> bool:
+    def _set_startup_registry(self, enable: bool,
+                              wait_s: Optional[float] = None,
+                              preserve_other_copy: bool = False) -> bool:
         """Write/remove the autostart Run key; True only when the registry now
-        matches ``enable`` (the UI setting is only updated after this succeeds)."""
+        matches ``enable`` (the UI setting is only updated after this succeeds).
+
+        Every portable copy on the host shares one Run value name, so the
+        read-check-write/delete sequence runs under a host-wide lock keyed by
+        that name: two copies must never interleave an ownership read with
+        each other's write or delete. A lock that cannot be acquired (busy
+        past the bounded wait, or unusable) refuses the operation honestly
+        (False); a registry error inside the lock still propagates.
+        ``preserve_other_copy`` is the automatic ON reconciliation: the
+        ownership check and conditional write happen inside the lock, so an
+        entry another copy published after an earlier read is still kept.
+        """
         if not sys.platform.startswith('win'):
             logger.warning("Auto-start is only supported on Windows.")
             return False
+        try:
+            with autostart_run_lock(APP_CONFIG.AUTOSTART_RUN_VALUE_NAME,
+                                    wait_s=wait_s):
+                return self._apply_startup_registry(enable,
+                                                    preserve_other_copy)
+        except AutostartBusyError as e:
+            logger.warning("Autostart Run-entry operation refused (%s); "
+                           "leaving the registry unchanged.", e)
+            return False
+
+    def _apply_startup_registry(self, enable: bool,
+                                preserve_other_copy: bool = False) -> bool:
+        executable_path = _startup_executable_value()
         if enable:
+            if preserve_other_copy and APP_CONFIG.IS_PORTABLE_BUILD:
+                current_value = self.startup_registry.read()
+                if (current_value is not None
+                        and _startup_entry_names_a_live_copy(
+                            current_value, executable_path)):
+                    logger.info("Startup Run entry belongs to another "
+                                "portable copy; leaving it in place (toggle "
+                                "this copy's autostart to reassign it).")
+                    return True
             # The path must be quoted to support spaces when the app is frozen
             # or installed in Program Files.
-            executable_path = _startup_executable_value()
             if not self.startup_registry.write(executable_path):
                 logger.error(f"Could not write the startup registry key ({RUN_KEY_PATH}).")
                 return False
             logger.info(f"Set startup registry key to: {executable_path}")
             return True
+        if APP_CONFIG.IS_PORTABLE_BUILD:
+            current_value = self.startup_registry.read()
+            if (current_value is not None
+                    and not _same_startup_executable(
+                        current_value, _startup_executable_value())):
+                # The portable Run value name is shared by every portable
+                # copy; an entry pointing at another copy belongs to it, so
+                # this copy's OFF must leave the entry alone. The registry
+                # already agrees for this copy.
+                logger.info("Startup Run entry belongs to another portable copy; leaving it in place.")
+                return True
         if not self.startup_registry.delete():
             logger.warning("Could not remove startup key (it may not exist).")
             return False
@@ -1236,17 +1427,6 @@ class SystemTrayIcon(QSystemTrayIcon):
         # says both: a stale entry left by a failed delete is still healable.
         logger.info("Startup registry key removed (or already absent).")
         return True
-
-    def _startup_entry_exists(self) -> bool:
-        """True when the HKCU Run key currently holds a ShamsiTray value.
-
-        Read-only probe used to reconcile a disabled preference with a stale
-        entry; unknown states (unreadable registry) conservatively report False
-        so healing never fights a registry it cannot read.
-        """
-        if not sys.platform.startswith('win'):
-            return False
-        return self.startup_registry.read() is not None
 
     def _toggle_open_at_boot(self, checked: bool):
         # The application setting and the menu checkbox may only claim the new
@@ -1275,27 +1455,49 @@ class SystemTrayIcon(QSystemTrayIcon):
           entry (e.g. left behind by a failed delete once) is healed away so
           Windows and the app agree.
         - Existing preference ON: the Run value is validated to point at this
-          executable and re-applied when it drifted.
+          executable and re-applied when it drifted. On a portable copy an
+          entry naming another copy's LIVE executable is left in place (only
+          the user's explicit toggle reassigns the shared value name); a
+          missing entry or a stale path of a moved copy is repaired.
         """
         if not sys.platform.startswith('win'):
             return
+        # An updater-launched successor must reach its readiness signal before
+        # the updater's launch-confirm window closes, so its reconciliation
+        # never waits on another copy's autostart lock; a busy lock defers the
+        # reconcile to the next launch.
+        wait_s = 0.0 if self._launched_by_updater else None
         if not self._autostart_pref_exists:
-            logger.info("No autostart preference saved yet; applying the first-run default (enabled).")
-            if self._set_startup_registry(True):
-                self.is_open_at_login = True
-                self.settings.setValue(APP_CONFIG.AUTO_START_SETTING_KEY, True)
+            # The first-run default is flavor-scoped: an installed copy opens
+            # the Run entry ON, a portable copy stays OFF (see config). The
+            # preference is persisted only after the registry op behind the
+            # default is known to have succeeded - a failed write leaves the
+            # preference unset (next launch retries the default) and the
+            # in-memory state honest for the checkbox.
+            default = APP_CONFIG.AUTOSTART_FIRST_RUN_DEFAULT
+            logger.info(f"No autostart preference saved yet; applying the "
+                        f"first-run default ({'enabled' if default else 'disabled'}).")
+            if self._set_startup_registry(default, wait_s=wait_s):
+                self.is_open_at_login = default
+                self.settings.setValue(APP_CONFIG.AUTO_START_SETTING_KEY, default)
             else:
                 # Do not pretend the preference was applied: keep the app state
                 # consistent with the registry result and leave the setting unset
                 # so the next launch retries the default.
                 self.is_open_at_login = False
-                logger.error("Autostart registry write failed; preference left unset and shown as disabled.")
+                logger.error("Autostart registry update failed; preference left unset and shown as disabled.")
             return
         if not self.is_open_at_login:
-            # Existing explicit OFF: remain OFF. Only heal a stale Run entry.
-            if self._startup_entry_exists():
+            # Existing explicit OFF: remain OFF. Only heal a stale Run entry;
+            # for a portable copy the shared value name means another copy's
+            # entry is not ours to delete - only an entry naming this copy.
+            current_value = self.startup_registry.read()
+            if current_value is not None and (
+                    not APP_CONFIG.IS_PORTABLE_BUILD
+                    or _same_startup_executable(
+                        current_value, _startup_executable_value())):
                 logger.warning("Startup Run entry exists despite a disabled preference; removing it.")
-                self._set_startup_registry(False)
+                self._set_startup_registry(False, wait_s=wait_s)
             return
         logger.info("Validating startup registry key...")
         expected_value = _startup_executable_value()
@@ -1308,7 +1510,12 @@ class SystemTrayIcon(QSystemTrayIcon):
         else:
             logger.warning(f"Startup registry key is incorrect. Found: '{current_value}', Expected: '{expected_value}'")
         logger.info("Re-applying startup registry key.")
-        self._set_startup_registry(True)
+        # The ownership check and conditional write run together under the
+        # autostart mutation lock, so an entry another portable copy
+        # published after the read above is never overwritten. An explicit
+        # toggle still reassigns the shared entry.
+        self._set_startup_registry(True, wait_s=wait_s,
+                                   preserve_other_copy=True)
 
     def _run_menu_deferral(self):
         """Run the callback the tray menu's close-then-open deferral parked

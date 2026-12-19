@@ -73,11 +73,85 @@ def no_stray_network_checks(monkeypatch):
     monkeypatch.setattr(controller.QTimer, "singleShot", guarded_single_shot)
 
 
+@pytest.fixture(autouse=True)
+def redirect_boot_failure_log(tmp_path, monkeypatch):
+    """Boot-failure diagnostics stay in the test's temp dir, never the host's."""
+    import portable_common as pc
+
+    monkeypatch.setattr(pc, "boot_log_path",
+                        lambda: tmp_path / pc.BOOT_LOG_NAME)
+
+
+@pytest.fixture(autouse=True)
+def redirect_shared_log_handlers(tmp_path, monkeypatch):
+    """The suite's own log writes land in a per-test file, never the real one.
+
+    The shared log handlers are process-wide and built once at the first
+    record; without this redirect every test echoed its boot noise into the
+    developer's real rotating log. The redirect sits on the handler CLASS, not
+    on APP_CONFIG: config's import-resolved path family stays pristine for the
+    invariants that read it, and the one handler that opens a file opens it
+    under this test's tmp sink instead. user_data tests share the same sink
+    layout as their family's logs dir, so content assertions keep reading
+    APP_CONFIG.LOG_FILE_PATH as they always did.
+
+    Module loggers created before this fixture already carry the previous
+    shared handler instances, so they are rebound to this test's handlers
+    too; teardown restores their original handlers and closes the test-owned
+    ones - a later test must never retain an earlier sink.
+    """
+    import logging
+
+    import utils.logger as logger_module
+
+    logs_dir = tmp_path / "appdata" / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    sink = str(logs_dir / "shamsitray.log")
+    real_handler_cls = logger_module.RotatingFileHandler
+
+    def redirected_handler(path, *args, **kwargs):
+        return real_handler_cls(sink, *args, **kwargs)
+
+    old_shared = list(logger_module._shared_handlers)
+    monkeypatch.setattr(logger_module, "RotatingFileHandler", redirected_handler)
+    monkeypatch.setattr(logger_module, "_shared_handlers", [])
+
+    formatter = logger_module.QLoggingFormatter(
+        '[%(levelname)s] %(asctime)s - %(name)s - %(message)s')
+    test_shared = list(logger_module._get_shared_handlers(formatter))
+    saved_handlers = {}
+    for logger in list(logging.Logger.manager.loggerDict.values()):
+        if not isinstance(logger, logging.Logger):
+            continue
+        handlers = list(logger.handlers)
+        saved_handlers[logger] = handlers
+        if any(handler in old_shared for handler in handlers):
+            logger.handlers[:] = list(test_shared)
+    try:
+        yield
+    finally:
+        for logger in list(logging.Logger.manager.loggerDict.values()):
+            if not isinstance(logger, logging.Logger):
+                continue
+            if logger in saved_handlers:
+                logger.handlers[:] = saved_handlers[logger]
+            else:
+                logger.handlers[:] = [
+                    handler for handler in logger.handlers
+                    if handler not in test_shared]
+        for handler in test_shared:
+            try:
+                handler.close()
+            except Exception:
+                pass
+
+
 @pytest.fixture
 def user_data(tmp_path, monkeypatch):
     """Redirect every per-user data path to a fresh temp directory."""
     data_dir = tmp_path / "appdata"
     logs_dir = data_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(APP_CONFIG, "USER_DATA_DIR", data_dir)
     monkeypatch.setattr(APP_CONFIG, "USER_LOG_DIR", logs_dir)
     monkeypatch.setattr(APP_CONFIG, "LOG_FILE_PATH", logs_dir / "shamsitray.log")
