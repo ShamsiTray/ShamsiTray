@@ -652,16 +652,24 @@ def test_an_instant_boot_exit_is_a_failed_enablement(staged):
         assert staged.read_back_record()["state"] == "failed"
 
 
-def test_the_contention_exit_is_a_live_update_not_a_rollback(staged):
-    """The one sanctioned instant exit inside the confirm window: the freshly
-    launched copy reporting pc.ALREADY_RUNNING_EXIT means another instance
-    already runs the updated tree - no rollback, the new tree stays, the
-    record is consumed, nothing is boxed."""
-    staged._proc = FakeProc(rc=pc.ALREADY_RUNNING_EXIT)
-    assert staged.run() == um.UPDATED_EXIT
-    assert staged.boxes == []
+def test_contention_exit_is_refused_and_left_applied_without_rollback(staged):
+    """The contention exit is not startup readiness: the child never ran
+    its checks because another instance holds the lock. The updater leaves
+    the applied tree, marks the record dead so no boot waits on it, reports
+    the refusal, and never rolls back under a live instance."""
+    staged._proc = FakeProc(rc=pc.ALREADY_RUNNING_EXIT, signals_ready=False)
+
+    rc = staged.run()
+
+    assert rc == um.REFUSED_EXIT
+    assert staged.boxes
+    text = staged.box_text().lower()
+    assert "another shamsitray instance" in text
+    assert "left applied" in text
+    assert staged._proc.terminated is False
     assert (staged.app_dir / pc.APP_EXE_NAME).read_bytes() == NEW_EXE
-    assert not staged.record_path.exists()
+    assert (staged.backup_path() / pc.APP_EXE_NAME).read_bytes() == OLD_EXE
+    assert staged.read_back_record()["state"] == "failed"
 
 
 def test_a_surviving_boot_that_never_confirms_readiness_rolls_back(staged):
@@ -695,6 +703,49 @@ def test_the_ownership_marker_is_visible_during_apply_and_removed_after(
     assert staged.run() == um.UPDATED_EXIT
     assert seen == [True]
     assert not owner.exists()
+
+
+def test_update_holds_the_serialization_lock_before_the_owner_marker(staged):
+    """Runs on one app folder serialize before any marker write and through
+    the marker's removal in finally."""
+    events = []
+
+    class RecordingLock:
+        def __enter__(self):
+            events.append("lock-enter")
+
+        def __exit__(self, *exc):
+            events.append("lock-exit")
+
+    real_write = pc.write_update_owner
+
+    def recording_write(*args, **kwargs):
+        events.append("marker")
+        return real_write(*args, **kwargs)
+
+    staged._monkey.setattr(pc, "updater_run_lock",
+                           lambda app_dir: RecordingLock())
+    staged._monkey.setattr(pc, "write_update_owner", recording_write)
+
+    assert staged.run() == um.UPDATED_EXIT
+    assert events[0] == "lock-enter"
+    assert events[1] == "marker"
+    assert events[-1] == "lock-exit"
+
+
+def test_a_busy_updater_run_is_refused_before_touching_the_tree(
+        staged, monkeypatch):
+    class BusyLock:
+        def __enter__(self):
+            raise pc.UpdaterBusyError("another update is already running")
+
+        def __exit__(self, *exc):
+            pass
+
+    monkeypatch.setattr(pc, "updater_run_lock",
+                        lambda app_dir: BusyLock())
+    before = staged.snapshot()
+    assert_refused(staged, "another update", before)
 
 
 def test_an_unwritable_ownership_marker_refuses_before_any_work(

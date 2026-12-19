@@ -21,6 +21,7 @@ import subprocess
 import tempfile
 import time
 import unicodedata
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Iterable, List, Optional, Tuple
 
@@ -113,6 +114,65 @@ def remove_update_owner(app_dir) -> bool:
         return True
     except OSError:
         return False
+
+
+class UpdaterBusyError(RuntimeError):
+    """Another updater run already holds this app folder's serialization lock."""
+
+
+def updater_lock_path(app_dir) -> Path:
+    """The per-app-folder updater serialization lock (inside the temp dir)."""
+    canonical = os.path.normcase(
+        os.path.realpath(os.fspath(Path(app_dir))))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / f"ShamsiTray-updater-{digest}.lock"
+
+
+@contextmanager
+def updater_run_lock(app_dir):
+    """Serialize updater runs on one app folder before the ownership marker.
+
+    An OS byte-range lock (released by the OS if the process dies) is held
+    from before `write_update_owner` through the whole swap and marker
+    cleanup. A second run refuses instead of overwriting the first run's
+    marker, consuming its staging tree or clearing its owner in `finally`.
+    Existence of a marker file alone is never the lock, so a crash leaves
+    nothing that blocks a later run.
+    """
+    path = updater_lock_path(app_dir)
+    fd = os.open(os.fspath(path), os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError:
+            raise UpdaterBusyError(
+                "another update is already running for this app folder - "
+                "wait for it to finish and check for updates again") from None
+        yield path
+    finally:
+        if locked:
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 # --- readiness handshake ------------------------------------------------------
@@ -600,6 +660,42 @@ def _read_update_owner(app_dir: Path) -> Optional[dict]:
     if contained_temp_path(owner.get("updater_temp_path")) is None:
         return None
     return owner
+
+
+def await_update_ready(app_dir, timeout_s: Optional[float] = None) -> bool:
+    """Wait before taking the instance lock while an updater owns this folder.
+
+    A manual launch that arrives while an updater holds the ownership marker
+    must not acquire the successor's lock during the swap/launch-confirm
+    window: the updater's own child would then read `ALREADY_RUNNING_EXIT`
+    before doing any startup checks, while the competing boot has not yet
+    confirmed its own. It also may not sit in the boot heal while the updater
+    still owns the folder. So it yields until the updater finishes and
+    removes the marker, then proceeds (and normally contends with the running
+    successor).
+
+    Returns True when the liveness cap expired with the updater still alive
+    (busy); False when no live updater owns the folder - no marker, or a
+    stale marker whose temp copy is missing or dead (removed here). No files
+    are created and nothing is logged (logging could pre-create Data before
+    the boot heal observes it absent).
+    """
+    app_dir = Path(app_dir)
+    cap = APPLY_LIVENESS_CAP_S if timeout_s is None else timeout_s
+    deadline = None
+    while True:
+        owner = _read_update_owner(app_dir)
+        if owner is None:
+            return False
+        copy = _contained_temp_copy(owner)
+        if copy is None or not _updater_process_alive(copy):
+            remove_update_owner(app_dir)
+            return False
+        if deadline is None:
+            deadline = time.monotonic() + cap
+        if time.monotonic() >= deadline:
+            return True
+        time.sleep(APPLY_SETTLE_POLL_S)
 
 
 def _poll_update_state(app_dir: Path, record_path: Path) -> Tuple[str, Optional[Path], str]:

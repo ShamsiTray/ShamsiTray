@@ -564,6 +564,31 @@ def test_main_updater_launch_defers_notices_until_after_readiness_signal(
     assert stubbed.notifies                     # and shown right after
 
 
+def test_main_yields_before_the_lock_while_an_updater_owns_the_marker(
+        stubbed, monkeypatch, tmp_path):
+    """A manual launch waits before taking the instance lock while the
+    updater owns the folder (so it never steals the successor's lock during
+    the confirm window); if the updater is still busy at the cap it exits
+    without taking the lock, logging, showing a modal, or creating Data."""
+    app_dir = _portable_app_dir(tmp_path)
+    _stub_portable_flavor(monkeypatch, app_dir)
+    monkeypatch.delenv(portable_common.UPDATE_READY_TOKEN_ENV, raising=False)
+    monkeypatch.setattr(main_module, "await_update_ready",
+                        lambda app_dir: True)
+    locks = []
+    monkeypatch.setattr(main_module, "QLockFile",
+                        lambda path: locks.append(path) or _AcceptingLock())
+
+    with pytest.raises(SystemExit) as exit_info:
+        main_module.main()
+
+    assert exit_info.value.code == 1
+    assert locks == []
+    assert not (app_dir / portable_common.PORTABLE_DATA_DIR_NAME).exists()
+    assert stubbed.notifies == []
+    assert stubbed.trays == []
+
+
 def test_main_stays_quiet_when_there_is_nothing_to_heal(
         stubbed, monkeypatch, tmp_path):
     """A healthy portable boot (Data is right there) heals nothing and says

@@ -18,9 +18,9 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 from config import APP_CONFIG
 from portable_common import (ALREADY_RUNNING_EXIT, HANDOFF_FAILED_EXIT,
                              PORTABLE_DATA_DIR_NAME, UPDATE_READY_TOKEN_ENV,
-                             heal_interrupted_update, relaunch_app,
-                             signal_update_ready, update_scratch_dirs,
-                             valid_update_token)
+                             await_update_ready, heal_interrupted_update,
+                             relaunch_app, signal_update_ready,
+                             update_scratch_dirs, valid_update_token)
 from utils.asset_loader import verify_assets, load_fonts
 from utils.json_settings import JsonSettings
 from utils.logger import install_qt_message_handler, setup_logging
@@ -112,6 +112,17 @@ def main():
     # (QLockFile tests staleness itself).
     if not APP_CONFIG.IS_PORTABLE_BUILD:
         APP_CONFIG.ensure_user_data_dirs()
+    ready_token = valid_update_token(
+        os.environ.get(UPDATE_READY_TOKEN_ENV))
+    if (ready_token is None and APP_CONFIG.IS_PORTABLE_BUILD
+            and APP_CONFIG.APP_DIR):
+        # A manual launch must not take the successor's lock while an updater
+        # owns the swap/launch-confirm window (the updater's own child would
+        # exit on contention before running a check). It yields until the
+        # updater removes its ownership marker, without creating Data or
+        # logging; busy means the cap expired with the updater still alive.
+        if await_update_ready(APP_CONFIG.APP_DIR):
+            sys.exit(1)
     app = None
     lock = QLockFile(str(APP_CONFIG.instance_lock_path()))
     # The lock guards the app for its whole runtime, so it must never expire by
@@ -121,8 +132,6 @@ def main():
     # check, so a crashed instance does not block the next launch.
     lock.setStaleLockTime(0)
     if not lock.tryLock(0):
-        ready_token = valid_update_token(
-            os.environ.get(UPDATE_READY_TOKEN_ENV))
         if lock.error() != QLockFile.LockError.LockFailedError:
             # A lock failure other than contention has a cause of its own: an
             # unwritable temp/data dir (PermissionError) or a full disk
@@ -184,7 +193,6 @@ def main():
         # updated tree" there.
         sys.exit(ALREADY_RUNNING_EXIT)
 
-    ready_token = valid_update_token(os.environ.get(UPDATE_READY_TOKEN_ENV))
     launched_by_updater = ready_token is not None
     pending_notices = []
 
