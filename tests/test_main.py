@@ -1054,8 +1054,8 @@ def test_main_hands_off_after_a_real_heal_of_a_swapped_tree(
     # the (faked) machine tempdir.
     temp_dir = tmp_path / "Temp"
     temp_dir.mkdir()
-    monkeypatch.setattr(portable_common.tempfile, "gettempdir",
-                        lambda: str(temp_dir))
+    monkeypatch.setattr(portable_common, "shared_temp_dir",
+                        lambda: temp_dir)
     live_data = app_dir / portable_common.PORTABLE_DATA_DIR_NAME
     live_data.mkdir()
     temp_copy = temp_dir / "ShamsiTrayPendingUpdater.exe"

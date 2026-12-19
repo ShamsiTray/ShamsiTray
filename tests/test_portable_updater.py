@@ -163,7 +163,7 @@ class Harness:
         monkeypatch.setattr(um, "_LAUNCH_POLL_INTERVAL_S", 0.001)
         monkeypatch.setattr(um, "_popen", self._popen)
         monkeypatch.setattr(um, "_log_path", lambda: self.tmp / "updater.log")
-        monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(self.tmp))
+        monkeypatch.setattr(pc, "shared_temp_dir", lambda: self.tmp)
         self._proc = FakeProc(rc=None)
         self._popen_error = None
         self._rename_calls = None

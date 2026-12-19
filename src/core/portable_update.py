@@ -7,9 +7,11 @@ this module the release facts the download already verified (zip path, target
 version, trusted release sha256); module owns every step whose failure must
 leave the app running:
 
-- the temp copy of the bundled updater: ONE deterministic name in %TEMP%, so
-  the next attempt overwrites any orphan and no cleanup ever works by
-  pattern - a failure here refuses the apply;
+- the temp copy of the bundled updater: ONE deterministic name per app folder
+  in the shared temp dir, so two portable copies never stage over each other's
+  copy (or let a stale record delete the other copy's running image) while the
+  next attempt on the same copy overwrites its own orphan - no cleanup ever
+  works by pattern, and a failure here refuses the apply;
 - the pending-update record (Data/pending_update.json), written through the
   shared portable_common writer so the standalone updater's reader cannot
   drift from what the app stages;
@@ -26,17 +28,24 @@ import os
 import shutil
 import stat
 import subprocess
-import tempfile
 from pathlib import Path
 
 import portable_common as pc
 
 logger = logging.getLogger(__name__)
 
-# ONE deterministic temp name (a fresh random name per attempt would orphan a
-# copy the previous attempt crashed over - nothing sweeps by pattern, the
-# updater's age-guarded sweep only ever looks at the record's own path).
-TEMP_COPY_NAME = "ShamsiTrayPendingUpdater.exe"
+# ONE deterministic temp name per app folder (a fresh random name per attempt
+# would orphan a copy the previous attempt crashed over - nothing sweeps by
+# pattern, the updater's age-guarded sweep only ever looks at the record's own
+# path). Keying it by the folder's identity keeps separate portable copies
+# sharing the temp dir from colliding.
+TEMP_COPY_STEM = "ShamsiTrayPendingUpdater"
+
+
+def temp_copy_path(app_dir) -> Path:
+    """The one deterministic updater copy staged for `app_dir`."""
+    return (pc.shared_temp_dir()
+            / f"{TEMP_COPY_STEM}-{pc.app_identity_digest(app_dir)}.exe")
 
 # The updater must outlive the quitting app and must not hold this process's
 # console (a windowed tray app has none) or its process group - detachment is
@@ -55,7 +64,7 @@ def _launch(argv: list) -> subprocess.Popen:
     # directory stays locked against rename, and the updater must be able to
     # rename app_dir once the tray exits.
     return subprocess.Popen(argv, creationflags=_LAUNCH_CREATIONFLAGS,
-                            cwd=tempfile.gettempdir())
+                            cwd=pc.shared_temp_dir())
 
 
 def _destination_state(path: Path):
@@ -90,7 +99,7 @@ def stage_and_launch(app_dir, zip_path, target_version: str,
     app_dir, zip_path = Path(app_dir), Path(zip_path)
     app_root = app_dir.resolve()
     try:
-        temp_root = Path(tempfile.gettempdir()).resolve()
+        temp_root = pc.shared_temp_dir().resolve()
     except OSError as e:
         raise PortableApplyError(
             f"the machine's temp folder could not be resolved: {e}") from e
@@ -126,7 +135,7 @@ def stage_and_launch(app_dir, zip_path, target_version: str,
             f"{pc.UPDATER_EXE_NAME} is missing from this copy's folder; the "
             "update cannot be applied from a tree that is not a portable "
             "bundle")
-    temp_path = Path(tempfile.gettempdir()) / TEMP_COPY_NAME
+    temp_path = temp_copy_path(app_dir)
     before = _destination_state(temp_path)
     copied = False
     try:

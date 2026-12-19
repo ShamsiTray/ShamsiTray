@@ -1,13 +1,13 @@
 """Tests for config: paths, settings keys, digit maps, themes and helpers."""
 import shutil
 import sys
-import tempfile
 from pathlib import Path
 
 import pytest
 
 from config import (APP_CONFIG, Config,
                     _installed_data_home, _resolve_flavor_and_data_home)
+from portable_common import shared_temp_dir
 
 
 def test_app_identity():
@@ -212,7 +212,7 @@ def test_portable_lock_hashes_the_app_dir_into_temp(tmp_path, monkeypatch):
     monkeypatch.setattr(Config, "IS_PORTABLE_BUILD", True)
     monkeypatch.setattr(Config, "APP_DIR", tmp_path)
     lock = APP_CONFIG.instance_lock_path()
-    assert lock.parent == Path(tempfile.gettempdir())
+    assert lock.parent == shared_temp_dir()
     assert lock.name.startswith("ShamsiTray-")
     assert lock != APP_CONFIG.USER_DATA_DIR / "app.lock"
     # Spelling variants of the same folder must reach the same lock: normcase
