@@ -5,7 +5,21 @@ Event Input Widget
 This module provides `EventInputWidget`, an overlay panel used within the
 calendar window and the event manager for adding or editing user events.
 It includes a text area, a recurrence selector (one-time / monthly / yearly),
-an auto-delete checkbox for one-time events, plus save/cancel buttons.
+an auto-delete checkbox for one-time events, an optional per-event reminder
+(«یادآوری»: one row of lead chips - preset leads plus a «…» chip whose
+stepper covers any lead the presets do not - one ``HH:MM`` time field with
+meaning-caption presets, an optional «هر روز» daily chain row, and a live
+«یادآوری» summary of when the reminder will actually fire), plus
+save/cancel buttons.
+
+The two hosts give the editor two shapes: the event manager's wide editor
+puts one shared label column («تاریخ:» / «تکرار:» / «یادآوری:») beside its
+rows and the shared reminder panel in the control column, while the
+calendar's compact card — which lives inside the popup's own fixed
+footprint — folds everything above the buttons into two stack pages and
+opens the reminder panel through a summary pill on an in-card sub-page.
+The card's height follows state (the checkbox and the two pages) with the
+top edge anchored, so only the bottom edge ever moves.
 
 The event's date is picked through `DateSelectorRow`, the shared
 year/month/day row the module owns: the event manager's «افزودن رویداد»
@@ -22,23 +36,45 @@ date-level card and the event manager's per-row dialog both ask.
 """
 import datetime
 import jdatetime
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
-from PySide6.QtCore import Qt, Signal, QRegularExpression
-from PySide6.QtGui import QColor, QPainter, QRegularExpressionValidator, QTextOption
-from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QLineEdit, QPushButton, QTextEdit, QVBoxLayout, QWidget
+from PySide6.QtCore import QSize, Qt, Signal, QRegularExpression, QTimer
+from PySide6.QtGui import (QColor, QFont, QFontMetrics, QPainter,
+                           QRegularExpressionValidator, QTextOption)
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit,
+                               QPushButton, QScrollArea, QStackedWidget,
+                               QStyle, QTextEdit, QVBoxLayout, QWidget)
 
 from config import APP_CONFIG
+from core.reminder_engine import (chain_last_fire_at, daily_chain_span,
+                                  fire_minute_passed, minute_floor,
+                                  next_future_fire_at, reminder_fire_at)
 from utils.date_utils import (days_in_gregorian_month, days_in_jalali_month,
-                              from_persian_digits, to_persian_digits, year_range_hint)
+                              format_jalali_day_month, format_jalali_long,
+                              from_persian_digits, to_persian_digits,
+                              year_range_hint)
 from utils.event_io import (RECURRENCE_MONTHLY, RECURRENCE_NONE, RECURRENCE_YEARLY,
+                            REMINDER_DAILY_FIELD, REMINDER_MAX_DAYS_BEFORE,
+                            make_event_key, normalize_reminder,
                             recurrence_of_key)
-from utils.ui_helpers import (DigitsFirstCombo, YearRangeValidationMixin,
+from utils.ui_helpers import (DigitsFirstCombo, FittingCombo,
+                              KeyboardFocusRingMixin,
+                              YearRangeValidationMixin,
                               accent_button_stylesheet, center_combo_items,
                               combo_stylesheet, danger_button_stylesheet,
                               error_color, fit_combo_width,
                               palette_on_accent_text, set_popup_pixel_scroll)
 from .checkbox import CustomCheckbox
+# The reminder panel and its wording: the panel owns the block's rows
+# (lead chips, clock field, presets, daily row, summary) and this module
+# re-exports the wording owners - the manager's import path (and every
+# test's) keeps working.
+from .reminder_controls import (LEAD_CAP_ALL, LEAD_PRESETS, REMINDER_DAILY_TEXT,
+                                REMINDER_SUMMARY_PREFIX, ReminderPanel,
+                                SECTION_GAP_PX, reminder_summary_short_text,
+                                reminder_summary_text)
+# A pure re-export: the manager's rows word their leads through this name.
+from .reminder_controls import reminder_lead_label  # noqa: F401
 
 # Combo index <-> recurrence mode mapping (kept explicit for signal safety).
 _RECURRENCE_VALUES = (RECURRENCE_NONE, RECURRENCE_MONTHLY, RECURRENCE_YEARLY)
@@ -50,13 +86,41 @@ _RECURRENCE_LABELS = ("بدون تکرار", "ماهانه", "سالانه")
 # unreachable outliers like 3213.
 MIN_EVENT_YEAR = APP_CONFIG.SUPPORTED_MIN_YEAR
 MAX_EVENT_YEAR = APP_CONFIG.SUPPORTED_MAX_YEAR
+# The wide editor's form grid: the «تاریخ:»/«تکرار:»/«یادآوری:» captions share
+# one measured column, and every control starts the same distance past it, so
+# the fields, the combo and both checkboxes line up on one edge.
+LABEL_CONTROL_GAP_PX = 12
+# The chip flow's reference width before the editor has one: the compact
+# card's own content width (the 305px popup card less its 2×12 margins).
+# Every fitted_height call re-settles at the real width; this only answers
+# the constructor's first measurement.
+_STACK_WIDTH_FALLBACK_PX = 241
+# The editor hint for a reminder whose fire time is already behind the
+# clock: it says only that the time passed, never that anything fired.
+REMINDER_PAST_HINT = "زمان یادآوری گذشته است."
 # Shown next to the year field whenever the typed year leaves that range:
 # the red border says "wrong", this label says what "right" is (one shared
 # template lives in date_utils so the surfaces cannot drift apart).
 YEAR_RANGE_HINT = year_range_hint(MIN_EVENT_YEAR, MAX_EVENT_YEAR)
+# The reader's name of the controls that have no visible caption of their
+# own: a screen reader announces a text box's or a combo's VALUE, never its
+# purpose, and the placeholder/caption belongs to the layout. One owner per
+# control, so the wide manager editor, the compact calendar card and the
+# distance window's date rows name the same control the same way.
+EVENT_TEXT_ACCESSIBLE_NAME = "متن رویداد"
+RECURRENCE_ACCESSIBLE_NAME = "تکرار"
+YEAR_ACCESSIBLE_NAME = "سال"
+MONTH_ACCESSIBLE_NAME = "ماه"
+DAY_ACCESSIBLE_NAME = "روز"
 # A Jalali year starts in the Gregorian year this much later (1405 begins in
 # 2026), so the Gregorian row spans the same supported stretch of history.
 JALALI_TO_GREGORIAN_YEAR_OFFSET = 621
+
+
+def _jalali_day_month(jdate) -> str:
+    """«۸ دی» - a short date: the long form's own day and month building
+    blocks, without the year (the daily summary's chain span)."""
+    return format_jalali_day_month(jdate)
 
 
 def recurrence_label(mode: str) -> str:
@@ -97,6 +161,12 @@ def delete_confirmation_message(keys: Iterable[str]) -> str:
     return (f"این روز {to_persian_digits(len(keys))} رویداد دارد ({labels})؛ "
             "همه حذف میشوند و تکرارهای رویدادهای تکرارشونده هم پاک میشود. "
             "آیا مطمئن هستید؟")
+
+
+class _RingButton(KeyboardFocusRingMixin, QPushButton):
+    """The editor's dialog buttons: the accent/danger recipes' keyboard-only
+    focus ring reads this class's focus-reason property, so a click never
+    outlines the button."""
 
 
 class RTLTextEdit(QTextEdit):
@@ -184,8 +254,14 @@ class DateSelectorRow(YearRangeValidationMixin, QWidget):
         self.year_input = QLineEdit()
         self.year_input.setValidator(QRegularExpressionValidator(QRegularExpression("^[0-9۰-۹]{0,4}$")))
         self.year_input.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.month_combo = DigitsFirstCombo() if numbered_months else QComboBox()
-        self.day_combo = QComboBox()
+        self.month_combo = DigitsFirstCombo() if numbered_months else FittingCombo()
+        self.day_combo = FittingCombo()
+        # A combo and a year field read their VALUE to a reader, never their
+        # purpose; the row's own caption names the group, so each field
+        # answers for its own dimension.
+        self.year_input.setAccessibleName(YEAR_ACCESSIBLE_NAME)
+        self.month_combo.setAccessibleName(MONTH_ACCESSIBLE_NAME)
+        self.day_combo.setAccessibleName(DAY_ACCESSIBLE_NAME)
         if ltr_date_order:
             row_layout.addWidget(self.day_combo, 1)
             row_layout.addWidget(self.month_combo, 1)
@@ -228,6 +304,10 @@ class DateSelectorRow(YearRangeValidationMixin, QWidget):
             for number in range(1, 13):
                 self.month_combo.addItem(self._month_label(number), number)
             center_combo_items(self.month_combo)
+            # The month items exist only from this refill on (the ctor-time
+            # fit in update_styles measures none), so the pill is fitted
+            # here; update_styles keeps it fitted on later theme passes.
+            fit_combo_width(self.month_combo)
             self.month_combo.setCurrentIndex(anchor.month - 1)
             self.month_combo.blockSignals(False)
             self._repopulate_days(anchor.year, anchor.month, anchor.day)
@@ -369,12 +449,212 @@ class GregorianDateSelectorRow(DateSelectorRow):
         return datetime.date(year, month, day)
 
 
-class EventInputWidget(QWidget):
-    """An integrated widget for adding or editing a user event."""
-    saved = Signal(str, str, bool)  # text, recurrence, remove_after_finish
-    canceled = Signal()
+class _ElidingLabel(QLabel):
+    """A single-line label that paints its text elided to the width it got.
+
+    Paint-time elision keeps the layout's arithmetic on the full caption -
+    the size hint still answers the whole wording, so the pill row is
+    squeezed exactly as it always was - while ``text()`` keeps the full
+    string for the tooltip and the accessible name. The ink and the ruler
+    are handed in by the styling pass: a label's own font metrics answer
+    the app font, not the QSS one (the measured-column lesson), so the
+    elision must be measured with the explicit font the QSS spells.
+    """
 
     def __init__(self, parent=None):
+        super().__init__(parent)
+        self._measure_font = QFont()
+        self._ink = QColor(0, 0, 0)
+
+    def set_measure_font(self, font: QFont) -> None:
+        self._measure_font = QFont(font)
+        self.update()
+
+    def set_ink(self, color) -> None:
+        self._ink = QColor(color)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        text = QFontMetrics(self._measure_font).elidedText(
+            self.text(), Qt.TextElideMode.ElideRight, self.width())
+        painter.setFont(self._measure_font)
+        painter.setPen(self._ink)
+        # AlignLeft is the reading edge, mirrored the way the RTL row does
+        # it - a raw AlignRight would pin the caption to the visual left
+        # and strand it at the wrong end of the pill.
+        rtl = self.layoutDirection() == Qt.LayoutDirection.RightToLeft
+        alignment = QStyle.visualAlignment(self.layoutDirection(),
+                                           Qt.AlignmentFlag.AlignLeft)
+        # The paragraph base is the mark's, never the first strong
+        # character's: a digits-led counter («· ۲۸ روز دیگر») leaves the
+        # resolution to the platform otherwise, and the wrong base puts the
+        # words before the number and the separator dot at the far end.
+        # The mark is zero-width and display-only, so text() and the
+        # accessible name stay clean.
+        mark = "\u200f" if rtl else "\u200e"
+        painter.drawText(self.rect(),
+                         alignment | Qt.AlignmentFlag.AlignVCenter,
+                         mark + text)
+
+
+class _ReminderPill(QFrame):
+    """The compact card's reminder summary pill: bell, summary, chevron.
+
+    The pill is the compact editor's door to the reminder sub-page: it
+    shows what the reminder currently says («۲ روز قبل، ۰۹:۰۰», owned by
+    ``reminder_summary_text``; a daily chain rides the short form a fixed
+    width cannot clip) and opens the pickers page on click, in place —
+    the card's footprint never moves. A QFrame so the QSS fill and
+    hover wash paint like the manager's reminder chip, and children
+    (QLabels) pass clicks through to the frame. It carries no tooltip:
+    the summary line it sits beside already words the same fact, so a
+    hover would only repeat it (the manager's chip, which has no summary
+    line, keeps its informative sentence).
+    """
+
+    clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("ReminderPill")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(28)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 3, 10, 3)
+        layout.setSpacing(6)
+        # Bell at the reading edge, summary, then the chevron at the far end:
+        # in the RTL row the chevron points the way the sub-page opens
+        # (left), and the FA glyphs are private-use characters no bidi
+        # mirroring can flip.
+        self.bell_label = QLabel(APP_CONFIG.FAS.FA_BELL)
+        self.caption_label = _ElidingLabel()
+        layout.addWidget(self.bell_label)
+        layout.addWidget(self.caption_label)
+        layout.addStretch()
+        self.chevron_label = QLabel(APP_CONFIG.FAS.FA_CHEVRON_LEFT)
+        layout.addWidget(self.chevron_label)
+
+    def set_summary(self, caption: str, full: Optional[str] = None) -> None:
+        """Show ``caption`` as the summary and keep ``full`` (the
+        summary's own wording, given when the caption is a short form) as
+        the accessible name - the hover is deliberately silent."""
+        self.caption_label.setText(caption)
+        wording = full if full is not None else caption
+        self.setAccessibleName(f"یادآوری: {wording}" if wording else "یادآوری")
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
+
+def _invalidate_layout_tree(layout) -> None:
+    """Clear every cached size in ``layout`` and the layouts nested in it.
+
+    ``QWidget.updateGeometry()`` invalidates only the layout the widget's
+    parent owns - a section layout nested inside that parent's layout
+    (the reminder panel's heading groups) keeps the size it cached from a
+    transient state. The picker's stepper row made that visible: opening
+    the stepper and stepping to another lead left the section cache at
+    the two-row height when the row had settled back to one, and the
+    page's minimum hint then carried a blank 30px line under the summary.
+    Both measures read through these caches, so the whole tree is cleared
+    before either asks."""
+    if layout is None:
+        return
+    layout.invalidate()
+    for index in range(layout.count()):
+        item = layout.itemAt(index)
+        if item is None:
+            continue
+        widget = item.widget()
+        if widget is not None:
+            # ``updateGeometry`` refreshes the widget's cached item hint
+            # in its parent layout (Qt's QWidgetItemV2 keeps the hint the
+            # widget answered before a child width changed) and clears the
+            # widget's own layout; the walk below then covers the layouts
+            # nested inside that widget.
+            widget.updateGeometry()
+            _invalidate_layout_tree(widget.layout())
+            continue
+        _invalidate_layout_tree(item.layout())
+
+
+class _PinnedStack(QStackedWidget):
+    """The compact card's two pages under one height, settled per state.
+
+    The stacked default answers the current page's own raw hint - but the
+    honest answer needs the settle's forcing first (the sub-page's content
+    state, the home page's live one), so ``sizeHint`` answers the
+    PIN, and the settle pins the current page's settled need (C2: the
+    home page follows the reminder checkbox's state, the sub-page holds
+    its own content height). The override must sit on the WIDGET: a
+    layout subclass's override dispatches on a direct query but the
+    parent layout's item cache never re-reads it. The minimum stays the
+    stack's natural one, clamped to the pin at most, so a squeeze - an
+    overlay capped to a band smaller than the pin - compresses the stack
+    and the sub-page's scroll absorbs the difference instead of clipping
+    rows.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._pinned_height = 0
+
+    def pin_height(self, height: int) -> None:
+        self._pinned_height = max(0, int(height))
+        self.updateGeometry()
+
+    def sizeHint(self) -> QSize:
+        hint = super().sizeHint()
+        if self._pinned_height:
+            hint.setHeight(self._pinned_height)
+        return hint
+
+    def minimumSizeHint(self) -> QSize:
+        hint = super().minimumSizeHint()
+        if self._pinned_height and hint.height() > 0:
+            hint.setHeight(min(hint.height(), self._pinned_height))
+        return hint
+
+
+class EventInputWidget(QWidget):
+    """An integrated widget for adding or editing a user event."""
+    saved = Signal(str, str, bool, object)  # text, recurrence, remove_after_finish, reminder-or-None
+    canceled = Signal()
+    # The reminder block's visible shape moved (checkbox toggle, hint line
+    # in or out): the hosts re-fit their geometry from the editor's size
+    # hint. Fired liberally - a refresh that changed nothing re-fits to the
+    # same numbers, which is a no-op.
+    reminder_shape_changed = Signal()
+
+    # The compact overlay's rhythm: the ~265px calendar card must hold the
+    # same rows as the 520px manager editor but inside the popup's own
+    # fixed footprint, so it runs a tighter margin/spacing budget than the
+    # wide editor's 15px/10px. The row gap is the panel's own SECTION_GAP_PX
+    # - one shared value between all rows on both pages and the manager's
+    # reminder block, never two constants that can drift apart.
+    COMPACT_MARGINS = (12, 11, 12, 12)
+    COMPACT_SPACING = SECTION_GAP_PX
+    # The text box's one height: the compact card is a constant size across
+    # the checkbox states and the two stack pages, so the box is pinned
+    # instead of capped. The floor above stays the shared squeeze guard.
+    COMPACT_TEXT_MAX_HEIGHT_PX = 73
+
+    def __init__(self, parent=None, reminder_prefill: Optional[Callable[[], Optional[dict]]] = None,
+                 reminder_single_line: bool = False):
+        """``reminder_prefill`` is a provider returning the last saved
+        reminder (canonical dict or None), read fresh at each add-editor
+        open; both hosts hand the controller's settings-backed reader in.
+
+        ``reminder_single_line`` lays the reminder controls on labeled rows
+        (a «یادآوری:»/«ساعت:» label column) - the wide manager editor. The
+        default folds everything above the buttons into two stack pages:
+        the editor's home page, and a reminder sub-page the summary pill
+        opens - the calendar's fixed card cannot hold the pickers inline.
+        Each page measures at its own live content state, so the card's
+        height follows the reminder state with the top edge anchored."""
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
@@ -383,12 +663,11 @@ class EventInputWidget(QWidget):
         main_layout.setContentsMargins(15, 15, 15, 15)
         main_layout.setSpacing(10)
 
+        # --- widgets both shapes share (placed by the fork below) ---
         self.title_label = QLabel("افزودن/ویرایش رویداد")
-        main_layout.addWidget(self.title_label)
 
         # Optional date selector (event manager "add" flow); hidden by default.
         self.date_row = DateSelectorRow(parent=self, numbered_months=True)
-        main_layout.addWidget(self.date_row)
         # The row owns the picked widgets; the editor keeps them under the
         # names its interface has always had, so every reader (tests included)
         # reaches the same widgets it always did.
@@ -402,10 +681,9 @@ class EventInputWidget(QWidget):
         self.year_hint_label = QLabel(YEAR_RANGE_HINT)
         self.year_hint_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.year_hint_label.hide()
-        main_layout.addWidget(self.year_hint_label)
-        self.date_row.set_hint_label(self.year_hint_label)
 
         self.text_edit = RTLTextEdit("رویداد خود را وارد کنید")
+        self.text_edit.setAccessibleName(EVENT_TEXT_ACCESSIBLE_NAME)
         text_option = QTextOption()
         text_option.setTextDirection(Qt.LayoutDirection.RightToLeft)
         self.text_edit.document().setDefaultTextOption(text_option)
@@ -413,12 +691,12 @@ class EventInputWidget(QWidget):
         # guards against a squeezed two-line minimum. The actual size comes
         # from the overlay geometry of each host window.
         self.text_edit.setMinimumHeight(44)
-        main_layout.addWidget(self.text_edit, 1)
 
         recurrence_row = QHBoxLayout()
-        recurrence_label_widget = QLabel("تکرار:")
-        recurrence_label_widget.setObjectName("RecurrenceLabel")
-        self.recurrence_combo = QComboBox()
+        recurrence_label_widget = self._make_reminder_row_label("تکرار:")
+        self._reminder_row_labels = [recurrence_label_widget]
+        self.recurrence_combo = FittingCombo()
+        self.recurrence_combo.setAccessibleName(RECURRENCE_ACCESSIBLE_NAME)
         for label in _RECURRENCE_LABELS:
             self.recurrence_combo.addItem(label)
         center_combo_items(self.recurrence_combo)
@@ -427,25 +705,664 @@ class EventInputWidget(QWidget):
         recurrence_row.addWidget(recurrence_label_widget)
         recurrence_row.addWidget(self.recurrence_combo)
         recurrence_row.addStretch()
-        main_layout.addLayout(recurrence_row)
 
         self.remove_after_finish_checkbox = CustomCheckbox("حذف پس از گذشت تاریخ")
-        main_layout.addWidget(self.remove_after_finish_checkbox)
+
+        # --- reminder widgets ---
+        # The checkbox gates the pickers; an unchecked reminder saves as None
+        # and the stored entry omits the field entirely. The pickers live in
+        # one shared ReminderPanel (reminder_controls): the «چند روز قبل؟»
+        # heading over the lead chips (preset leads plus a «…» chip whose
+        # stepper covers any lead the presets do not), the «چه ساعتی؟»
+        # heading over the HH:MM field and its meaning presets, the «هر روز»
+        # chain row, and the live summary line. The editor's gate lives in
+        # _refresh_reminder_gating (the daily row exists only while the lead
+        # gives the chain days to repeat over).
+        self.reminder_checkbox = CustomCheckbox("یادآوری")
+        self.lead_panel = ReminderPanel(wide=reminder_single_line)
+        self.lead_picker = self.lead_panel.lead_picker
+        self.time_field = self.lead_panel.time_field
+        self.time_presets = self.lead_panel.time_presets
+        self.daily_row = self.lead_panel.daily_row
+        self.daily_checkbox = self.daily_row.checkbox
+
+        # --- shape placement ---
+        # The date selector and its hint are direct rows of both shapes
+        # (hidden until a flow shows them); the wide editor keeps its
+        # historical order from the title down, while the compact card
+        # folds everything above the buttons into its two stack pages.
+        main_layout.addWidget(self.date_row)
+        main_layout.addWidget(self.year_hint_label)
+        self.date_row.set_hint_label(self.year_hint_label)
+        if reminder_single_line:
+            main_layout.insertWidget(0, self.title_label)
+            main_layout.addWidget(self.text_edit, 1)
+            main_layout.addLayout(recurrence_row)
+            # The reminder block: one shared label column - «تاریخ:»,
+            # «تکرار:» and «یادآوری:» all ride the same measured width, so
+            # their right edges align on every raster - then the panel in
+            # the control column. Box layouts only: a QGridLayout caches
+            # every cell's size hint at insertion and never re-asks it, and
+            # the panel's rows must follow the controls' live shape.
+            # The box carries no caption of its own: the row's «یادآوری:»
+            # label names it, and the accessible name keeps the screen
+            # reader's contract the caption would otherwise carry.
+            self.reminder_checkbox.setText("")
+            self.reminder_checkbox.setAccessibleName("یادآوری")
+            reminder_label = self._make_reminder_row_label("یادآوری:")
+            self._reminder_row_labels.insert(0, reminder_label)
+            label_width = self._reminder_label_column_width()
+            for label in self._reminder_row_labels:
+                label.setFixedWidth(label_width)
+                # R1: every caption hugs its own control. The column stays
+                # one width (the controls share one edge), but the text is
+                # aligned to that column's control side, so each caption's
+                # ink sits exactly LABEL_CONTROL_GAP_PX off its control and
+                # the shorter ones leave their slack at the reading-start
+                # end (trailing alignment = the left edge under RTL).
+                label.setAlignment(Qt.AlignmentFlag.AlignTrailing
+                                   | Qt.AlignmentFlag.AlignVCenter)
+            # The date row's caption stays inside its own row; only its
+            # width joins the column.
+            self.date_row.row_label.setFixedWidth(label_width)
+            self.date_row.row_label.setAlignment(Qt.AlignmentFlag.AlignTrailing
+                                                 | Qt.AlignmentFlag.AlignVCenter)
+            # The date row spaces its fields at the same beat as the rows
+            # below it, so the year field starts where every control does.
+            self.date_row.layout().setSpacing(LABEL_CONTROL_GAP_PX)
+            recurrence_row.setSpacing(LABEL_CONTROL_GAP_PX)
+            # The label column belongs to the rows that HAVE a caption in it;
+            # the auto-delete row has none, so nothing insets it - it reads
+            # from the editor's content edge, flush with the text box and the
+            # title above it.
+            auto_delete_row = QHBoxLayout()
+            auto_delete_row.setSpacing(LABEL_CONTROL_GAP_PX)
+            auto_delete_row.addWidget(self.remove_after_finish_checkbox)
+            auto_delete_row.addStretch()
+            main_layout.addLayout(auto_delete_row)
+            row_a = QHBoxLayout()
+            row_a.setSpacing(LABEL_CONTROL_GAP_PX)
+            row_a.addWidget(reminder_label)
+            row_a.addWidget(self.reminder_checkbox)
+            row_a.addStretch()
+            reminder_block = QVBoxLayout()
+            reminder_block.setContentsMargins(0, 0, 0, 0)
+            # The «یادآوری:» row and the panel under it separate at the one
+            # shared reminder gap - the compact pages' COMPACT_SPACING.
+            reminder_block.setSpacing(SECTION_GAP_PX)
+            reminder_block.addLayout(row_a)
+            # The panel is a captionless block like the auto-delete row: it
+            # rides the same content edge.
+            reminder_block.addWidget(self.lead_panel)
+            main_layout.addLayout(reminder_block)
+            self._reminder_stack: Optional[QStackedWidget] = None
+            # The wide editor's summary IS the panel's own label; the
+            # compact shape keeps a home-page copy and aliases the panel's
+            # under the sub-page's name.
+            self.reminder_hint_label = self.lead_panel.summary_label
+            self._subpage_summary_label: Optional[QLabel] = None
+        else:
+            self._build_compact_pages(main_layout, recurrence_row)
+            main_layout.setContentsMargins(*self.COMPACT_MARGINS)
+            main_layout.setSpacing(self.COMPACT_SPACING)
+            # The resting text box stays capped at its own limit: the
+            # card's height follows state, the text's does not.
+            self.text_edit.setFixedHeight(self.COMPACT_TEXT_MAX_HEIGHT_PX)
+        self._reminder_row_labels = tuple(self._reminder_row_labels)
+        self._hint_anchor: Optional[jdatetime.date] = None
+        # The reminder sub-page's entry snapshot (lead, clock, daily):
+        # «بازگشت» and Esc restore it, «تأیید» replaces it with the picks.
+        self._reminder_page_snapshot: Optional[tuple] = None
+        # The past-date gate: while a one-time date sits behind today the
+        # reminder box is off and disabled, and this snapshot holds what the
+        # user had chosen so a move back to a live day restores it exactly
+        # (the daily row's remembered-intent precedent). The busy flag keeps
+        # the gate's own checkbox writes from re-entering it through the
+        # hint refresh they trigger.
+        self._past_gate_active = False
+        self._past_gate_busy = False
+        self._past_gate_snapshot: Optional[bool] = None
+        # The auto-delete box's ONE remembered intent, shared by the two
+        # gates that can take the tick down - the recurrence flip and the
+        # past-date verdict. The box shows it only where it can act; the
+        # busy flag keeps the gates' own writes from overwriting it.
+        self._auto_delete_intent = False
+        self._auto_delete_busy = False
+        self._reminder_prefill = reminder_prefill
+        # The add flow's inherited prefill: alive while the pickers still hold
+        # exactly what the last save left, dead once the user picks a value of
+        # their own or a dead end dissolves it. ``_living_pair`` is the pair
+        # itself - the checkbox stays unticked until the user ticks it, so
+        # the visible ``reminder()`` is None while the pair is still living.
+        self._living_prefill = False
+        self._living_pair: Optional[dict] = None
+        # The reminder verdicts' clock seam: a host or a test can inject a
+        # fixed minute, while the default resolves the module's ``datetime``
+        # at call time so a frozen module clock reaches it too.
+        self._now: Callable[[], datetime.datetime] = (
+            lambda: datetime.datetime.now())
+        # The late-reminder gate's baseline: the (shown date, recurrence,
+        # reminder) triple this load opened with. A spent reminder only
+        # blocks when the user changed one of the three; the event's own
+        # late reminder must still save, since its text may be the whole
+        # edit. An add flow has no baseline - every pick is new intent.
+        self._reminder_baseline: Optional[tuple] = None
+        # The summary line's verdict: the past-time wording paints the
+        # error red, every live wording paints the primary text color -
+        # tracked so a re-wording that flips the verdict re-themes the
+        # line exactly once, and a refresh that does not touch the style
+        # at all.
+        self._summary_errored = False
+        # R4: the wide editor's last LIVE summary wording. A torn clock is
+        # no reminder value (``reminder()`` answers None), but hiding the
+        # line mid-typing would collapse its row and grow the text box
+        # under the user's hands - the wide shape keeps the last wording
+        # standing in the reserved one-line slot instead.
+        self._last_summary_text: Optional[str] = None
+        # The compact stack's last settled width: the settle re-runs before
+        # every host measurement and this remembers the real one between
+        # them (the ctor's first run has no width to ask).
+        self._stack_width = 0
+        # The summary boxes' measuring twin - a throwaway label holding the
+        # summary's QSS face as an explicit QFont (an unpolished widget
+        # answers no stylesheet font), used to measure a wording's wrap
+        # without touching the pinned copies.
+        self._summary_measure: Optional[QLabel] = None
 
         button_layout = QHBoxLayout()
-        self.save_button = QPushButton("ذخیره")
-        self.cancel_button = QPushButton("لغو")
+        self.save_button = _RingButton("ذخیره")
+        self.cancel_button = _RingButton("لغو")
         button_layout.addWidget(self.save_button)
         button_layout.addWidget(self.cancel_button)
         main_layout.addLayout(button_layout)
 
-        self.save_button.clicked.connect(self._on_save)
-        self.cancel_button.clicked.connect(self.canceled)
+        self.save_button.clicked.connect(self._on_save_button)
+        self.cancel_button.clicked.connect(self._on_cancel_button)
         self.recurrence_combo.currentIndexChanged.connect(self._on_recurrence_changed)
         self.text_edit.textChanged.connect(self._update_save_button_state)
+        self.reminder_checkbox.toggled.connect(self._on_reminder_toggled)
+        # The auto-delete box's one remembered intent: a tick the gates take
+        # down (a recurrence flip, a dead date) comes back with the box.
+        self.remove_after_finish_checkbox.toggled.connect(
+            self._on_auto_delete_toggled)
+        # The hint answers for the picked date and every field the fire-at
+        # computation reads, not only on toggle/save. The date row also
+        # re-aims the living prefill before the hint reads the new date.
+        self.date_row.changed.connect(self._on_date_row_changed)
+        # The pickers' changed fires for user actions only - the programmatic
+        # writes through set_value/set_time stay silent - so anything arriving
+        # here is the user's own pick: it ends the living prefill and the hint
+        # re-reads the row either way.
+        self.lead_picker.changed.connect(self._on_reminder_changed)
+        self.time_field.changed.connect(self._on_reminder_changed)
+        # The stepper's visibility flip moves the picker's height (the
+        # row shows below the chips now), so it rides the same re-fit
+        # hook a shape change does - the wording did not change, only the
+        # card's height, and a flip the hosts cannot see would leave the
+        # card sized for the closed row.
+        self.lead_picker.stepper_mode_changed.connect(
+            self._on_lead_stepper_mode)
+        # The ceiling verdict has no row of its own: the summary line
+        # speaks it, so a clamp mid-typing re-words the card through the
+        # picker's flip signal (the box's own border leaves with it).
+        self.lead_picker.limit_state_changed.connect(
+            self._update_reminder_hint)
+        # A quick clock chip writes the field silently (a preset choice is one
+        # user act, not a field edit plus a preset edit) and refreshes.
+        self.time_presets.chosen.connect(self._on_time_preset_chosen)
+        # The daily chain toggle does not move the fire times (the chain is
+        # the lead's), but the pill's summary carries it and the gate
+        # re-derives with the reminder's shape, so the hint refresh covers
+        # both - and like every other panel action it ends a live ceiling
+        # notice (R3).
+        self.daily_checkbox.toggled.connect(self._on_daily_toggled)
+        # The hint re-reads the clock every minute: a reminder picked a minute
+        # before its fire time flips to the past wording without a rebuild.
+        # A child timer dies with the widget, like every deferral here; its
+        # lifetime is the editor's own visibility (see showEvent/hideEvent), so
+        # a hidden card never wakes to re-word something nobody reads.
+        self._reminder_hint_timer = QTimer(self)
+        self._reminder_hint_timer.setInterval(60 * 1000)
+        self._reminder_hint_timer.timeout.connect(self._update_reminder_hint)
 
         self.update_styles()
+        # The checkbox is off until a flow applies a reminder; the toggle
+        # places the pill's visibility (and lands the stack on the home page)
+        # before any set_data call reaches _apply_reminder.
+        self._on_reminder_toggled()
         self._update_save_button_state()
+
+    # --- compact card pages ---------------------------------------------------
+
+    def _build_compact_pages(self, main_layout, recurrence_row):
+        """The compact card's two pages inside one constant-height stack.
+
+        The compact card's height follows state (C2): the home page holds
+        no empty stretch under a switched-off reminder, and the reminder
+        sub-page carries its own content height. The card's top edge
+        stays anchored - every re-fit grows or shrinks the bottom edge
+        only - so a growing card never re-anchors its rows under the
+        cursor. Both pages live in the height-pinned ``_PinnedStack``:
+        the home page (title, text, recurrence, the summary pill) and
+        the reminder sub-page the pill opens, whose pickers scroll INSIDE
+        the page when a font scale outgrows its height - the card itself
+        never scrolls. Each page carries its own copy of the live summary
+        line, so the verdict reads where the user is standing."""
+        self._reminder_pill = _ReminderPill(self)
+        self._reminder_pill.clicked.connect(self._open_reminder_page)
+
+        home_page = QWidget(self)
+        home_layout = QVBoxLayout(home_page)
+        home_layout.setContentsMargins(0, 0, 0, 0)
+        home_layout.setSpacing(self.COMPACT_SPACING)
+        home_layout.addWidget(self.title_label)
+        home_layout.addWidget(self.text_edit)
+        home_layout.addLayout(recurrence_row)
+        home_layout.addWidget(self.remove_after_finish_checkbox)
+        pill_row = QHBoxLayout()
+        pill_row.setSpacing(6)
+        pill_row.addWidget(self.reminder_checkbox)
+        pill_row.addWidget(self._reminder_pill)
+        pill_row.addStretch()
+        home_layout.addLayout(pill_row)
+        # The home page's own copy of the live summary line («یادآوری
+        # ۴ مهر ۱۴۰۴، ساعت ۰۹:۰۰», or the past-time verdict): hidden while
+        # the reminder is off or its occurrence is behind today - the
+        # checkbox is the visible verdict then. Its height is the settle's:
+        # the wording's own wrap at the stack width, pinned by
+        # ``_pin_summary_boxes`` before every measure, so a one-line
+        # summary carries no two-line box's air. No explicit alignment:
+        # under the editor's RTL direction an unset alignment anchors the
+        # block at the reading edge, while an explicit AlignRight is
+        # mirrored onto the visual left (a wrapped second line stranded
+        # there). Verified by pixel scan.
+        self.reminder_hint_label = QLabel()
+        self.reminder_hint_label.setWordWrap(True)
+        self.reminder_hint_label.hide()
+        home_layout.addWidget(self.reminder_hint_label)
+        home_layout.addStretch()
+
+        self._reminder_page = QWidget(self)
+        page_layout = QVBoxLayout(self._reminder_page)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+        page_layout.setSpacing(self.COMPACT_SPACING)
+        # The whole reminder block rides the shared panel: the «چند روز
+        # قبل؟» heading over the lead chips, the «چه ساعتی؟» heading over
+        # the field and its presets, the daily row and the summary line.
+        # No header row of its own - the panel's section headings already
+        # say what the page is, and «بازگشت» lives on the shared bottom
+        # button (the cancel button relabels for the page's work).
+        page_layout.addWidget(self.lead_panel)
+        # The panel's summary line IS this shape's sub-page copy: one
+        # refresh apart from the home page's, so the verdict reads where
+        # the user is standing. Its height is its live wording's wrap at
+        # the stack width (``_pin_summary_boxes``), the same rule the
+        # home copy follows: the page's height already follows its row
+        # state, and the box follows its wording the same way.
+        self._subpage_summary_label = self.lead_panel.summary_label
+        self._subpage_summary_label.hide()
+        page_layout.addStretch()
+
+        # The sub-page scrolls INSIDE the pinned stack when a font scale
+        # outgrows the card. The viewport paints the card's own fill: a
+        # transparent one repaints the card behind every scrolled row and
+        # the motion ghosts. Vertical only - the page wraps instead of
+        # scrolling sideways.
+        self._reminder_scroll = QScrollArea(self)
+        self._reminder_scroll.setWidgetResizable(True)
+        self._reminder_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._reminder_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._reminder_scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._reminder_scroll.setWidget(self._reminder_page)
+
+        self._reminder_stack = _PinnedStack(self)
+        self._reminder_home_page = home_page
+        self._reminder_stack.addWidget(home_page)
+        self._reminder_stack.addWidget(self._reminder_scroll)
+        self._reminder_stack.setCurrentWidget(home_page)
+        main_layout.addWidget(self._reminder_stack)
+
+    def _make_reminder_row_label(self, text: str) -> QLabel:
+        """One label column caption («یادآوری:», «ساعت:») of the wide editor."""
+        label = QLabel(text)
+        label.setObjectName("ReminderRowLabel")
+        return label
+
+    def _reminder_label_column_width(self) -> int:
+        """The one width the label column shares - the date row's own
+        «تاریخ:», «تکرار:» and «یادآوری:» - from this machine's 13px bold
+        raster of the widest caption.
+
+        A label's size hint measures the app font, not the QSS one, so the
+        shared column rides the same measured discipline as the fitted
+        combos and the chips. The column is exactly the widest caption's
+        advance: padding it pushed even that caption off the 12px beat its
+        own control keeps, and the shorter captions already carry their
+        slack inside the column."""
+        font = QFont(APP_CONFIG.FONT_FAMILY)
+        font.setPixelSize(13)
+        font.setBold(True)
+        metrics = QFontMetrics(font)
+        labels = (*self._reminder_row_labels, self.date_row.row_label)
+        widest = max(metrics.horizontalAdvance(label.text())
+                     for label in labels)
+        return widest
+
+    def _summary_measure_label(self) -> QLabel:
+        """The one measuring twin for the summary boxes (see ``__init__``)."""
+        if self._summary_measure is None:
+            self._summary_measure = QLabel()
+            self._summary_measure.setWordWrap(True)
+            font = QFont(APP_CONFIG.FONT_FAMILY)
+            font.setPixelSize(12)
+            font.setBold(True)
+            self._summary_measure.setFont(font)
+        return self._summary_measure
+
+    def _summary_wrap_height(self, text: str, width: int) -> int:
+        """The height the summary's 12px bold face wraps ``text`` to at
+        ``width``.
+
+        Measured on the twin label: the pinned copies answer their own
+        fixed height, and a plain QFontMetrics round never reaches the
+        one-pixel line-split slack the label's own hint carries."""
+        label = self._summary_measure_label()
+        label.setFixedWidth(max(1, width))
+        label.setText(text)
+        return label.sizeHint().height()
+
+    def _summary_line_height(self) -> int:
+        """The summary's one-line box height on this machine's raster (R4).
+
+        Measured on the same twin at a width no wording can wrap in, so
+        the answer is the pure line - the wide editor's standing slot is
+        exactly one line whatever it says."""
+        return self._summary_wrap_height(REMINDER_SUMMARY_PREFIX + "۰", 10_000)
+
+    def _pin_summary_boxes(self, width: int) -> None:
+        """Pin both compact summary copies' heights at ``width``.
+
+        Each copy holds exactly its live wording's wrap - no air above or
+        below a one-line message. The old sub-page rule reserved the worst
+        honest wording's height so the daily toggle could not move the box;
+        that reserved second line was the loose gap S7 removes. The box now
+        follows its wording the way the page already follows its row state,
+        and every wording change arrives on the same shape signal the hosts
+        re-fit from, so the two never disagree."""
+        if self._reminder_stack is None:
+            return
+        self.reminder_hint_label.setFixedHeight(
+            self._summary_wrap_height(self.reminder_hint_label.text(), width))
+        sub = self._subpage_summary_label
+        if sub is not None:
+            sub.setFixedHeight(self._summary_wrap_height(sub.text(), width))
+
+    def _settle_compact_stack_height(self, width: int = 0):
+        """Settle the CURRENT page's height at ``width``.
+
+        The old rule pinned both pages to one constant card height; C2
+        relaxed the home page and R8 the sub-page after it. The home page
+        measures at its LIVE state - the reminder checkbox is the state
+        (off: the checkbox row alone; on: pill + summary line) - so a
+        switched-off reminder holds no empty stretch under it, and the
+        sub-page measures its own live content the same way - the daily
+        row hidden under «همان روز» takes its height with it - so no
+        picker action leaves a gap behind a hidden row. Both pages keep
+        the top edge anchored (the hosts' fits never re-center); only
+        the card's bottom edge moves. A font scale that outgrows a
+        page's live content is still the scroll's job. Both pages
+        measure with their layout truth: a page's size hint alone
+        understates a row holding a fixed-height widget whose natural
+        hint is smaller than its pinned one - the layout enforces the
+        pinned minimum only at activation - so the minimum hint bounds
+        the answer too."""
+        if self._reminder_stack is None:
+            return
+        if width <= 0:
+            width = self._stack_width or _STACK_WIDTH_FALLBACK_PX
+        self._stack_width = width
+        self._pin_summary_boxes(width)
+        if self._reminder_stack.currentWidget() is self._reminder_scroll:
+            need = self._measure_subpage_height(width)
+        else:
+            need = self._measure_home_height(width)
+        self._reminder_stack.pin_height(need)
+
+    def _measure_home_height(self, width: int) -> int:
+        """The home page's height at its live reminder state.
+
+        No forcing: the pill's and the summary line's visibility IS the
+        state (set with the checkbox and the hint refresh), and the page
+        holds no width-dependent rows - the summary box is pinned to its
+        live wording's wrap and the text box to its resting cap, both by
+        the settle before this runs. The cache is already fresh: every
+        visibility change rides ``updateGeometry()``
+        in the toggle and the hint refresh, before any re-fit."""
+        page = self._reminder_home_page
+        _invalidate_layout_tree(page.layout())
+        page.layout().activate()
+        return max(page.sizeHint().height(),
+                   page.minimumSizeHint().height())
+
+    def _measure_subpage_height(self, width: int) -> int:
+        """The sub-page's height at its live content state.
+
+        Like the home page, the measure is the page AS IT IS: the daily
+        row hidden under «همان روز» takes its height with it, and the
+        page's size follows every picker action the gate moves - no
+        worst-honest constant holds a gap where the row used to be. The
+        width-dependent rows still need their real numbers first: the
+        pickers live on a page that is not current while hidden (the
+        stack never sized it, so the chip row still holds its
+        constructor width and any relayout would reflow against a stale
+        ruler) - one resize puts the picker at the settle's width, the
+        width the layout gives the page once shown - and the presets'
+        host height IS the flow's wrap here (its own hint answers one
+        line). Every cached size under the page is then cleared --
+        nested layout caches and each widget's item hint
+        (:func:`_invalidate_layout_tree`) -- so the answer is the live
+        content, never a transient row an earlier state left behind;
+        the minimum hint still bounds it, since a page's item caches
+        hold each child's hint at insertion."""
+        self.lead_picker.resize(width, self.lead_picker.height())
+        presets = self.time_presets
+        presets.setFixedHeight(presets.layout().heightForWidth(width))
+        for changed in (self.lead_picker, presets, self.lead_panel):
+            changed.updateGeometry()
+        page = self._reminder_page
+        _invalidate_layout_tree(page.layout())
+        page.layout().activate()
+        return max(page.sizeHint().height(),
+                   page.minimumSizeHint().height())
+
+    def _open_reminder_page(self):
+        """The pill's click: the sub-page replaces the home page in place.
+
+        The pages no longer share one height: the sub-page settles to its
+        own content height and the re-fit that follows grows the card's
+        bottom edge to it - the top edge stays anchored. Entry snapshots
+        the pickers (lead, clock, daily) for «بازگشت» and Esc to restore,
+        and the shared bottom buttons read the page's work - «تأیید»
+        commits the picks to the draft, «بازگشت» discards them - so the
+        save button obeys the page's own enable rule (the pickers'
+        verdict), never the event text's save rule."""
+        if self._reminder_stack is not None:
+            # A4: the page is a fresh session - a refusal from the last
+            # one has no place on the notice line here.
+            self.lead_picker.clear_limit_attempt()
+            self._reminder_page_snapshot = (
+                self.lead_picker.value(), self.time_field.time(),
+                self.daily_checkbox.isChecked())
+            self.save_button.setText("تأیید")
+            self.cancel_button.setText("بازگشت")
+            # The stack page is the scroll area; the page widget rides
+            # inside its viewport. The enable rule reads the current page,
+            # so the switch comes before the derivation.
+            self._reminder_stack.setCurrentWidget(self._reminder_scroll)
+            self._update_save_button_state()
+            # R3: the page carries its own copy of the summary line, and a
+            # notice just released must not be readable on the page the user
+            # arrived at - the refresh re-words both copies (and re-fits
+            # through the same shape signal the refit below rides).
+            self._update_reminder_hint()
+            self._refit_after_page_change()
+            self._park_focus_in_reminder_page()
+
+    def _park_focus_in_reminder_page(self):
+        """Land the keyboard on the chip that holds the value.
+
+        The page is a session of its own, so the keyboard starts on the
+        control the session edits instead of wherever Qt's focus walk
+        lands when the home page hides - that walk can reach the stepper's
+        box inside a closed stepper, leaving focus on a control nobody can
+        see, where a typed digit changes a lead the user is not looking
+        at."""
+        self.lead_picker.focus_target().setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _close_reminder_page(self):
+        if self._reminder_stack is not None:
+            # A4: the page's session ends with it; the home page's summary
+            # must not name a ceiling of controls it no longer shows.
+            self.lead_picker.clear_limit_attempt()
+            # A6: «تأیید» may hold focus (a click focuses it), and the home
+            # page can disable its save - no event text does. A disabled
+            # widget cannot keep focus, so Qt walks the ring to «لغو» with a
+            # Tab reason and the next Space cancels the event; the repair
+            # re-parks the cursor in the text box the user still has to
+            # fill. A mouse «بازگشت» never held the save's focus, so the
+            # cancel button keeps the click's own focus there.
+            save_had_focus = self.save_button.hasFocus()
+            self._reminder_stack.setCurrentWidget(self._reminder_home_page)
+            # The buttons return to the event page's work, and the save
+            # rule is re-derived from the event state the home page shows.
+            self.save_button.setText("ذخیره")
+            self.cancel_button.setText("لغو")
+            self._update_save_button_state()
+            if save_had_focus and not self.save_button.isEnabled():
+                self.text_edit.setFocus(Qt.FocusReason.OtherFocusReason)
+            self._reminder_page_snapshot = None
+            self._refit_after_page_change()
+
+    def _on_save_button(self):
+        """The shared save button's fork: on the reminder sub-page it is
+        «تأیید» (commit the picks to the draft; the event save is the
+        main page's job), on the home page it saves the event."""
+        if (self._reminder_stack is not None
+                and self._reminder_stack.currentWidget() is self._reminder_scroll):
+            self._commit_reminder_page()
+        else:
+            self._on_save()
+
+    def _on_cancel_button(self):
+        """The shared cancel button's fork: «بازگشت» on the sub-page
+        (discard the picks), «لغو» on the home page (cancel the event)."""
+        if (self._reminder_stack is not None
+                and self._reminder_stack.currentWidget() is self._reminder_scroll):
+            self._discard_reminder_page()
+        else:
+            self.canceled.emit()
+
+    def _commit_reminder_page(self):
+        """«تأیید»: the picked lead/clock/daily become the draft reminder
+        and the editor returns to the event page - the pill and the
+        summary line re-read the pickers in the refresh. Nothing here
+        saves the event."""
+        # A torn clock cannot commit: the checkbox is ticked but the
+        # reminder would not canonicalize. Clicking a bottom button moves
+        # focus, so the app-level ``focusChanged`` hook heals the cells
+        # before this runs - the guard is a surface for the case that
+        # slips past it.
+        if self.reminder_checkbox.isChecked() and self.reminder() is None:
+            self.time_field.focus()
+            return
+        # The disabled «تأیید» is the visible verdict; a forced click must
+        # not commit picks that can never fire.
+        if self._late_reminder_blocked():
+            return
+        self._close_reminder_page()
+        self._update_reminder_hint()
+
+    def _discard_reminder_page(self):
+        """«بازگشت» (or Esc): the pickers return to the entry snapshot and
+        the editor goes back to the event page, so the pill keeps reading
+        the values the user last committed."""
+        snapshot = self._reminder_page_snapshot
+        if snapshot is not None:
+            lead, clock, daily = snapshot
+            if lead is not None:
+                self.lead_picker.set_value(lead)
+            if clock is not None:
+                self.time_field.set_time(clock)
+            # The daily flag LAST: its toggled fires a hint refresh, and
+            # that refresh must read the restored lead and clock.
+            self.daily_checkbox.setChecked(daily)
+        self._close_reminder_page()
+        self._update_reminder_hint()
+
+    def _refit_after_page_change(self):
+        """The host re-fits from the shape signal: the settle inside
+        ``fitted_height`` now measures the new current page, and the fit
+        moves the card's bottom edge - the same path every toggle rides."""
+        self.reminder_shape_changed.emit()
+
+    def keyPressEvent(self, event):
+        """Esc on the reminder sub-page discards the page's picks like the
+        «بازگشت» button (the entry snapshot is restored) and the press is
+        consumed, so it never reaches the popup hosting the editor while
+        that page is up. On the home page (and in the wide shape, which
+        has no sub-page) Esc keeps its old behavior: unhandled, it
+        propagates to the host."""
+        if (self._reminder_stack is not None
+                and self._reminder_stack.currentWidget() is self._reminder_scroll
+                and event.key() == Qt.Key.Key_Escape):
+            self._discard_reminder_page()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _style_compact_chrome(self, palette):
+        """The compact card's own chrome: the summary pill, the scrolling
+        viewport's opaque fill, then the stack height re-measured for this
+        theme's fonts."""
+        self._reminder_pill.setStyleSheet(
+            f"QFrame#ReminderPill {{ background-color: {palette['INPUT_BG_COLOR']};"
+            f" border: 1px solid {palette['CALENDAR_BORDER_COLOR']};"
+            " border-radius: 14px; }"
+            "QFrame#ReminderPill:hover {"
+            f" background-color: {palette['HOVER_BG']};"
+            f" border-color: {palette['ACCENT_COLOR']}; }}")
+        self._reminder_pill.bell_label.setStyleSheet(
+            f"color: {palette['ACCENT_COLOR']};"
+            f" font-family: '{APP_CONFIG.FONT_AWESOME_FAMILY}';"
+            " font-size: 12px; background: transparent; border: none;")
+        self._reminder_pill.caption_label.setStyleSheet(
+            f"color: {palette['TEXT_COLOR']};"
+            f" font-family: '{APP_CONFIG.FONT_FAMILY}';"
+            " font-size: 12px; font-weight: bold;"
+            " background: transparent; border: none;")
+        # The caption paints itself (elided), so the ink and the ruler ride
+        # the same values the QSS spells - a label's own metrics answer the
+        # app font, not the QSS one, and the elision needs the real ruler.
+        caption_font = QFont(APP_CONFIG.FONT_FAMILY)
+        caption_font.setPixelSize(12)
+        caption_font.setBold(True)
+        self._reminder_pill.caption_label.set_measure_font(caption_font)
+        self._reminder_pill.caption_label.set_ink(QColor(palette['TEXT_COLOR']))
+        self._reminder_pill.chevron_label.setStyleSheet(
+            f"color: {palette['GREY_COLOR']};"
+            f" font-family: '{APP_CONFIG.FONT_AWESOME_FAMILY}';"
+            " font-size: 12px; background: transparent; border: none;")
+        # The sub-page's summary line IS the panel's own label now (aliased
+        # in _build_compact_pages), and the section headings live in the
+        # panel too - the panel's refresh covers them all.
+        self._reminder_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }")
+        self._reminder_scroll.viewport().setStyleSheet(
+            f"background-color: {palette['BACKGROUND_COLOR']};")
+        self.lead_panel.refresh_styles()
+        self._settle_compact_stack_height()
 
     # --- date selector (optional row) ---
 
@@ -465,6 +1382,11 @@ class EventInputWidget(QWidget):
         anchor = initial_date if initial_date is not None else jdatetime.date.today()
         self.date_row.set_date(anchor)
         self.date_row.show()
+        # The `changed` that set_date just fired ran while the row was still
+        # hidden (so the hint read the anchor, not the picked date); one
+        # explicit advance-then-refresh after show() settles the state the
+        # manager's flows open with.
+        self._on_date_row_changed()
 
     def event_date(self):
         """The picked jdatetime.date, or None when the selector is hidden or
@@ -494,8 +1416,93 @@ class EventInputWidget(QWidget):
         """Override the panel caption (e.g. «افزودن رویداد جدید» in add mode)."""
         self.title_label.setText(title)
 
+    def showEvent(self, event):
+        """Start the minute tick and catch the hint up at once.
+
+        The tick keeps the live summary honest against the clock, and only a
+        visible editor has a reader for it. The catch-up is the open's own
+        duty: a minute that passed while the card was closed (a popup the
+        user dismissed, a manager card they put away) lands here rather than
+        waiting up to a minute for the timer's first tick."""
+        super().showEvent(event)
+        self._update_reminder_hint()
+        self._reminder_hint_timer.start()
+
+    def hideEvent(self, event):
+        self._reminder_hint_timer.stop()
+        super().hideEvent(event)
+
+    def _reminder_now(self) -> datetime.datetime:
+        """The clock every reminder verdict reads: the deferred seam."""
+        return self._now()
+
+    def _reminder_late(self) -> bool:
+        """Whether the checked reminder's fire time sits in an earlier minute.
+
+        The editor's ONE late verdict, shared by the summary's red wording
+        and the save gate: ``fire_minute_passed`` compares the fire time's
+        minute with the clock's, so the current minute is always a real
+        choice - the field holds whole minutes and no seconds - and only an
+        earlier minute is spent. A daily chain is late only when its whole
+        round is spent, so its last fire (the occurrence day's own) is the
+        one that decides.
+        """
+        if not self.reminder_checkbox.isChecked():
+            return False
+        occurrence = self._hint_occurrence()
+        reminder = self.reminder()
+        if occurrence is None or reminder is None:
+            return False
+        key = make_event_key(occurrence, self.recurrence())
+        now = self._reminder_now()
+        today = jdatetime.date.today()
+        if reminder.get(REMINDER_DAILY_FIELD):
+            last_fire = chain_last_fire_at(key, reminder, today=today)
+            return last_fire is not None and fire_minute_passed(last_fire, now)
+        fire_at = reminder_fire_at(key, reminder, today=today)
+        return fire_at is not None and fire_minute_passed(fire_at, now)
+
+    def _reminder_changed_since_baseline(self) -> bool:
+        """Whether the shown date, recurrence or reminder left the baseline."""
+        baseline = self._reminder_baseline
+        if baseline is None:
+            return True
+        occurrence, recurrence, reminder = baseline
+        return (occurrence != self._hint_occurrence()
+                or recurrence != self.recurrence()
+                or reminder != self.reminder())
+
+    def _late_reminder_blocked(self) -> bool:
+        """The save gate: a spent one-time reminder the user just created.
+
+        Only a one-time event can hold a reminder that will never fire
+        again (a recurring one arms its next round, so its spent lead is a
+        real choice). And only a changed triple is new intent - opening an
+        event whose stored reminder already passed and editing its text
+        keeps saving as it always did.
+        """
+        return (self.recurrence() == RECURRENCE_NONE
+                and self._reminder_late()
+                and self._reminder_changed_since_baseline())
+
     def _update_save_button_state(self):
-        self.save_button.setEnabled(bool(self.text_edit.toPlainText().strip()))
+        """The shared button's enabled verdict, by page.
+
+        The home page saves the EVENT: the text rule. The reminder
+        sub-page commits the PICKS: the pickers' own verdict -
+        ``reminder()`` is not None answers a whole lead and a complete
+        clock in one - so the event text and the date never gate this
+        page's button, and a torn cell greys «تأیید» until the digits
+        land (the refreshes re-derive it live). Both pages also carry the
+        late-reminder gate: a spent reminder the user just picked has
+        nothing left to fire."""
+        blocked = self._late_reminder_blocked()
+        if (self._reminder_stack is not None
+                and self._reminder_stack.currentWidget() is self._reminder_scroll):
+            self.save_button.setEnabled(self.reminder() is not None and not blocked)
+            return
+        self.save_button.setEnabled(
+            bool(self.text_edit.toPlainText().strip()) and not blocked)
 
     def update_styles(self):
         """Re-theme the editor from the current palette: the panel, the text
@@ -512,10 +1519,6 @@ class EventInputWidget(QWidget):
             f"QTextEdit:focus {{border-color: {palette['ACCENT_COLOR']};}}")
         self.text_edit.viewport().setStyleSheet(f"background-color: {palette['INPUT_BG_COLOR']}; border-radius: 8px")
 
-        recurrence_label_widget = self.findChild(QLabel, "RecurrenceLabel")
-        if recurrence_label_widget:
-            recurrence_label_widget.setStyleSheet(
-                f"color: {palette['TEXT_COLOR']}; font-family: '{APP_CONFIG.FONT_FAMILY}'; font-size: 13px; font-weight: bold; border: none; background: transparent;")
         self.recurrence_combo.setStyleSheet(combo_stylesheet(palette, padding="4px 8px", center_text=True))
         self.recurrence_combo.setFixedHeight(34)
         self.recurrence_combo.view().setLayoutDirection(Qt.LayoutDirection.RightToLeft)
@@ -535,18 +1538,142 @@ class EventInputWidget(QWidget):
 
         self.remove_after_finish_checkbox.update_visuals()
 
+        self.lead_panel.refresh_styles()
+        self.reminder_checkbox.update_visuals()
+        # Re-derive the gating so a theme switch re-reads the hide verdicts
+        # (the spent chips and the daily row), the way the recurrence
+        # modes re-stamp above.
+        self._refresh_reminder_gating()
+        for label in getattr(self, "_reminder_row_labels", ()):
+            label.setStyleSheet(
+                f"color: {palette['TEXT_COLOR']}; font-family: '{APP_CONFIG.FONT_FAMILY}'; font-size: 13px; font-weight: bold; border: none; background: transparent;")
+        self._apply_summary_style()
+        if self._reminder_stack is not None:
+            # The compact card's pill and stack height, re-measured for
+            # this theme's fonts.
+            self._style_compact_chrome(palette)
+
         self.cancel_button.setStyleSheet(danger_button_stylesheet(palette))
         self.save_button.setStyleSheet(accent_button_stylesheet(palette))
 
-    def set_data(self, text, recurrence, remove_after_finish):
-        """Prefill the editor. Unknown recurrence values fall back to one-time."""
+    def set_data(self, text, recurrence, remove_after_finish, reminder=None,
+                 anchor=None, prefill_last_reminder=False):
+        """Prefill the editor. Unknown recurrence values fall back to one-time.
+
+        ``reminder`` carries the event's own reminder in an edit flow (the
+        canonical dict, or None when the event has none - which stays none:
+        an edit must not surprise a pre-checked reminder onto an event that
+        never had one). Add flows pass ``prefill_last_reminder=True``
+        instead: the editor asks its provider for the last saved lead and
+        clock, writes them to the pickers as the first tick's starting
+        values, and leaves both the checkbox and «هر روز» unticked - a new
+        add never opens pre-ticked, and the stored daily flag does not ride
+        along. That inherited pair stays living: the advance re-aims it
+        whenever a date or recurrence change lands its fire time behind
+        the clock, until the user picks a value of their own.
+        ``anchor`` is the date the hint measures when the picker is hidden
+        (the calendar's flows know the day; the manager's flows have the
+        picker)."""
+        # A new load is new intent: the past-date gate re-baselines so its
+        # snapshot can never carry the previous edit's choices into this one,
+        # and the auto-delete box takes the stored tick as its remembered
+        # intent (the gate below shows it only where it can act).
+        self._past_gate_active = False
+        self._past_gate_snapshot = None
+        self._auto_delete_intent = bool(remove_after_finish)
         self.text_edit.setText(text)
         self.recurrence_combo.setCurrentIndex(
             _RECURRENCE_VALUES.index(recurrence) if recurrence in _RECURRENCE_VALUES else 0)
-        self.remove_after_finish_checkbox.setChecked(remove_after_finish)
+        self._hint_anchor = anchor
+        self._living_prefill = False
+        self._living_pair = None
+        # R4: a new load starts a new summary story - the stale wording of
+        # the previous event can never stand in for a torn clock here.
+        self._last_summary_text = None
+        if reminder is not None:
+            self._apply_reminder(reminder)
+        elif prefill_last_reminder:
+            prefill = normalize_reminder(
+                self._reminder_prefill() if self._reminder_prefill else None)
+            # A new add never opens pre-ticked: the inherited pair lands on
+            # the pickers, and the user's tick is what makes it a reminder.
+            # The advance owns the verdicts a bare apply used to miss: a fire
+            # time the date or the clock has spent is re-aimed, a dead end
+            # dissolves the pair instead of arming nothing.
+            self._apply_reminder(None)
+            if prefill is not None:
+                self._living_prefill = True
+                self._apply_living_pair({"days_before": prefill["days_before"],
+                                         "time": prefill["time"]})
+                self._advance_living_prefill()
+        else:
+            self._apply_reminder(None)
         # Callers set the disabled modes before or after this, so the guard runs
         # here too and the year/month/checkbox rows are then built from the mode
         # that actually survives.
+        self._select_enabled_recurrence()
+        self._on_recurrence_changed()
+        # The late-reminder baseline is captured LAST: every control write
+        # above has settled, so the triple matches the state the open flow
+        # shows. The ``anchor`` argument is that flow's own occurrence (the
+        # manager resets its visible row right after this call), and an add
+        # flow has no baseline - every pick there is new intent.
+        if prefill_last_reminder:
+            self._reminder_baseline = None
+        else:
+            self._reminder_baseline = (
+                anchor if anchor is not None else self._hint_occurrence(),
+                self.recurrence(), self.reminder())
+        self._update_save_button_state()
+
+    def editor_state(self) -> dict:
+        """Snapshot the editor's visible state for the calendar's session draft.
+
+        The calendar keeps an unsaved event when its popup goes away under it
+        and hands it back on the next open. The intact reminder rides
+        canonically under ``reminder``; a ticked box whose clock is still torn
+        reads None there, so ``reminder_ticked``/``lead``/``daily`` keep the
+        user's intent readable beside it - the restore can put the tick back
+        instead of silently unticking it."""
+        return {
+            "text": self.text_edit.toPlainText(),
+            "recurrence": self.recurrence(),
+            "remove_after_finish": self.remove_after_finish_checkbox.isChecked(),
+            "reminder_ticked": self.reminder_checkbox.isChecked(),
+            "reminder": self.reminder(),
+            "lead": self.lead_picker.value(),
+            "daily": self.daily_checkbox.isChecked(),
+        }
+
+    def apply_editor_state(self, state) -> None:
+        """Restore a draft over the ``set_data`` load the host just made.
+
+        The host has loaded the draft's date and its gates; this writes back
+        the editor's own half through the controls a user pick touches, so the
+        past-date verdict, the late-reminder block and the date's spent modes
+        re-derive exactly as they do on a hand-made pick. A restored draft is
+        the user's own intent, never the inherited habit pair, so the living
+        prefill ends here."""
+        self._living_prefill = False
+        self._living_pair = None
+        self.text_edit.setText(state.get("text", ""))
+        recurrence = state.get("recurrence")
+        if recurrence in _RECURRENCE_VALUES:
+            self.recurrence_combo.setCurrentIndex(
+                _RECURRENCE_VALUES.index(recurrence))
+        self._auto_delete_intent = bool(state.get("remove_after_finish"))
+        landed = self._apply_reminder(state.get("reminder"))
+        if landed is None and state.get("reminder_ticked"):
+            # The box was ticked while the clock was still half-typed: a plain
+            # load unticked it (there is no canonical reminder to show), so the
+            # tick and the lead it aimed at go back, and the save guard keeps
+            # refusing until a whole clock lands.
+            self.reminder_checkbox.setChecked(True)
+            lead = state.get("lead")
+            if lead is not None:
+                self.lead_picker.set_value(int(lead))
+            self.daily_checkbox.setChecked(bool(state.get("daily")))
+            self._on_reminder_toggled()
         self._select_enabled_recurrence()
         self._on_recurrence_changed()
 
@@ -613,13 +1740,11 @@ class EventInputWidget(QWidget):
 
     def _on_recurrence_changed(self, *_args):
         mode = self.recurrence()
-        # Recurring events repeat forever, so auto-delete only makes sense for one-time events.
+        # Recurring events repeat forever, so auto-delete only makes sense
+        # for one-time events. The box's one verdict owns that gate and the
+        # dead date's; neither spends the tick the user chose.
+        self._apply_auto_delete_verdict()
         is_one_time = mode == RECURRENCE_NONE
-        self.remove_after_finish_checkbox.setEnabled(is_one_time)
-        if not is_one_time:
-            self.remove_after_finish_checkbox.setChecked(False)
-        # The checkbox draws itself, so the grey-out needs an explicit restyle.
-        self.remove_after_finish_checkbox.update_visuals()
         # Monthly keys anchor to the day only and yearly keys to month/day, so
         # the dimensions the key drops are greyed out instead of letting the
         # user pick values that would silently be discarded:
@@ -630,6 +1755,694 @@ class EventInputWidget(QWidget):
         monthly = mode == RECURRENCE_MONTHLY
         self.month_combo.setEnabled(not monthly)
         self.date_row._apply_year_style()
+        # The recurrence decides the key the hint's fire-at asks about, so a
+        # mode flip can move the hinted fire date (a yearly event fires on
+        # next year's occurrence, a one-time one never fires past its day) -
+        # and the living prefill re-aims with it, before the hint reads the
+        # new key.
+        self._advance_living_prefill()
+        # R3: a recurrence flip is another action in the panel, and its
+        # ceiling is a different one - the refusal does not ride along.
+        self.lead_picker.clear_limit_attempt()
+        self._update_reminder_hint()
+
+    # --- reminder ------------------------------------------------------------
+
+    def _apply_reminder(self, reminder) -> Optional[dict]:
+        """Show ``reminder`` (a stored/imported shape or None) on the controls.
+
+        The one normalizer runs here: whatever an event carries or a prefill
+        provider answers is canonicalized before it reaches the pickers, and
+        anything unusable reads as "no reminder" - the checkbox state is the
+        single visible truth. Answers the canonical dict that landed, or None
+        when nothing did - the living prefill asks exactly that. The pickers'
+        own writes (``set_value``/``set_time``) are silent, so a programmatic
+        apply never reads as a user pick."""
+        canonical = normalize_reminder(reminder)
+        if canonical is None:
+            self.reminder_checkbox.setChecked(False)
+            self.daily_checkbox.setChecked(False)
+            self._on_reminder_toggled()
+            return None
+        self.reminder_checkbox.setChecked(True)
+        # A stored lead outside the preset chips rides the value chip with
+        # the stepper open on the exact value - editing never reshapes it.
+        self.lead_picker.set_value(canonical["days_before"])
+        self.time_field.set_time(canonical["time"])
+        self.daily_checkbox.setChecked(bool(canonical.get(REMINDER_DAILY_FIELD)))
+        self._on_reminder_toggled()
+        return canonical
+
+    def _apply_living_pair(self, pair: dict) -> None:
+        """Write the inherited pair to the silent pickers, leaving the boxes
+        unticked.
+
+        The add prefill is invisible until the user ticks the reminder: the
+        checkbox state alone decides whether a reminder is saved, so writing
+        the pair must not tick it or «هر روز» (the stored daily flag is not
+        part of the remembered values). ``_living_pair`` keeps the pair the
+        advance re-aims; the pickers' own writes are silent by their
+        contract."""
+        self.lead_picker.set_value(pair["days_before"])
+        self.time_field.set_time(pair["time"])
+        self._living_pair = dict(pair)
+
+    def _on_reminder_changed(self, *_args):
+        """A user pick in the lead chips or the clock field.
+
+        The pickers' ``changed`` fires for user actions only, so anything
+        here ends the living prefill - the exact values become the user's
+        own, spent or not - and the hint (and gating with it) re-reads the
+        row either way."""
+        self._living_prefill = False
+        self._living_pair = None
+        # R3: a clock edit is another action in the panel - the ceiling's
+        # notice answers the attempt, not the state the user moved on to.
+        # The lead picker's own ``changed`` is NOT one here: a refused «+»
+        # emits it too, and the flag it just armed is the notice itself.
+        if self.sender() is self.time_field:
+            self.lead_picker.clear_limit_attempt()
+        self._update_reminder_hint()
+
+    def _on_lead_stepper_mode(self, *_args):
+        """The stepper row's visibility flip: the wording is unchanged,
+        so the hint does not re-read - only the card's height moved, and
+        the hosts re-fit from the same signal a shape change rides."""
+        self.reminder_shape_changed.emit()
+
+    def _on_daily_toggled(self, *_args):
+        """The «هر روز» switch: the chain is a reminder action, so it re-words
+        the summary (the pill carries the daily mark) and ends any live
+        ceiling notice first (R3)."""
+        self.lead_picker.clear_limit_attempt()
+        self._update_reminder_hint()
+
+    def _on_time_preset_chosen(self, hhmm: str):
+        """A quick clock chip: one user act, not a field edit plus a preset.
+
+        The chip writes the field silently (its own ``changed`` would read
+        as a second user pick), ends the living prefill like any pick, and
+        the hint re-reads the row."""
+        self._living_prefill = False
+        self._living_pair = None
+        self.time_field.set_time(hhmm)
+        # R3: a clock preset is that same user act.
+        self.lead_picker.clear_limit_attempt()
+        self._update_reminder_hint()
+
+    def _on_date_row_changed(self, *_args):
+        """The picked date re-aims the fire time: the living prefill advances
+        (or dissolves at a dead end) before the hint reads the new date.
+
+        The past-date gate runs first: it restores or lifts the two intent
+        boxes, so the advance reads the pair the user actually chose
+        before it re-aims a spent fire time."""
+        self._refresh_past_date_gate()
+        self._advance_living_prefill()
+        # R3: the picked date is another action; the refusal belonged to the
+        # ceiling the date it spoke for had - it never follows the move.
+        self.lead_picker.clear_limit_attempt()
+        self._update_reminder_hint()
+
+    def _advance_living_prefill(self):
+        """Keep the add flow's inherited prefill firable while the flow moves
+        under it.
+
+        The prefill is the pair the last save left, written to the pickers
+        while the boxes stay unticked - ``_living_pair`` is that pair, since
+        the visible ``reminder()`` is None until the user ticks. A date or
+        recurrence change re-aims the fire time, and a move that lands it
+        behind the clock would arm a reminder nothing will fire for - the
+        born-ack swallows it silently. While the pair is still the editor's
+        own doing, the editor re-aims it itself: the lead shrinks first (the
+        clock is the half of the habit the user keeps) to the largest preset
+        lead that still fires, and only when no lead can - the fire date is
+        already today - does the clock roll one minute past now. The stored
+        daily flag never rides the add prefill, so there is no chain to
+        walk here. A pick of the user's own ends the advance
+        (``_on_reminder_changed``), and a dead end - a date no lead can
+        reach, or today's clock spent past its last minute - is judged
+        below: a dead DATE keeps the pair as chosen (the past-date gate
+        switches the box off over it and the pickers hold the pair for the
+        way back), while the midnight edge dissolves the pair - an
+        unchecked checkbox on a live date is the honest verdict there, and
+        the user can re-tick."""
+        if not self._living_prefill or self._living_pair is None:
+            return
+        occurrence = self._hint_occurrence()
+        if occurrence is None:
+            return
+        key = make_event_key(occurrence, self.recurrence())
+        # The seam is this advance's ONE clock: ``today`` follows the same
+        # instant, so a host that pins the clock moves the day with it.
+        now = self._reminder_now()
+        today = jdatetime.date.fromgregorian(date=now.date())
+        current = self._living_pair
+        fire = reminder_fire_at(key, current, today=today)
+        if fire is not None and fire > now:
+            return
+        clock = current["time"]
+        for lead in sorted(LEAD_PRESETS, reverse=True):
+            if lead >= current["days_before"]:
+                continue
+            candidate = reminder_fire_at(key, {"days_before": lead, "time": clock},
+                                         today=today)
+            if candidate is not None and candidate > now:
+                self._apply_living_pair({"days_before": lead, "time": clock})
+                return
+        floor = reminder_fire_at(key, {"days_before": 0, "time": clock}, today=today)
+        if floor is None or floor.date() < today.togregorian():
+            # A dead date keeps the inherited pair as chosen - the engine
+            # never fires it, and the past-date gate switches the box off
+            # over pickers that still hold the pair, so dissolving here
+            # would leave nothing to restore on the way back.
+            self._living_prefill = False
+            self._living_pair = None
+            return
+        # The fire date is today: the clock alone can still save the pair,
+        # rolled to the first minute after now - any minute of the day is
+        # reachable now, so the old 5-minute grid's rounding is gone. Past
+        # 23:59 the roll crosses midnight and the fire date would leave
+        # today: no firable slot is left.
+        slot = now + datetime.timedelta(minutes=1)
+        if slot.date() != now.date():
+            self._living_prefill = False
+            self._living_pair = None
+            self._apply_reminder(None)
+            return
+        self._apply_living_pair({"days_before": 0,
+                                 "time": f"{slot.hour:02d}:{slot.minute:02d}"})
+
+    def _on_reminder_toggled(self, *_args):
+        """Reveal the reminder's controls with the checkbox and refresh the hint.
+
+        The checkbox row is the reminder's only visible truth while it is
+        off: the compact card hides the summary pill with it (the pickers
+        stay inside the sub-page, which is hidden as a non-current page)
+        and a fresh open never lands on a leftover sub-page, while the
+        wide editor keeps its «یادآوری:» row holding just the checkbox and
+        drops the pickers. The daily row's and the summary line's own
+        visibility re-derive in the hint refresh that follows."""
+        checked = self.reminder_checkbox.isChecked()
+        # R3: ticking or unticking the reminder is the panel's own gate, so a
+        # refusal picked up on one side of it never waits on the other.
+        self.lead_picker.clear_limit_attempt()
+        if self._reminder_stack is not None:
+            self._reminder_pill.setVisible(checked)
+            if not checked:
+                self._reminder_stack.setCurrentWidget(self._reminder_home_page)
+        else:
+            # The whole shared panel rides the checkbox in the wide editor:
+            # its headings are part of it, so nothing of the block peeks
+            # out while the reminder is off.
+            self.lead_panel.setVisible(checked)
+        self._update_reminder_hint()
+
+    def _refresh_past_date_gate(self):
+        """The past-date verdict for the reminder box.
+
+        A one-time date behind today can never fire a reminder, and an
+        auto-delete armed there would only be swept by the save's own
+        expiry ride-along. So while the picked date is past, both boxes
+        are switched off and disabled - the disabled pair is the whole
+        verdict. What the user had chosen is snapshotted the moment the
+        gate opens and restored exactly when the date returns to today or
+        later - the pickers keep the lead, clock and daily flag untouched
+        the way the daily row's hidden state does. A recurring event can
+        never be past (the engine's next round is today or later), so the
+        gate never opens for one. The refresh rides every hint refresh, so
+        a date change, a recurrence flip and the minute timer (a day
+        rollover while the editor is open) all re-derive it.
+
+        This gate owns the dead-date verdict for the reminder box;
+        ``_refresh_reminder_gating`` only keeps its enabled state in step.
+        The auto-delete box reads the same dead-date fact through its own
+        one verdict (``_apply_auto_delete_verdict``), which also owns the
+        recurrence flip. The busy flag keeps the gate's own ``setChecked``
+        writes from re-entering through the toggled hint they trigger.
+        """
+        if self._past_gate_busy:
+            return
+        dead = self._reminder_dead(self._hint_occurrence())
+        if dead:
+            if not self._past_gate_active:
+                # The reminder sub-page cannot outlive the reminder it edits.
+                if (self._reminder_stack is not None
+                        and self._reminder_stack.currentWidget() is self._reminder_scroll):
+                    self._close_reminder_page()
+                self._past_gate_active = True
+                self._past_gate_snapshot = self.reminder_checkbox.isChecked()
+            self._apply_past_gate(reminder_checked=False, disabled=True)
+        elif self._past_gate_active:
+            self._past_gate_active = False
+            reminder_checked = bool(self._past_gate_snapshot)
+            self._past_gate_snapshot = None
+            self._apply_past_gate(reminder_checked=reminder_checked, disabled=False)
+
+    def _apply_past_gate(self, reminder_checked: bool, disabled: bool) -> None:
+        """Write the past-date verdict onto the reminder box.
+
+        The box is enabled before its state lands, so a disabled box never
+        reads as checked. The auto-delete box's half of the same verdict
+        lives in ``_apply_auto_delete_verdict`` - one remembered intent
+        answers for both gates that can take its tick down."""
+        self._past_gate_busy = True
+        try:
+            self.reminder_checkbox.setEnabled(not disabled)
+            self.reminder_checkbox.update_visuals()
+            self.reminder_checkbox.setChecked(reminder_checked)
+        finally:
+            self._past_gate_busy = False
+
+    def _reminder_dead(self, occurrence) -> bool:
+        """A one-time event whose date is already behind today: no reminder
+        can ever fire for it (the engine's occurrence walk never re-arms a
+        one-time key), so the row's controls read as spent, not as late.
+
+        The day comes from the editor's clock seam, so a pinned clock - and
+        the midnight rollover a long-open editor must follow - moves the
+        gate's verdict with it."""
+        now = self._reminder_now()
+        today = jdatetime.date.fromgregorian(date=now.date())
+        return (self.recurrence() == RECURRENCE_NONE and occurrence is not None
+                and occurrence < today)
+
+    def _on_auto_delete_toggled(self, checked: bool) -> None:
+        """The user's own tick (or untick) is the remembered intent.
+
+        The box is only clickable where it can act, so anything arriving
+        here outside the gates' own writes is a real choice - and it must
+        outlive a recurrence flip or a date move that takes the box down.
+        """
+        if self._auto_delete_busy:
+            return
+        self._auto_delete_intent = bool(checked)
+        self._apply_auto_delete_verdict()
+
+    def _auto_delete_verdict(self) -> tuple:
+        """``(enabled, checked)`` for the auto-delete box right now.
+
+        Two facts can take the tick down: a recurring mode (nothing
+        recurring ever expires) and a one-time date behind today (already
+        spent). Both hide the same remembered intent instead of spending
+        it, so the box shows the user's last choice again the moment the
+        date and mode allow it."""
+        if self.recurrence() != RECURRENCE_NONE:
+            return False, False
+        if self._reminder_dead(self._hint_occurrence()):
+            return False, False
+        return True, self._auto_delete_intent
+
+    def _apply_auto_delete_verdict(self) -> None:
+        """Write the one verdict onto the auto-delete box.
+
+        The box is enabled before its state lands, so a disabled box never
+        reads as checked. The busy flag keeps this write from reading as a
+        user tick through ``_on_auto_delete_toggled``, and a verdict that
+        changed nothing does not re-polish the checkbox."""
+        checkbox = self.remove_after_finish_checkbox
+        enabled, checked = self._auto_delete_verdict()
+        if checkbox.isEnabled() == enabled and checkbox.isChecked() == checked:
+            return
+        self._auto_delete_busy = True
+        try:
+            checkbox.setEnabled(enabled)
+            checkbox.setChecked(checked)
+        finally:
+            self._auto_delete_busy = False
+        checkbox.update_visuals()
+
+    def _refresh_reminder_gating(self):
+        """Hand the picker its lead cap, and dead-lock the checkbox.
+
+        A lead whose fire date is already behind today is a choice that
+        could only ever be born-acknowledged on a ONE-TIME date, so there
+        the picker hides it outright - a dimmed row invites a pick that
+        arms nothing. One ceiling answers for all of them: the largest lead
+        whose fire time (at the earliest possible clock) still lands at or
+        after today - every lead above it is spent, every one at or below
+        firable. A recurring event's spent lead is not spent at all: it
+        arms for the next round, so its cap is the engine's own range
+        (``LEAD_CAP_ALL``) and every lead stays pickable. The value the
+        picker holds refuses to hide either way: the stored value must stay
+        readable, and the summary line carries its verdict instead. The
+        clock is never gated: any minute of the day is a real choice, and a
+        fire time behind the clock reads the summary's past wording (or its
+        next-round wording on a recurring event). The past-date verdict
+        belongs to ``_refresh_past_date_gate``; this refresh keeps the
+        checkbox's enabled state in step (a dead date never affords an
+        enabled unchecked box) so the two cannot disagree. The verdict
+        re-derives on every summary refresh, so the minute timer also
+        re-shows a chip the clock has since re-opened.
+        """
+        occurrence = self._hint_occurrence()
+        dead = self._reminder_dead(occurrence)
+        # The checkbox draws itself, so the grey-out needs an explicit
+        # restyle - the auto-delete checkbox's same dance.
+        self.reminder_checkbox.setEnabled(
+            not dead or self.reminder_checkbox.isChecked())
+        self.reminder_checkbox.update_visuals()
+        if occurrence is not None:
+            key = make_event_key(occurrence, self.recurrence())
+            today = jdatetime.date.today()
+            # A recurring event's leads never spend: a lead whose fire date
+            # this round has passed arms for the next round, so the picker
+            # keeps every chip. Only a one-time date imposes a ceiling.
+            if self.recurrence() == RECURRENCE_NONE:
+                cap = self._firable_lead_ceiling(key, today)
+            else:
+                cap = LEAD_CAP_ALL
+            self.lead_picker.set_lead_cap(cap)
+        self._refresh_daily_row(dead)
+
+    def _firable_lead_ceiling(self, key, today) -> Optional[int]:
+        """The largest lead whose fire time still lands at or after today.
+
+        Measured at the earliest possible clock (00:00), so the verdict is
+        the fire DATE's alone - the same ceiling the picker's cap hides
+        above. ``None`` when no lead reaches today: a dead date."""
+        for days in range(REMINDER_MAX_DAYS_BEFORE, -1, -1):
+            fire = reminder_fire_at(key, {"days_before": days, "time": "00:00"},
+                                    today)
+            if fire is not None and fire.date() >= today.togregorian():
+                return days
+        return None
+
+    def _refresh_daily_row(self, dead: bool):
+        """The «هر روز یادآوری کن» row's own verdict.
+
+        A daily chain needs days to repeat over, so the row exists only
+        while the reminder itself is alive (checked, on a live date) AND
+        the picked lead is at least one day - a «همان روز» reminder has no
+        days to repeat, and there the row hides with the flag unchecked (a
+        stored ``daily: True`` under a same-day lead is a no-op flag the
+        store is better without). While the reminder is merely unchecked,
+        the row hides and keeps its state - re-checking the reminder
+        re-opens it with the remembered intent. A dead date hides it too:
+        a chain over an occurrence no reminder can ever reach is spent,
+        but unchecking a stored flag is not the editor's job. The verdict
+        re-derives on every summary refresh like the other gates."""
+        daily = self.daily_row
+        alive = (not dead
+                 and self.reminder_checkbox.isEnabled()
+                 and self.reminder_checkbox.isChecked())
+        lead = self.lead_picker.value()
+        if alive and lead == 0:
+            # A same-day reminder cannot repeat: the flag dies with the
+            # hide, the same verdict a recurrence flip gives auto-delete.
+            daily.checkbox.setChecked(False)
+        daily.setVisible(alive and lead is not None and lead >= 1)
+        # The span line rides the live lead («از ۲ روز قبل تا روز رویداد»),
+        # hidden whenever the lead denies it a span.
+        daily.set_span(lead)
+
+    def _hint_occurrence(self) -> Optional[jdatetime.date]:
+        """The date the hint measures: the picked date, else the anchor.
+
+        The manager's flows pick through the visible row; the calendar's
+        flows inherit the day they were opened for, which the host passes
+        as ``anchor`` (the row is hidden there, so ``event_date()`` would
+        answer None for a perfectly settled date)."""
+        if not self.date_row.isHidden():
+            picked = self.event_date()
+            if picked is not None:
+                return picked
+        return self._hint_anchor
+
+    def reminder(self) -> Optional[dict]:
+        """The canonical reminder the controls describe, or None when unchecked.
+
+        Built from the pickers' own values, so it is canonical by
+        construction; a torn state (a half-typed «سفارشی…» box or clock)
+        reads as None - the save guard refuses to fold that into a silent
+        unchecked save. The daily flag rides only when its checkbox is
+        ticked; the store's normalizer still guards every write path."""
+        if not self.reminder_checkbox.isChecked():
+            return None
+        lead = self.lead_picker.value()
+        clock = self.time_field.time()
+        if lead is None or clock is None:
+            return None
+        result = {"days_before": int(lead), "time": clock}
+        if self.daily_checkbox.isChecked():
+            result[REMINDER_DAILY_FIELD] = True
+        return result
+
+    def _update_reminder_hint(self):
+        """The live «یادآوری» summary line, or the past-time verdict.
+
+        Asked of the engine's own fire-at computation (the key is built from
+        the picked date and recurrence exactly as the save will build it, so
+        the engine's clamping is the occurrence rule: a yearly event fires on
+        next year's round even when it is anchored on a past day), refreshed
+        on every open, toggle, field change and minute tick - and the same
+        refresh re-derives the row's gating, so every trigger above re-reads
+        the hidden segments too. The past-date gate runs first: a one-time
+        date behind today has already switched both intent boxes off, so a
+        checked reminder here is always on a firable date. A fire time behind
+        the clock says only that the time passed - the wording never claims
+        something fired. A daily chain's line names the SPAN the chain still
+        covers (the next fire through the round's own day), so a mid-chain
+        day never reads as spent; both stack pages carry one copy of the
+        line.
+        """
+        self._refresh_past_date_gate()
+        self._refresh_reminder_gating()
+        self._apply_auto_delete_verdict()
+        occurrence = self._hint_occurrence()
+        text: Optional[str] = None
+        if self.reminder_checkbox.isChecked() and occurrence is not None:
+            reminder = self.reminder()
+            key = make_event_key(occurrence, self.recurrence())
+            now = self._reminder_now()
+            late = self._reminder_late()
+            if reminder is not None and reminder.get(REMINDER_DAILY_FIELD):
+                # A daily chain's summary names the SPAN the chain still
+                # covers - the first fire ahead of the clock through the
+                # round's own day-0 fire - not the stored lead's: the
+                # chain's early days may already have fired while the
+                # tomorrow-after-tomorrow days are still coming. The
+                # engine's chain-aware walk answers both ends (and a
+                # recurring event's next round when this round's chain is
+                # spent); no answer at all is the whole-chain-spent
+                # verdict, the one-time past wording. The walk's clock is
+                # the late rule's own boundary - the current minute's start
+                # minus a hair - so a last fire inside the current minute
+                # still counts as pending, exactly as the save gate reads
+                # it.
+                span = daily_chain_span(
+                    key, reminder,
+                    minute_floor(now) - datetime.timedelta(microseconds=1),
+                    today=jdatetime.date.today())
+                if span is not None:
+                    text = self._daily_hint_text(
+                        jdatetime.date.fromgregorian(date=span[0].date()),
+                        jdatetime.date.fromgregorian(date=span[1].date()),
+                        span[0].strftime('%H:%M'))
+                elif late and self.recurrence() == RECURRENCE_NONE:
+                    text = REMINDER_PAST_HINT
+            else:
+                fire_at = reminder_fire_at(key, reminder,
+                                           today=jdatetime.date.today())
+                if fire_at is not None:
+                    if late:
+                        if self.recurrence() == RECURRENCE_NONE:
+                            text = REMINDER_PAST_HINT
+                        else:
+                            next_fire = next_future_fire_at(key, reminder, now)
+                            if next_fire is not None:
+                                text = self._fire_hint_text(
+                                    next_fire, next_round=True)
+                    else:
+                        text = self._fire_hint_text(fire_at)
+        # R4: the wide editor's summary line is a standing slot while the
+        # reminder is on. A torn clock is no reminder VALUE, but the line
+        # must not leave: hiding it collapses its row and the text box
+        # grows into the freed space, so every row under the cursor jumps
+        # on each keystroke. The last live wording stands in its one-line
+        # slot instead, and the slot stays reserved even before any wording
+        # exists. The compact card follows its own state - its pages are
+        # pinned by live content - so this is the wide shape's rule only.
+        if text is not None:
+            self._last_summary_text = text
+        # The ceiling's verdict outranks the fire wording while the box
+        # sits at or above it: the picker names that verdict and this line
+        # hosts it (S7 removed the dedicated row), in the warning tone,
+        # and the fire wording returns the moment the value is valid
+        # again. A dead date's summary is already None - nothing to
+        # overrule there.
+        warning = False
+        if text is not None:
+            limit = self.lead_picker.limit_message()
+            if limit is not None:
+                text = limit
+                warning = True
+            else:
+                warning = text == REMINDER_PAST_HINT
+        if (text is None and self._reminder_stack is None
+                and self.reminder_checkbox.isChecked()):
+            text = (self._last_summary_text
+                    or self.reminder_hint_label.text() or "")
+        self._set_summary_text(text, warning)
+        if self._reminder_stack is not None:
+            # The pill's caption mirrors the controls: every driver above
+            # (open, toggle, field change, minute tick) re-words it. A
+            # daily chain rides the short caption - its full wording would
+            # clip at the card's fixed width - and the full wording rides
+            # the accessible name. No hover wording: the summary line
+            # beside the pill already says it.
+            reminder = self.reminder()
+            self._reminder_pill.set_summary(
+                reminder_summary_short_text(reminder),
+                reminder_summary_text(reminder))
+            self._reminder_pill.updateGeometry()
+            self._subpage_summary_label.updateGeometry()
+        # A layout caches every item's size hint at insertion and never
+        # re-asks it - not even across invalidate() - so a reflowed picker,
+        # a revealed span line or a re-worded summary would size its row
+        # for the old hint forever. updateGeometry() is the one synchronous
+        # cache reset (the re-fit that follows reads fresh hints), and it
+        # covers the compact pill and sub-page summary too - both re-word
+        # in the same refresh.
+        self.lead_picker.updateGeometry()
+        self.daily_row.updateGeometry()
+        self.reminder_hint_label.updateGeometry()
+        # One emit covers every driver (open, toggle, field change, minute
+        # tick): the hosts re-fit from the editor's size hint, and a refresh
+        # that changed nothing re-fits to the same numbers.
+        self.reminder_shape_changed.emit()
+        # The sub-page's «تأیید» reads the pickers with every refresh: a
+        # torn cell greys it and a completed clock re-enables it (the
+        # silent heals ride the same refresh through ``changed``). On the
+        # home page the same derivation answers the text rule.
+        self._update_save_button_state()
+
+    def _apply_summary_style(self) -> None:
+        """Re-theme the summary line(s) from the errored verdict.
+
+        A live verdict reads the primary text color (the hint is content,
+        not chrome); the past-time verdict reads the shared error red. Both
+        shapes' copies ride one rule - the sub-page label IS the panel's own
+        label in the compact shape - so the verdict cannot read one tone on
+        one page and another on the other."""
+        palette = APP_CONFIG.get_current_palette()
+        color = error_color(palette) if self._summary_errored else palette["TEXT_COLOR"]
+        for label in filter(None, (self.reminder_hint_label,
+                                   self._subpage_summary_label)):
+            label.setStyleSheet(
+                f"color: {color}; font-family: '{APP_CONFIG.FONT_FAMILY}'; "
+                "font-size: 12px; font-weight: bold; background: transparent;"
+                " border: none;")
+
+    def _set_summary_text(self, text: Optional[str],
+                          warning: bool = False) -> None:
+        """The one writer behind every copy of the summary line: the wide
+        editor's and the compact home page's label, plus the compact
+        sub-page's own - the user reads the verdict where they stand, and
+        the copies are one refresh apart from never.
+
+        ``warning`` is the caller's tone verdict (the ceiling's notice);
+        the past-time wording is its own. Either carries the error red, so
+        the style rides the text: the errored flag is re-derived here and
+        the style re-applied only on a flip - a refresh that re-words the
+        live hint must not re-polish the labels every minute. In the wide
+        shape the line is pinned to its one-line box (R4): a re-worded
+        summary can never resize the row under the cursor."""
+        errored = warning or text == REMINDER_PAST_HINT
+        if text is None:
+            self.reminder_hint_label.hide()
+            if self._subpage_summary_label is not None:
+                self._subpage_summary_label.hide()
+            return
+        self.reminder_hint_label.setText(text)
+        self.reminder_hint_label.show()
+        if self._reminder_stack is None:
+            height = self._summary_line_height()
+            if self.reminder_hint_label.minimumHeight() != height:
+                self.reminder_hint_label.setFixedHeight(height)
+        if self._subpage_summary_label is not None:
+            self._subpage_summary_label.setText(text)
+            self._subpage_summary_label.show()
+        if errored != self._summary_errored:
+            self._summary_errored = errored
+            self._apply_summary_style()
+
+    def _fire_hint_text_for_jdate(self, fire_jdate, clock: str,
+                                  next_round: bool = False) -> str:
+        """The summary wording for one Jalali fire date and clock string:
+        «یادآوری: {date}، ساعت {clock}», with «(دوره بعد)» after the date
+        when the fire belongs to a recurring event's next round (this
+        round's fire time already passed). An event has exactly one
+        reminder, so the wording never says «اولین». The clock joins
+        «ساعت» with a no-break space so a wrapped line never strands the
+        time alone on its own."""
+        suffix = " (دوره بعد)" if next_round else ""
+        return (f"{REMINDER_SUMMARY_PREFIX}"
+                f"{format_jalali_long(fire_jdate, with_weekday=False)}"
+                f"{suffix}،"
+                f" ساعت\u00a0{to_persian_digits(clock)}")
+
+    def _daily_hint_text(self, start_jd, end_jd, clock: str) -> str:
+        """The daily chain's summary wording: «یادآوری: هر روز از {start}
+        تا {end}، ساعت {clock}» - the span the chain still covers, its ends
+        in the short day+month form the wording's sentence already dates.
+        The prefix is the one every live summary opens on."""
+        return (f"{REMINDER_SUMMARY_PREFIX}{REMINDER_DAILY_TEXT}"
+                f" از {_jalali_day_month(start_jd)}"
+                f" تا {_jalali_day_month(end_jd)}"
+                f"، ساعت\u00a0{to_persian_digits(clock)}")
+
+    def _fire_hint_text(self, fire_at: datetime.datetime,
+                        next_round: bool = False) -> str:
+        """The summary wording for one fire datetime - the jdate/clock core
+        above, read off the datetime."""
+        return self._fire_hint_text_for_jdate(
+            jdatetime.date.fromgregorian(date=fire_at.date()),
+            fire_at.strftime('%H:%M'), next_round=next_round)
+
+    def sizeHint(self) -> QSize:
+        """The layout's own size hint.
+
+        QWidget's default answers ``layout()->totalSizeHint()``, whose item
+        walk reads the pinned stack's hint through a C++ path that bypasses
+        the Python ``sizeHint`` override - the answer would follow whichever
+        page is up. The layout's own ``sizeHint`` is the same sum through
+        the dispatched item hints."""
+        if self.layout() is not None:
+            return self.layout().sizeHint()
+        return super().sizeHint()
+
+    def fitted_height(self, width: int) -> int:
+        """The height the editor needs at ``width``.
+
+        The size hint answers for the visible reminder state (the checkbox
+        reveals and hides whole rows); the word-wrapped hint line can need
+        more at a narrow width than the hint's own natural-width row
+        contributed, so the layout's ``heightForWidth`` grows the answer
+        when it has one. The layout is activated first: a shape change
+        just revealed (or re-texted) the hint line, and measuring against
+        a dirty layout answers with the pre-change numbers. The compact
+        stack re-settles at this width first - the preset chips' wrap is
+        width-dependent, and the pinned stack must hold it before the
+        hint is measured. The hosts size their overlays from this - no
+        editor-height constant survives in either."""
+        if self._reminder_stack is not None:
+            margins = self.layout().contentsMargins()
+            self._settle_compact_stack_height(
+                width - (margins.left() + margins.right()))
+        # One invalidate per measure: a picker shape change (the «…»
+        # stepper revealing) reflows a child layout, and the outer layout
+        # would answer from its cached item hints otherwise - the wide
+        # editor would size its reminder row for the one-row picker even
+        # after the stepper opened. The invalidation covers the nested
+        # section layouts too (see :func:`_invalidate_layout_tree`).
+        _invalidate_layout_tree(self.layout())
+        self.layout().activate()
+        needed = self.sizeHint().height()
+        wrapped = self.heightForWidth(width)
+        if wrapped >= 0:
+            needed = max(needed, wrapped)
+        return needed
 
     def _on_save(self):
         text = self.text_edit.toPlainText().strip()
@@ -642,4 +2455,21 @@ class EventInputWidget(QWidget):
             self.date_row._set_year_error(self.date_row._year_is_out_of_range())
             self.year_input.setFocus()
             return
-        self.saved.emit(text, self.recurrence(), self.remove_after_finish_checkbox.isChecked())
+        # A checked reminder whose clock holds a torn value (a half-typed
+        # time) must not fold into a silent unchecked save: the checkbox is
+        # ticked, the user meant the reminder. The save refuses, surfaces
+        # the sub-page in the compact card (the clock lives there - focusing
+        # a hidden page would be mute) and puts the cursor in the field.
+        # The lead stepper cannot tear - it always holds a whole value - so
+        # the clock is the only torn state left.
+        if self.reminder_checkbox.isChecked() and self.reminder() is None:
+            if self._reminder_stack is not None:
+                self._open_reminder_page()
+            self.time_field.focus()
+            return
+        # The disabled «ذخیره» is the visible verdict; a forced save must
+        # not emit a reminder that has nothing left to fire.
+        if self._late_reminder_blocked():
+            return
+        self.saved.emit(text, self.recurrence(), self.remove_after_finish_checkbox.isChecked(),
+                        self.reminder())

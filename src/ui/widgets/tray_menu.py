@@ -81,6 +81,21 @@ def add_always_on_top_action(tray, menu):
     menu.addAction(action)
 
 
+def add_reminder_sound_action(tray, menu):
+    """The tray toggle for the reminder card's ping.
+
+    The sound itself is Windows' own notification scheme
+    (utils/notification_sound.py), so this row is the one off switch. Like
+    the other checkbox rows, the widget keeps the menu open on click and
+    paints its own new state.
+    """
+    action = QWidgetAction(tray)
+    widget = IconCheckboxActionWidget("صدای یادآوری", tray._reminder_sound_enabled(), parent=menu)
+    widget.toggled.connect(tray._toggle_reminder_sound)
+    action.setDefaultWidget(widget)
+    menu.addAction(action)
+
+
 def add_auto_check_action(tray, menu):
     """The tray toggle for the automatic update check.
 
@@ -122,6 +137,8 @@ def build_tray_menu(tray):
     add_startup_action(tray, menu)
     menu.add_divider()
     add_always_on_top_action(tray, menu)
+    menu.add_divider()
+    add_reminder_sound_action(tray, menu)
     menu.add_divider()
     add_auto_check_action(tray, menu)
     menu.add_divider()

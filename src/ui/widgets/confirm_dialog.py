@@ -83,7 +83,7 @@ class ConfirmDialog(HoverDriverMixin, FramelessDragMixin, ConfirmCard, QDialog):
     _active_notice_key: Optional[str] = None
 
     def __init__(self, parent, title: str, message: str, *, detail: str = "",
-                 confirm_text: str = "تایید", cancel_text: str = "انصراف",
+                 confirm_text: str = "تأیید", cancel_text: str = "انصراف",
                  danger: bool = True, width: int = 340,
                  glyph: Optional[str] = None,
                  actions: Optional[List[Tuple[str, str]]] = None):
@@ -216,7 +216,7 @@ class ConfirmDialog(HoverDriverMixin, FramelessDragMixin, ConfirmCard, QDialog):
 
     @staticmethod
     def ask(parent, title: str, message: str, *, detail: str = "",
-            confirm_text: str = "تایید", cancel_text: str = "انصراف", danger: bool = True,
+            confirm_text: str = "تأیید", cancel_text: str = "انصراف", danger: bool = True,
             glyph: Optional[str] = None, width: int = 340,
             screen: Optional[QScreen] = None) -> bool:
         """Build, center over ``parent`` (or ``screen`` when parentless) and run

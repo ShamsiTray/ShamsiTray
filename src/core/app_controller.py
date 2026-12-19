@@ -13,12 +13,14 @@ controller for the application. It manages:
 import os
 import sys
 import datetime
+import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, Optional
+from typing import TYPE_CHECKING, Dict, List, Optional
 from urllib.parse import urlparse
 
 import jdatetime
-from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer, QUrl, Qt
+from PySide6.QtCore import (QCoreApplication, QEventLoop, QRect, QTimer, QUrl,
+                            Qt)
 from PySide6.QtGui import QCursor, QDesktopServices, QIcon
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
@@ -27,12 +29,25 @@ from core.event_service import EventService
 from core import portable_update
 from portable_common import (AutostartBusyError, autostart_run_lock,
                              normalize_version, version_fits_file_resource)
+from core.reminder_engine import (
+    SNOOZE_KINDS,
+    allowed_snooze_kinds,
+    collapse_due,
+    due_reminders,
+    newly_armed_past,
+    parse_ack_id,
+    prune_ack_ids,
+    prune_snoozes,
+    reminder_map,
+    snooze_until,
+)
 from ui.windows.calendar_window import PersianCalendarWidget
 from ui.windows.converter_window import DateConverterWindow
 from ui.windows.date_distance_window import DateDistanceWindow
 from ui.windows.event_manager_window import EventManagerWindow
 from ui.windows.holiday_viewer_window import HolidayViewerWindow
 from ui.windows.theme_gallery_window import ThemeGalleryWindow
+from ui.widgets.reminder_card import ReminderCard
 from ui.widgets.tray_menu import build_tray_menu
 from ui.widgets.confirm_dialog import ConfirmDialog, pin_dialog_wrappers
 from ui.widgets.download_dialog import DownloadUpdateDialog
@@ -50,15 +65,20 @@ from core.update_checker import (
     file_sha256,
     should_notify,
 )
-from utils.date_utils import ms_until_midnight, persian_month_name, persian_weekday_name, to_persian_digits
+from utils.date_utils import (ms_until_midnight, ms_until_next_minute,
+                              persian_month_name, persian_weekday_name,
+                              to_persian_digits)
 from utils.event_io import (
     RECURRENCE_NONE,
+    REMINDER_DAILY_FIELD,
     events_on_date,
+    normalize_reminder,
 )
 from utils.holiday_io import read_version, resolve_holidays_store
 from utils.json_settings import JsonSettings
 from utils.logger import setup_logging
 from utils.native_events import TimeChangeEventFilter
+from utils.notification_sound import play_reminder_sound
 from utils.startup_registry import RUN_KEY_PATH, StartupRegistry
 from utils.windows_theme import WindowsThemeBackend
 from utils.ui_helpers import (center_on_screen, create_tray_pixmap,
@@ -96,10 +116,20 @@ UPDATE_CHECK_NOTICE_KEY = "update-check"
 # this long.
 TIME_CHANGE_COALESCE_MS = 300
 
+# The minute tick is armed to the wall-clock minute, plus this much air: Qt's
+# timer may wake a hair before the delay it was given, and a tick that reads
+# the previous minute would leave the reminder waiting for the NEXT one - the
+# exact minute-late behavior the alignment exists to remove.
+MINUTE_TICK_BUFFER_MS = 250
+
 # Windows silently truncates tray tooltips at ~128 characters. Build the tooltip
 # by priority (weekday, date, holidays, then the event text) and trim the
 # lowest-priority content ourselves instead of losing the tail mid-line.
 WINDOWS_TOOLTIP_MAX_CHARS = 127
+
+# The reminder card's inset: its air from the work area's edges at the
+# bottom-right anchor.
+REMINDER_CARD_EDGE_GAP_PX = 10
 
 # The grounds the tray glyph is actually painted on: the Windows taskbar's own
 # tones (the strip's light and dark modes), NOT the app palette's surface,
@@ -248,6 +278,13 @@ class SystemTrayIcon(QSystemTrayIcon):
         self.holiday_viewer_window: Optional[HolidayViewerWindow] = None
         self.tutorial_window: Optional["TutorialWindow"] = None
         self.theme_gallery_window: Optional[ThemeGalleryWindow] = None
+        # Built lazily on the first evaluate that has rows; declared here so
+        # _apply_theme (which re-styles it when visible) can run before the
+        # reminder block at the end of __init__ seeds the rest.
+        self.reminder_card: Optional[ReminderCard] = None
+        # The screen the card's work-area mover is wired to: the card follows
+        # the tray's screen, and the mover connection moves with it.
+        self._reminder_card_screen = None
         # The theme the gallery session is anchored on: previews revert to it
         # on any gallery close that is not an apply. «اعمال» re-anchors it onto
         # the applied theme, so nothing un-applied can ever be lost. None until
@@ -261,7 +298,8 @@ class SystemTrayIcon(QSystemTrayIcon):
 
         self._clean_expired_events()
 
-        self.calendar_widget = PersianCalendarWidget(self.holidays_cache, self.user_events)
+        self.calendar_widget = PersianCalendarWidget(self.holidays_cache, self.user_events,
+                                                     reminder_prefill=self.reminder_prefill)
         # Evaluated when the calendar records an outside-click dismissal, so
         # the tray click that follows can tell its own press from a separate
         # tray click inside the marker's age window.
@@ -270,6 +308,9 @@ class SystemTrayIcon(QSystemTrayIcon):
         self.calendar_widget.event_removed.connect(self.remove_user_event)
         self.calendar_widget.event_removed_by_key.connect(self.remove_user_event_by_key)
         self.calendar_widget.event_updated_by_key.connect(self.update_user_event_by_key)
+        # The card's ordering under the popup ends with it: the popup leaving
+        # is what raises the card back over whatever it left on top.
+        self.calendar_widget.popup_hidden.connect(self._on_calendar_popup_hidden)
 
         # A static singleShot holds the bound method - and with it the whole
         # controller - until it fires, so a controller with no other references
@@ -293,6 +334,24 @@ class SystemTrayIcon(QSystemTrayIcon):
         self._setup_timers()
         self._setup_update_checker()
         self.update_tray_icon(force=True)
+
+        # --- reminders --------------------------------------------------------------
+        # The born-ack snapshot starts None and the store hook ignores reminder
+        # work while it is None, so the seed below (after the startup cleanup
+        # that opened __init__) anchors the diff on the settled store and the
+        # cleanup's own commits cannot arm anything.
+        self._reminder_rows_snapshot: Optional[Dict[str, Optional[dict]]] = None
+        self._reminders_ready = False
+        self._reminder_rows_snapshot = reminder_map(self.user_events)
+        # The first evaluate waits a few seconds past boot: a card popping
+        # over the desktop the instant the tray appears reads as an
+        # intrusion, and a child timer dies with the controller like every
+        # other deferral here.
+        self._reminder_startup_timer = QTimer(self)
+        self._reminder_startup_timer.setSingleShot(True)
+        self._reminder_startup_timer.setInterval(5000)
+        self._reminder_startup_timer.timeout.connect(self._on_reminder_startup_check)
+        self._reminder_startup_timer.start()
 
     # --- user-event store (live view of the EventService state) -----------------
 
@@ -371,13 +430,28 @@ class SystemTrayIcon(QSystemTrayIcon):
                        self.holiday_viewer_window, self.tutorial_window):
             if window and window.isVisible():
                 window.update_styles()
+        if self.reminder_card is not None and self.reminder_card.isVisible():
+            self.reminder_card.update_styles()
 
     def _setup_timers(self):
         self.minute_timer = QTimer(self)
+        # A single shot re-armed from the clock after every fire, not a fixed
+        # 60 s interval: an interval counts from launch, so a reminder due at
+        # HH:MM could wait almost a whole minute for the tick to reach it. The
+        # precise type never wakes early, which is what makes the buffer above
+        # the only lateness left.
+        self.minute_timer.setSingleShot(True)
+        self.minute_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.minute_timer.timeout.connect(self.schedule_next_minute_tick)
         # A bound method, not a lambda: timeout passes no arguments, and
         # update_tray_icon's default is exactly the False the lambda applied.
         self.minute_timer.timeout.connect(self.update_tray_icon)
-        self.minute_timer.start(60 * 1000)
+        # The reminder evaluation rides the same tick as its own slot:
+        # update_tray_icon early-returns on an unchanged date, but a
+        # reminder's fire time lives inside the day (HH:MM, not midnight),
+        # so the reminder step must run every minute regardless.
+        self.minute_timer.timeout.connect(self._on_minute_tick_reminders)
+        self.schedule_next_minute_tick()
         self._time_change_messages = 0
         self._time_change_timer = QTimer(self)
         self._time_change_timer.setSingleShot(True)
@@ -391,15 +465,35 @@ class SystemTrayIcon(QSystemTrayIcon):
             self._on_system_time_change,
             on_setting_change_callback=self._on_system_setting_change)
         QCoreApplication.instance().installNativeEventFilter(self.event_filter)
+        # A monitor appearing, leaving or becoming primary moves the tray (and
+        # the work area the reminder card anchors on): the app-level signals
+        # re-target it. Per-screen work-area moves ride the card's own screen
+        # connection, which is rewired with it.
+        app = QApplication.instance()
+        if app is not None:
+            for screen_signal in (app.screenAdded, app.screenRemoved,
+                                  app.primaryScreenChanged):
+                screen_signal.connect(self._on_screens_changed)
         self.schedule_next_midnight_check()
 
     def _on_midnight_timer_triggered(self):
         logger.info("Midnight timer triggered. Updating tray icon for new day.")
         self._clean_expired_events()
+        # The day boundary moves every reminder's countdown and can move a
+        # not-yet-fired reminder's fire date itself, so the evaluate runs on
+        # the new date, not on the next minute tick's.
+        self._evaluate_reminders()
+        # The manager's expired/spent verdicts were decided against the
+        # previous day: an open window must rebuild its rows even when the
+        # cleanup above found nothing to remove.
+        self._refresh_event_manager()
         if self.calendar_widget:
             self.calendar_widget.go_to_today()
         self.update_tray_icon(force=True)
         self.schedule_next_midnight_check()
+        # The boundary this tick aimed at has just been crossed by the day
+        # rollover: re-aim from the clock rather than let the old arm stand.
+        self.schedule_next_minute_tick()
 
     def schedule_next_midnight_check(self):
         millis_until_midnight = ms_until_midnight(datetime.datetime.now())
@@ -412,6 +506,17 @@ class SystemTrayIcon(QSystemTrayIcon):
         self._midnight_timer.timeout.connect(self._on_midnight_timer_triggered)
         self._midnight_timer.start(millis_until_midnight + buffer_ms)
         logger.debug(f"Next midnight check scheduled in {millis_until_midnight + buffer_ms} ms.")
+
+    def schedule_next_minute_tick(self):
+        """Arm the minute tick at the next wall-clock minute.
+
+        Read from the clock on every arm (the same seam every reminder verdict
+        reads), so no drift accumulates and a system time change lands on the
+        boundary that follows it. Both halves of the tick - the tray repaint
+        and the reminder evaluation - ride this one timer.
+        """
+        delay = ms_until_next_minute(self._reminder_now()) + MINUTE_TICK_BUFFER_MS
+        self.minute_timer.start(delay)
 
     def _on_system_time_change(self):
         """A WM_TIMECHANGE arrived: (re)arm the coalescing timer.
@@ -439,10 +544,17 @@ class SystemTrayIcon(QSystemTrayIcon):
         logger.info(f"System time change detected ({coalesced} message(s) coalesced); "
                     f"refreshing tray icon and midnight schedule.")
         self._clean_expired_events()
+        # A clock jump can cross a fire time in either direction: the
+        # evaluate re-reads the clock through the same seam the firing and
+        # born-ack verdicts use, so all three agree on the new time.
+        self._evaluate_reminders()
         if self.calendar_widget:
             self.calendar_widget.go_to_today()
         self.update_tray_icon(force=True)
         self.schedule_next_midnight_check()
+        # A jumped clock moves the boundary the minute tick aims at, and a
+        # jump over a fire time must be evaluated now, not on the old arm.
+        self.schedule_next_minute_tick()
 
     def _on_system_setting_change(self, section: str):
         """A WM_SETTINGCHANGE arrived: debounce by section."""
@@ -1096,6 +1208,11 @@ class SystemTrayIcon(QSystemTrayIcon):
             # and the tray refreshes on its own init path.
             return
         self.event_service.clean_expired(notify=False)
+        # The reminder step rides the one composition: born-ack diff first
+        # (the settled store is what the snapshot diffs against - the expiry
+        # cleanup above already folded its own commit into it), then the
+        # evaluate that matches the card to what is due.
+        self._reminder_store_changed()
         self.calendar_widget.set_user_events(self.user_events)
         self.update_tray_icon(force=True)
         self._refresh_event_manager()
@@ -1111,21 +1228,24 @@ class SystemTrayIcon(QSystemTrayIcon):
             window.refresh_data()
 
     def add_user_event(self, jdate: jdatetime.date, text: str, recurrence: str = RECURRENCE_NONE,
-                       remove_after_finish: bool = False):
+                       remove_after_finish: bool = False, reminder: Optional[dict] = None):
         """Add an event on ``jdate``; an event of the same recurrence is replaced.
 
         Keyed, not date-scoped: a date may show several events with different
         recurrences, and adding one never removes the others. All store rules,
         the transactional save and the post-save refresh live in the service
         and its ``on_store_changed`` hook; this is only the request API the
-        calendar's signals and tests call.
+        calendar's signals and tests call. A committed reminder seeds the
+        editor's next add prefill (:meth:`note_reminder_prefill`).
         """
-        self.event_service.add(jdate, text, recurrence, remove_after_finish)
+        if self.event_service.add(jdate, text, recurrence, remove_after_finish,
+                                  reminder=reminder) and reminder is not None:
+            self.note_reminder_prefill(reminder)
 
     def update_user_event_by_key(self, key: str, jdate: jdatetime.date, text: str,
                                  recurrence: str = RECURRENCE_NONE,
                                  remove_after_finish: bool = False,
-                                 merge_into: str = ""):
+                                 merge_into: str = "", reminder: Optional[dict] = None):
         """Edit the event stored under ``key``, leaving every other event alone.
 
         The by-key path exists because a day can hold several events with
@@ -1133,10 +1253,50 @@ class SystemTrayIcon(QSystemTrayIcon):
         non-empty ``merge_into`` carries the key the user confirmed folding this
         edit into, for the case where the new recurrence would otherwise land on
         an event that already exists. The store's own save transaction decides
-        the outcome, so there is no second (fallible) path to roll back.
+        the outcome, so there is no second (fallible) path to roll back. A
+        committed reminder seeds the editor's next add prefill.
         """
-        self.event_service.update_key(key, jdate, text, recurrence, remove_after_finish,
-                                      merge_into or None)
+        if self.event_service.update_key(key, jdate, text, recurrence, remove_after_finish,
+                                         merge_into or None,
+                                         reminder=reminder) and reminder is not None:
+            self.note_reminder_prefill(reminder)
+
+    # --- reminder editor prefill -------------------------------------------------
+
+    def reminder_prefill(self) -> Optional[dict]:
+        """The last reminder the user saved, for the editor's add prefill.
+
+        Read with no type like the favorites precedent; the pair must both be
+        present, and the one normalizer decides the verdict - a hand-edited
+        or half-written pair answers None rather than a half reminder. The
+        daily flag rides beside the pair; an absent key is the old format
+        and a junk value reads as plain rather than killing the pair."""
+        time_raw = self.settings.value(APP_CONFIG.REMINDERS_LAST_TIME_SETTING_KEY, None)
+        lead_raw = self.settings.value(APP_CONFIG.REMINDERS_LAST_LEAD_SETTING_KEY, None)
+        if time_raw is None or lead_raw is None:
+            return None
+        pair = {"days_before": lead_raw, "time": time_raw}
+        if self.settings.value(APP_CONFIG.REMINDERS_LAST_DAILY_SETTING_KEY,
+                               None) is True:
+            pair[REMINDER_DAILY_FIELD] = True
+        return normalize_reminder(pair)
+
+    def note_reminder_prefill(self, reminder: dict) -> None:
+        """Remember the reminder the user just saved, for the editor's prefill.
+
+        One writer: the calendar's add/edit path and the manager's own save
+        path both land here, so the two editors cannot disagree about what
+        the last reminder used. JsonSettings' equal-value shortcut keeps an
+        unchanged repeat free. The daily flag always writes beside the pair
+        (True or False), so a plain save after a chain one clears it."""
+        days_before = reminder.get("days_before")
+        clock = reminder.get("time")
+        if type(days_before) is not int or not isinstance(clock, str):
+            return
+        self.settings.setValue(APP_CONFIG.REMINDERS_LAST_TIME_SETTING_KEY, clock)
+        self.settings.setValue(APP_CONFIG.REMINDERS_LAST_LEAD_SETTING_KEY, days_before)
+        self.settings.setValue(APP_CONFIG.REMINDERS_LAST_DAILY_SETTING_KEY,
+                               bool(reminder.get(REMINDER_DAILY_FIELD)))
 
     def remove_user_event_by_key(self, key: str):
         """Remove one store entry by its key.
@@ -1152,6 +1312,566 @@ class SystemTrayIcon(QSystemTrayIcon):
         """Remove every event variant matching ``jdate`` (specific, yearly, monthly)."""
         self.event_service.remove_for_date(jdate, commit=save)
 
+    # --- reminders -------------------------------------------------------------------
+
+    def _reminder_now(self) -> datetime.datetime:
+        """The naive local clock the reminder engine reads.
+
+        One seam: the firing verdict, the born-ack diff and the card's late
+        tags all read this one clock, so they can never disagree about what
+        time it is - and a test injects a single value for all of them."""
+        return datetime.datetime.now()
+
+    def _on_minute_tick_reminders(self):
+        """The reminder half of the minute tick, in its own slot.
+
+        ``update_tray_icon`` early-returns when the date has not changed;
+        the reminder step must run every minute regardless, because a fire
+        time lives inside the day."""
+        self._evaluate_reminders()
+
+    def _on_reminder_startup_check(self):
+        """The delayed first reminder evaluation: opens the gate.
+
+        The born-ack snapshot has tracked every store change since the
+        seed, so a reminder that arrived and was born-acked during the
+        delay was handled by the hook; this evaluate answers 'what is due
+        right now' for what survived it."""
+        self._reminders_ready = True
+        self._evaluate_reminders()
+
+    def _reminder_store_changed(self):
+        """The reminder half of a committed store change.
+
+        Runs inside the one ``on_store_changed`` composition, right after
+        the expiry cleanup, so it always reads the settled store: the
+        born-ack diff first (a reminder added or retimed after its fire
+        time passed is born acknowledged - the user caused it just now and
+        must not be greeted by it), then the evaluate that matches the
+        card to what is due. The store is never mutated here.
+        """
+        now = self._reminder_now()
+        new_map = reminder_map(self.user_events)
+        snapshot = self._reminder_rows_snapshot
+        if snapshot is not None:
+            born = newly_armed_past(
+                snapshot, new_map, now,
+                today=jdatetime.date.fromgregorian(date=now.date()))
+            if born:
+                # The round line counts these as withheld_acked; this line
+                # names their origin so the log can tell a late-created
+                # reminder from one the user acknowledged.
+                logger.debug(
+                    "reminder born-ack: %d late id(s) pre-acknowledged",
+                    len(born))
+            self._add_acked_ids(born)
+        self._reminder_rows_snapshot = new_map
+        self._evaluate_reminders()
+
+    def _evaluate_reminders(self):
+        """The one idempotent reminder step: prune the acks, prune the
+        snoozes, match the card.
+
+        Called from the minute tick, the store-change hook, the midnight
+        and time-change handlers and the delayed startup check - every
+        caller gets the same verdict against the same facts, and no caller
+        can double-fire a row. The gate keeps the pre-boot rounds silent:
+        the delayed startup check opens it once, and the born-ack work in
+        the store hook is deliberately NOT gated by it (an acked reminder
+        must stay acked even before the first card round). A snoozed row is
+        withheld by the due computation and walks back in on the evaluate
+        that finds its resurface time arrived; the ids the snooze prune
+        released are handed to the card as resurfaced rows, so the
+        walk-back is presented as the user's own deferral, not a late fire."""
+        if not self._reminders_ready:
+            return
+        now = self._reminder_now()
+        today = jdatetime.date.fromgregorian(date=now.date())
+        stored = self._read_acked_reminders()
+        pruned = prune_ack_ids(stored, today=today)
+        self._write_acked_reminders(pruned)
+        read_snoozes = self._read_snoozes()
+        snoozed = prune_snoozes(read_snoozes, now)
+        self._write_snoozes(snoozed)
+        resurfaced = set(read_snoozes) - set(snoozed)
+        due = due_reminders(self.user_events, now, acked=pruned,
+                            snoozed=snoozed, today=today)
+        # The card sees one row per event: the per-day truth above feeds the
+        # stores and the re-checks, the fold below is presentation only.
+        new_rows, ping = self._reconcile_reminder_card(
+            collapse_due(due), now, resurfaced)
+        if logger.isEnabledFor(logging.DEBUG):
+            self._log_reminder_round(due, pruned, snoozed, resurfaced, now,
+                                     today, new_rows, ping)
+
+    def _log_reminder_round(self, due, acked, snoozed, resurfaced, now, today,
+                            new_rows, ping) -> None:
+        """One DEBUG line per evaluate round: why the due set did or did not
+        become a visible card.
+
+        A "it never showed up" report is answerable from the log alone: how
+        many reminders the store holds, how many rows are due, how many the
+        ack list and the snooze map withheld (a born-ack is folded into the
+        ack list before its round, so it lands in the acked count), whether
+        the calendar popup was in the way, and what the round did with the
+        ping. The two unfiltered passes run only while DEBUG is on - the
+        evaluate itself ticks every minute."""
+        reminders = len(reminder_map(self.user_events))
+        unfiltered = due_reminders(self.user_events, now, today=today)
+        unacked = due_reminders(self.user_events, now, acked=acked,
+                                today=today)
+        popup_open = (self.calendar_widget is not None
+                      and self.calendar_widget.isVisible())
+        card = self.reminder_card
+        rows = card.row_count() if card is not None else 0
+        if reminders == 0:
+            why = "no reminders"
+        elif not due:
+            why = "nothing due"
+        elif popup_open:
+            why = "popup open"
+        elif card is not None and card.isVisible():
+            why = "card visible"
+        else:
+            why = "card hidden"
+        logger.debug(
+            "reminder round: %s (reminders=%d, due=%d, withheld_acked=%d, "
+            "withheld_snoozed=%d, resurfaced=%d, rows=%d, new_rows=%d, "
+            "ping=%s)", why, reminders, len(due),
+            len(unfiltered) - len(unacked), len(unacked) - len(due),
+            len(resurfaced), rows, new_rows, ping)
+
+    def _read_acked_reminders(self) -> List[str]:
+        """The stored ack ids, shape-cleaned on read.
+
+        The favorites precedent: ``value()`` with no type (a ``type=list``
+        would be a no-op - the coercion has no list branch), an
+        isinstance list/tuple check, non-strings and malformed ids dropped
+        (a hand-edited file), duplicates collapsed. This list is also what
+        write-if-changed compares against, so the stored list only ever
+        converges to this shape."""
+        stored = self.settings.value(APP_CONFIG.REMINDERS_ACKED_SETTING_KEY, None)
+        if not isinstance(stored, (list, tuple)):
+            return []
+        cleaned: List[str] = []
+        for value in stored:
+            if isinstance(value, str) and value not in cleaned \
+                    and parse_ack_id(value) is not None:
+                cleaned.append(value)
+        return cleaned
+
+    def _write_acked_reminders(self, acked: List[str]) -> None:
+        """Persist the ack list, but only on a real change.
+
+        The evaluate runs every minute and prunes first, so an
+        unconditional write would reach the disk every minute - and a dirty
+        key bypasses JsonSettings' equal-value shortcut, so an unchanged
+        write is not free either. A real change is also what surfaces that
+        read the store reflect: the manager row's greying rides this list,
+        so an ack or a prune re-renders an open manager the same way a
+        store change would."""
+        if acked == self._read_acked_reminders():
+            return
+        self.settings.setValue(APP_CONFIG.REMINDERS_ACKED_SETTING_KEY, acked)
+        self._refresh_event_manager()
+
+    def reminder_acked_ids(self) -> List[str]:
+        """The stored ack ids for surfaces that read them (the manager
+        row's spent verdict); the same shape-cleaned list the evaluate
+        prunes."""
+        return self._read_acked_reminders()
+
+    def _add_acked_ids(self, ack_ids: List[str]) -> None:
+        """Fold ack ids into the store without the due re-check.
+
+        The born-ack path: the ids were computed against this exact store
+        and clock, so they are by construction not currently due - the
+        user-ack intersection in :meth:`_ack_reminder_ids` would refuse
+        them."""
+        stored = self._read_acked_reminders()
+        additions = [value for value in ack_ids if value not in stored]
+        if additions:
+            self._write_acked_reminders(stored + additions)
+
+    def _ack_reminder_ids(self, ack_ids: list) -> None:
+        """Acknowledge reminder occurrences by id (the card's ✕ and «باشه»).
+
+        The ids are re-checked against a fresh due computation before they
+        enter the store: a row may describe a reminder that was edited or
+        removed since the card drew it, and acking such an id would store a
+        suppression for a reminder the user never saw. The evaluate at the
+        end is what drops the acked rows off the card."""
+        if not ack_ids:
+            return
+        now = self._reminder_now()
+        today = jdatetime.date.fromgregorian(date=now.date())
+        stored = self._read_acked_reminders()
+        due = {item.ack_id for item in
+               due_reminders(self.user_events, now, acked=stored, today=today)}
+        additions = [value for value in ack_ids if value in due and value not in stored]
+        if additions:
+            self._write_acked_reminders(stored + additions)
+        self._evaluate_reminders()
+
+    def _read_snoozes(self) -> Dict[str, datetime.datetime]:
+        """The stored snooze map, shape-cleaned on read: {ack id: resurface}.
+
+        The acked-list precedent: ``value()`` with no type, a dict check,
+        non-string ids and unparseable timestamps dropped (a hand-edited
+        file). Time pruning is the evaluate's job (:func:`prune_snoozes`),
+        so a read answers exactly what was stored."""
+        stored = self.settings.value(APP_CONFIG.REMINDERS_SNOOZE_SETTING_KEY, None)
+        if not isinstance(stored, dict):
+            return {}
+        cleaned: Dict[str, datetime.datetime] = {}
+        for id_text, raw_until in stored.items():
+            if not isinstance(id_text, str) or not isinstance(raw_until, str):
+                continue
+            if parse_ack_id(id_text) is None:
+                continue
+            try:
+                until = datetime.datetime.fromisoformat(raw_until)
+            except ValueError:
+                continue
+            cleaned[id_text] = until
+        return cleaned
+
+    def _write_snoozes(self, snoozes: Dict[str, datetime.datetime]) -> None:
+        """Persist the snooze map, but only on a real change.
+
+        The evaluate runs every minute and prunes first, so an
+        unconditional write would reach the disk every minute - the acked
+        list's reason verbatim. The comparison is against the same
+        shape-cleaned read the map came from, so a pristine store stays
+        silent and a dirty one converges with its first real change."""
+        if snoozes == self._read_snoozes():
+            return
+        self.settings.setValue(
+            APP_CONFIG.REMINDERS_SNOOZE_SETTING_KEY,
+            {value: until.isoformat() for value, until in snoozes.items()})
+
+    def _snooze_reminder(self, ack_ids: list, kind: str) -> None:
+        """Snooze one card row's id group: the rows leave the card now and
+        return at the kind's resurface time.
+
+        A collapsed row stands for every accumulated due day of its event
+        (the row's ``ids``), so the ask carries the whole group and each day
+        is deferred by its own stored entry - tomorrow the successor fires
+        at the same clock anyway, and the collapse merges both back into the
+        one row they already share, which is why a «فردا» on a chain day is
+        now an honest stored snooze rather than the acknowledgment it used
+        to be.
+
+        The ask re-checks the facts it was shown against the live store
+        (the ``ask_is_stale`` rule): the row must still be on the card and
+        each id still due before anything is stored - stale ids are dropped
+        from the group, and a group with nothing left changes nothing. A
+        kind whose resurface would land past the event day is refused the
+        same way: the menu never offered it, the event loop an open menu
+        runs can still move the minute underneath it, and a
+        stored-but-never-surfacing snooze is the dishonest outcome
+        (:func:`allowed_snooze_kinds`)."""
+        if kind not in SNOOZE_KINDS or self.reminder_card is None:
+            return
+        row = next((item for item in self.reminder_card._rows
+                    if list(item.ids) == list(ack_ids)), None)
+        if row is None:
+            return
+        now = self._reminder_now()
+        today = jdatetime.date.fromgregorian(date=now.date())
+        stored = self._read_acked_reminders()
+        due = {item.ack_id for item in
+               due_reminders(self.user_events, now, acked=stored, today=today)}
+        ids = [value for value in row.ids if value in due]
+        if not ids:
+            return
+        if kind not in allowed_snooze_kinds(row.occurrence, row.fire_at, now):
+            return
+        until = snooze_until(kind, now, row.fire_at)
+        snoozed = self._read_snoozes()
+        for value in ids:
+            snoozed[value] = until
+        self._write_snoozes(snoozed)
+        # The confirmation rides in BEFORE the evaluate: the reconcile that
+        # drops the row then finds the hold already set and keeps the card
+        # up for the line even when this was the last row.
+        self.reminder_card.begin_snooze_confirmation(until, kind, ids)
+        self._evaluate_reminders()
+
+    def _undo_snooze(self, ack_ids: list) -> None:
+        """The confirmation line's «بازگردانی»: lift the deferral the ask
+        named and let the row walk back in now.
+
+        The ask re-checks the store (the ``ask_is_stale`` rule): only ids
+        still snoozed are lifted - an edit or a second snooze round may
+        have consumed the line's facts while it showed - and nothing to
+        lift changes nothing, the card already empty and closed. Lifting
+        writes the resurface time AS now: the evaluate's own prune then
+        releases the ids and hands them to the card as resurfaced rows, so
+        the walk-back is the same user's-own-act presentation a spent
+        snooze gets - no «گذشته» tag - and the row pings again like any
+        resurface. A deleted event's lift is pure cleanup: the entry
+        leaves the store and no row walks back."""
+        if not ack_ids or self.reminder_card is None:
+            return
+        stored = self._read_snoozes()
+        liftable = [value for value in ack_ids if value in stored]
+        if not liftable:
+            # Nothing to lift: the line's facts were consumed while it
+            # showed, so it closes instead of carrying a dead link.
+            self.reminder_card.finish_snooze_undo()
+            return
+        now = self._reminder_now()
+        for value in liftable:
+            stored[value] = now
+        self._write_snoozes(stored)
+        self._evaluate_reminders()
+        # The live case ends the line inside the reconcile (the returning row
+        # is the card's content again); this only closes a line whose event
+        # the walk-back found gone.
+        self.reminder_card.finish_snooze_undo()
+
+    def _tray_screen(self):
+        """The screen hosting the tray icon, or the best stand-in.
+
+        The same resolution ``show_calendar`` applies: the monitor that
+        actually hosts the tray icon, then the primary, then any screen at
+        all (an RDP disconnect can leave none)."""
+        tray_geom = self.geometry()
+        screen = QApplication.screenAt(tray_geom.center()) if tray_geom.isValid() else None
+        if screen is None:
+            screen = QApplication.primaryScreen()
+        if screen is None:
+            screens = QApplication.screens()
+            screen = screens[0] if screens else None
+        return screen
+
+    def _build_reminder_card(self) -> ReminderCard:
+        """Build the reminder card on the tray's screen and wire its asks."""
+        card = ReminderCard(None, self._tray_screen())
+        # The anchor is the controller's: the card's own height fit lands
+        # through the same one-geometry call the repositioning uses.
+        card.set_anchor(self._apply_reminder_card_geometry)
+        card.jump_requested.connect(self._jump_to_reminder_date)
+        card.acknowledge_requested.connect(self._ack_reminder_ids)
+        card.snooze_requested.connect(self._snooze_reminder)
+        card.snooze_undo_requested.connect(self._undo_snooze)
+        # An in-place confirmation leaving re-fits the card's height on its
+        # own timer; the anchor belongs to the controller's positioning, so
+        # it is re-applied through the same reposition-only path the
+        # screen's work-area mover uses.
+        card.layout_changed.connect(self._reposition_reminder_card)
+        # The work area moving under the card (taskbar, monitor change) is the
+        # one mover: the card never follows the calendar popup.
+        self._wire_reminder_card_screen(self._tray_screen())
+        return card
+
+    def _on_screens_changed(self, *_args) -> None:
+        """A monitor appeared, left, or became primary: re-target the card.
+
+        Only a card that is up moves; a hidden one re-reads the screen when
+        the next round surfaces it (a mismatch nobody could see anyway)."""
+        self._retarget_reminder_card()
+
+    def _wire_reminder_card_screen(self, screen) -> None:
+        """Point the card's work-area mover at ``screen``, the one it anchors on.
+
+        Bound-method connections: they die with this controller instead of
+        pinning it to a screen's signal forever."""
+        previous = self._reminder_card_screen
+        if previous is screen:
+            return
+        if previous is not None:
+            try:
+                previous.availableGeometryChanged.disconnect(
+                    self._reposition_reminder_card)
+            except (RuntimeError, TypeError, AttributeError):
+                pass
+        self._reminder_card_screen = screen
+        if screen is not None:
+            screen.availableGeometryChanged.connect(
+                self._reposition_reminder_card)
+
+    def _retarget_reminder_card(self) -> None:
+        """Re-read the tray's screen and re-anchor a card that is up."""
+        card = self.reminder_card
+        if card is None or not card.isVisible():
+            return
+        screen = self._tray_screen()
+        card.retarget_screen(screen)
+        self._wire_reminder_card_screen(screen)
+        self._position_reminder_card()
+
+    def _reposition_reminder_card(self) -> None:
+        """Follow the card's one mover: reposition only, never re-raise.
+
+        Raising belongs to the card's own appearance and row changes; a mover
+        only moves an already-surfaced card."""
+        if self.reminder_card is not None and self.reminder_card.isVisible():
+            self._position_reminder_card()
+
+    def _reconcile_reminder_card(self, due, now, resurfaced_ids=()) -> None:
+        """Match the card to ``due``; build it on the first rows it holds.
+
+        Positioning re-runs whenever the card appeared or its row list
+        changed - both change the card's height, and the bottom-right
+        anchor makes the growth go upward, which a stale position would
+        not survive. A relabel-only round (a countdown at midnight) leaves
+        the geometry alone. Rows the card had not surfaced before this
+        round are the fresh ones; they cost one ping, after the card is up
+        so the sound never precedes the thing it announces. The ping does
+        not wait for the calendar: a card ordered beneath the open popup is
+        still visible (the user can drag the popup aside), so withholding
+        the sound would only delay it past the row it announces.
+        ``resurfaced_ids`` ride into the reconcile so a walk-back from a
+        stored snooze is not dressed up as a late fire. Each row's «بعداً»
+        menu is narrowed to the kinds whose resurface still lands on or
+        before the event day; the row's occurrence and fire time are the
+        identity the ack id pins, so they are the facts the narrowed menu
+        was shown against.
+
+        Returns this round's fresh id count and its ping verdict - one of
+        ``"played"``, ``"none"`` - for the round log."""
+        if self.reminder_card is None:
+            if not due:
+                return 0, "none"
+            self.reminder_card = self._build_reminder_card()
+        was_hidden = not self.reminder_card.isVisible()
+        before_ids = {id_text for row in self.reminder_card._rows
+                      for id_text in row.ids}
+        changed = self.reminder_card.reconcile(due, now,
+                                               resurfaced_ids=resurfaced_ids)
+        items = {(item.key, item.occurrence): item for item in due}
+        for row in self.reminder_card._rows:
+            item = items.get((row.key, row.occurrence))
+            if item is not None:
+                row.set_snooze_kinds(
+                    allowed_snooze_kinds(item.occurrence, item.fire_at, now))
+        if was_hidden and self.reminder_card.row_count():
+            # A card that was down re-reads the tray's screen before it
+            # surfaces: the monitor may have moved under it while hidden.
+            screen = self._tray_screen()
+            self.reminder_card.retarget_screen(screen)
+            self._wire_reminder_card_screen(screen)
+            self.reminder_card.show()
+        popup_open = (self.calendar_widget is not None
+                      and self.calendar_widget.isVisible())
+        if (changed or was_hidden) and self.reminder_card.isVisible():
+            self._position_reminder_card()
+            if popup_open:
+                # The card keeps its anchor and stays visible: it is ordered
+                # directly beneath the calendar, which keeps it above every
+                # other program's window while the calendar stays above it.
+                self.reminder_card.order_below(self.calendar_widget)
+            else:
+                self.reminder_card.raise_()
+        after_ids = {id_text for row in self.reminder_card._rows
+                     for id_text in row.ids}
+        new_ids = after_ids - before_ids
+        ping = "none"
+        if new_ids:
+            self._ping_reminder()
+            ping = "played"
+        return len(new_ids), ping
+
+    def _yield_reminder_card_to_calendar(self) -> None:
+        """The popup opening is the card's ordering moment.
+
+        A card already up when the calendar opens would otherwise keep its
+        topmost keep-alive running and climb back over the popup seconds
+        later - the calendar is the one window that outranks the card. So
+        the card keeps its anchor and stays visible, ordered directly
+        beneath the calendar's own window; the popup leaving raises it again
+        (``_on_calendar_popup_hidden``).
+        """
+        card = self.reminder_card
+        if card is not None and card.isVisible():
+            card.order_below(self.calendar_widget)
+
+    def _on_calendar_popup_hidden(self) -> None:
+        """The popup left: the card surfaces above what the popup left over it.
+
+        The card was ordered under the calendar rather than sunk, so it never
+        left the topmost band: the raise is what resumes its keep-alive and
+        settles it above whatever the ordered round left over it. Its rows
+        pinged when they surfaced, so nothing is owed here."""
+        card = self.reminder_card
+        if card is not None and card.isVisible():
+            card.raise_()
+
+    def _ping_reminder(self) -> None:
+        """One ping for a card round that surfaced something new.
+
+        Several fresh rows in one round still cost one ping - the card
+        already lists them all. The setting is the only off switch, so the
+        check lives here where the play decision is made."""
+        if not self._reminder_sound_enabled():
+            return
+        play_reminder_sound()
+
+    def _reminder_sound_enabled(self) -> bool:
+        """The Reminders/SoundEnabled preference; default ON when never set."""
+        return self.settings.value(APP_CONFIG.REMINDERS_SOUND_ENABLED_SETTING_KEY,
+                                   True, type=bool)
+
+    def _position_reminder_card(self):
+        """Anchor the card at the tray screen's bottom-right.
+
+        Bottom-right is where Windows itself puts notifications, so the card
+        reads as one rather than as a window; the clamps keep the card inside
+        the work area on all four edges - never assuming a bottom taskbar -
+        and the rows' height cap keeps the card short enough for the anchor.
+        The card never steps aside for the calendar popup: it owns
+        this anchor, and a popup opening over it stacks above it (the card
+        yields instead of raising while the popup is visible)."""
+        card = self.reminder_card
+        if card is None:
+            return
+        self._apply_reminder_card_geometry(card.width(), card.height())
+
+    def _apply_reminder_card_geometry(self, width: int, height: int) -> None:
+        """Give the card this size and its anchored position in ONE change.
+
+        The card's own content fit calls this through ``set_anchor``, so a
+        round that changes its height never commits the new height at the old
+        anchor: one ``setGeometry`` reaches Windows as one ``SetWindowPos``
+        carrying both, where a ``resize`` and a later ``move`` left a
+        one-millisecond window in which the card was painted below the work
+        area. An unchanged rect costs nothing."""
+        card = self.reminder_card
+        if card is None:
+            return
+        screen = self._tray_screen()
+        if screen is None:
+            logger.error("No screen available; leaving the reminder card unpositioned.")
+            return
+        work = screen.availableGeometry()
+        x = max(work.left(), work.right() - width - REMINDER_CARD_EDGE_GAP_PX)
+        x = min(x, work.right() - width)
+        y = max(work.top(), work.bottom() - height - REMINDER_CARD_EDGE_GAP_PX)
+        y = min(y, work.bottom() - height)
+        rect = QRect(int(x), int(y), int(width), int(height))
+        if card.geometry() != rect:
+            card.setGeometry(rect)
+
+    def _jump_to_reminder_date(self, key: str, occurrence) -> None:
+        """Show the reminder's occurrence month in the calendar.
+
+        No acknowledgment: the user asked to see the day, not to dismiss
+        the reminder, so the card stays up. The year is clamped to the
+        calendar's browsable range first - an imported event can carry an
+        occurrence the calendar cannot navigate to, and ``go_to_date``
+        would silently do nothing on an out-of-range year. The occurrence's
+        day is passed through, so the calendar opens with that day selected
+        the same way a click on it would leave it."""
+        if self.calendar_widget is None:
+            return
+        year = min(max(occurrence.year, APP_CONFIG.SUPPORTED_MIN_YEAR),
+                   APP_CONFIG.SUPPORTED_MAX_YEAR)
+        if not self.calendar_widget.isVisible():
+            self.show_calendar()
+        self.calendar_widget.go_to_date(year, occurrence.month, occurrence.day)
+
     def _clean_expired_events(self):
         # Background cleanup (startup / midnight / time-change / minute tick):
         # the service logs quietly instead of raising a modal from a timer, and
@@ -1159,8 +1879,9 @@ class SystemTrayIcon(QSystemTrayIcon):
         self.event_service.clean_expired(notify=False)
 
     def _refresh_event_manager(self):
-        """Keep an open event-manager window in sync with store mutations that
-        happen elsewhere (calendar context menu, import, expiry cleanup)."""
+        """Keep an open event-manager window in sync with facts that changed
+        elsewhere (store mutations, the midnight day boundary - its rows'
+        expired/spent verdicts were decided against the previous day)."""
         if self.event_manager_window is not None and self.event_manager_window.isVisible():
             self.event_manager_window.refresh_list()
 
@@ -1278,12 +1999,22 @@ class SystemTrayIcon(QSystemTrayIcon):
         # No timer stop/start: the recurring auto-check timer consults this
         # setting on every firing, so the next hourly tick simply obeys it.
 
+    def _toggle_reminder_sound(self, checked: bool):
+        self.settings.setValue(APP_CONFIG.REMINDERS_SOUND_ENABLED_SETTING_KEY, checked)
+        logger.info(f"Reminder sound {'enabled' if checked else 'disabled'}.")
+
     def on_tray_icon_activated(self, reason):
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
             # Toggle the whole calendar. Any open event editor is a child of
             # the calendar (and hideEvent dismisses it), so a tray click must
             # never just close the editor and leave the calendar up.
             if self.calendar_widget.isVisible():
+                if self.calendar_widget.is_covered_by_another_program():
+                    # A popup behind another program reads as closed, and the
+                    # click that follows is the user looking for it: bring it
+                    # back instead of throwing away what it holds (F1a).
+                    self.calendar_widget.bring_to_front()
+                    return
                 self.calendar_widget.hide()
             elif self._tray_click_dismissed_the_popup():
                 # The press half of this very click already dismissed the
@@ -1329,6 +2060,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         if screen is None:
             logger.error("No screen available; showing the calendar without positioning.")
             self.calendar_widget.show()
+            self._yield_reminder_card_to_calendar()
             return
         screen_geo = screen.availableGeometry()
         widget_size = self.calendar_widget.size()
@@ -1342,6 +2074,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         self.calendar_widget.move(int(x), int(y))
         self.calendar_widget.show()
         self.calendar_widget.activateWindow()
+        self._yield_reminder_card_to_calendar()
 
     def _prewarm_calendar(self):
         # Prewarming prepares a HIDDEN window for its first real open; if the

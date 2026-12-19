@@ -7,28 +7,32 @@ application. It displays a month grid of Jalali dates and handles user
 interaction for navigation, date selection, and event management.
 """
 import datetime
+import time
 from dataclasses import dataclass
 from html import escape
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import jdatetime
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QCursor, QFont
-from PySide6.QtWidgets import QBoxLayout, QGridLayout, QHBoxLayout, QLabel, QPushButton, QWidgetAction, QVBoxLayout, QWidget, QMenu
+from PySide6.QtWidgets import (QBoxLayout, QGridLayout,
+                               QHBoxLayout, QLabel, QPushButton, QWidgetAction,
+                               QVBoxLayout, QWidget, QMenu)
 
 from config import APP_CONFIG
 from utils.date_utils import (describe_date_distance, days_in_jalali_month,
                               format_distance_breakdown, format_distance_total,
                               format_jalali_long, persian_month_name,
                               to_persian_digits)
-from utils.event_io import (RECURRENCE_MODES, RECURRENCE_NONE, ask_is_stale,
-                            events_for_date, events_for_key, events_on_date,
-                            keys_matching_date, recurrence_of_key,
-                            recurrences_on_date, target_key_for,
-                            truncate_preview)
+from utils.event_io import (RECURRENCE_MODES, RECURRENCE_NONE, REMINDER_FIELD,
+                            ask_is_stale, events_for_date, events_for_key,
+                            events_on_date, keys_matching_date,
+                            recurrence_of_key, recurrences_on_date,
+                            target_key_for, truncate_preview)
 from utils.logger import setup_logging
 from utils.ui_helpers import (clamp_popup_to_work_area, nav_button_stylesheet,
-                              plain_menu_stylesheet, rgba_string)
+                              plain_menu_stylesheet, rgba_string,
+                              win32_set_topmost)
 from ui.widgets.calendar_day_cell import ClickableLabel
 from ui.widgets.confirm_overlay import ConfirmOverlay
 from ui.widgets.overlay_blocker import OverlayBlocker
@@ -39,6 +43,12 @@ from ui.widgets.menu_widgets import MenuActionWidget
 from .base_window import BaseFramelessWindow
 
 logger = setup_logging(__name__)
+
+
+# The calendar editor's unsaved input survives its popup in memory only, and
+# only for the session: half an hour after the popup took it away, the user has
+# moved on and a card reopening old work would be in the way.
+EVENT_EDITOR_DRAFT_TTL_MS = 30 * 60 * 1000
 
 
 @dataclass
@@ -57,18 +67,34 @@ class PersianCalendarWidget(BaseFramelessWindow):
     # Opened from the tray, this is a flyout rather than a form: with
     # always-on-top switched off, a click outside it dismisses it.
     CLOSE_ON_OUTSIDE_CLICK_WHEN_UNPINNED = True
-    event_added = Signal(object, str, str, bool)  # jdate, text, recurrence, remove_after_finish
-    # key-scoped edit: key, jdate, text, recurrence, remove_after_finish, merge_into
+    # The editor overlay lives inside the popup's own fixed footprint - the
+    # window never re-sizes for it. Its top edge clears the drag strip and
+    # the sides split the leftover evenly; the card floats over the dimmed
+    # grid within this margin band.
+    EDITOR_SIDE_PAD_PX = 20
+    EDITOR_TOP_PAD_PX = APP_CONFIG.DRAGGABLE_AREA_HEIGHT
+    EDITOR_BOTTOM_PAD_PX = 8
+    event_added = Signal(object, str, str, bool, object)  # jdate, text, recurrence, remove_after_finish, reminder
+    # key-scoped edit: key, jdate, text, recurrence, remove_after_finish, merge_into, reminder
     # (merge_into is empty unless the user confirmed folding this edit into the
-    # event already living on the key the edit would land on)
-    event_updated_by_key = Signal(str, object, str, str, bool, str)
+    # event already living on the key the edit would land on; reminder is the
+    # canonical dict or None - the save's reminder always wins)
+    event_updated_by_key = Signal(str, object, str, str, bool, str, object)
     event_removed = Signal(object)
     event_removed_by_key = Signal(str)
+    # The popup is gone: the reminder card it was hiding can come back up.
+    # Emitted from hideEvent, the one path every dismissal (close, outside
+    # click, programmatic hide) funnels through.
+    popup_hidden = Signal()
 
-    def __init__(self, holidays_cache: dict, user_events: dict):
+    def __init__(self, holidays_cache: dict, user_events: dict,
+                 reminder_prefill: Optional[Callable[[], Optional[dict]]] = None):
         super().__init__()
         self.holidays_cache = holidays_cache
         self.user_events = user_events
+        # The editor's add-mode prefill provider, handed to the widget in
+        # _setup_ui; read fresh at each editor open.
+        self._reminder_prefill = reminder_prefill
 
         self.current_date = jdatetime.date.today()
         self.display_date = self.current_date
@@ -84,10 +110,194 @@ class PersianCalendarWidget(BaseFramelessWindow):
 
         self.day_labels: List[List[ClickableLabel]] = []
         self._show_gregorian_mdy = True
+        # Whether this popup currently holds the topmost band for an open
+        # sub-window it claimed itself (always-on-top is off). See
+        # ``_sync_sub_window_topmost``.
+        self._band_applied = False
+        # Set while ``set_always_on_top`` flips the native flags: the child
+        # hide/show reports that produces are not user actions.
+        self._in_setting_change = False
+        # The editor's unsaved input, kept for this session only when the popup
+        # goes away under it (see ``_capture_editor_draft``). The clock is a
+        # seam so the expiry is testable without waiting for it.
+        self._editor_draft: Optional[dict] = None
+        self._draft_clock: Callable[[], float] = time.monotonic
+        self._draft_timer = QTimer(self)
+        self._draft_timer.setSingleShot(True)
+        self._draft_timer.setInterval(EVENT_EDITOR_DRAFT_TTL_MS)
+        self._draft_timer.timeout.connect(self._expire_editor_draft)
 
         self._setup_ui()
         self.update_styles()
         self.fill_calendar_grid()
+
+    def has_open_sub_window(self) -> bool:
+        """The popup's own editing surfaces are unfinished work, not lost focus.
+
+        The event editor and the confirm cards are child widgets and the
+        go-to-date window is this popup's dialog, so none of them can dismiss
+        the calendar on an outside click: that would close the calendar under
+        the user's half-written event or pending answer. The hook ends the
+        protection with the sub-window (``BaseFramelessWindow.changeEvent``).
+        """
+        return (self.event_input_widget.isVisible()
+                or (self.go_to_window is not None
+                    and self.go_to_window.isVisible())
+                or self._active_overlay is not None)
+
+    # --- the band an open sub-window needs (F1a) -----------------------------------
+
+    @property
+    def sub_window_topmost(self) -> bool:
+        """Whether the popup holds the temporary topmost band itself.
+
+        True only while an open sub-window needs the popup to stay above other
+        windows AND the user's setting is off (a pinned popup's band comes from
+        its own window flag)."""
+        return self._band_applied
+
+    def _sync_sub_window_topmost(self) -> None:
+        """Keep the popup above other programs while its sub-window is open.
+
+        An unpinned popup is a flyout: another window covering it reads as
+        "it closed", and the tray click that follows closes it for real -
+        taking the editor's half-written event with it. While one of its own
+        sub-windows is open the popup therefore joins the topmost band for as
+        long as that surface lives, and leaves the band exactly when the last
+        one closes (the user's setting is never touched). Pinned, the popup is
+        already there through its own flag and nothing here runs.
+
+        Called from the sub-windows' own Show/Hide events (one filter, so no
+        open/close path can forget it), from ``showEvent`` (a restored draft
+        opens its editor over a window that is only now visible), and from
+        ``set_always_on_top`` (which hands the band back to Qt's flag).
+        """
+        wanted = self.has_open_sub_window() and not self._always_on_top
+        if self._in_setting_change:
+            return
+        if wanted and not self._band_applied and self.isVisible():
+            self._band_applied = True
+            win32_set_topmost(int(self.winId()), True)
+        elif not wanted and self._band_applied:
+            self._band_applied = False
+            win32_set_topmost(int(self.winId()), False)
+
+    def _watch_sub_windows(self, *widgets) -> None:
+        """Route a sub-window's show/hide through ``_sync_sub_window_topmost``."""
+        for widget in widgets:
+            widget.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.Type.Show, QEvent.Type.Hide):
+            self._sync_sub_window_topmost()
+        return super().eventFilter(obj, event)
+
+    # --- the editor's session draft (F1b) ------------------------------------------
+
+    def _capture_editor_draft(self) -> None:
+        """Keep the editor's unsaved input when the popup goes away under it.
+
+        The popup is a flyout: a tray click, a window covering it or a setting
+        flip closes it and the editor inside it, and losing the typed event
+        there is the user's complaint. Anything typed is kept for this session
+        only (never written to disk) and handed back on the next open. The
+        explicit save and cancel mean "done with this" and clear it instead
+        (``_hide_event_input_widget``), so this runs only where the popup tore
+        the editor down. One slot: the newest unsaved editor wins it."""
+        editor = self.event_input_widget
+        if not editor.isVisible() or self.editing_date is None:
+            return
+        state = editor.editor_state()
+        if not str(state.get("text", "")).strip():
+            # An empty editor holds nothing to lose, and reopening it would
+            # greet the user with a blank card they never asked for.
+            return
+        self._editor_draft = {
+            "date": self.editing_date,
+            "key": self._editing_event_key,
+            "state": state,
+            "saved_at": self._draft_clock(),
+        }
+        self._draft_timer.start()
+
+    def _restore_editor_draft(self) -> None:
+        """Reopen the editor on the draft the last open's popup took away.
+
+        Runs from ``showEvent``: the draft is the whole point of the next open,
+        so it is restored before the user can start anything else. The editor
+        loads through its normal open flow, so every gate - the past-date
+        verdict for a day that went by overnight, the late-reminder block, the
+        modes the date has since spent - re-derives exactly as for a hand-made
+        pick. A draft is consumed here: what happens next is the editor's own
+        state, and a fresh capture (or a save/cancel) owns the slot again."""
+        draft, self._editor_draft = self._editor_draft, None
+        self._draft_timer.stop()
+        if draft is None:
+            return
+        age_ms = (self._draft_clock() - draft["saved_at"]) * 1000.0
+        if age_ms >= EVENT_EDITOR_DRAFT_TTL_MS:
+            self._draft_timer.stop()
+            return
+        if self.event_input_widget.isVisible():
+            # Something newer is already open (the host opened an editor over
+            # its own show): the draft must never replace live work.
+            self._editor_draft = draft
+            return
+        date, key = draft["date"], draft["key"]
+        if key is not None:
+            entry = self.user_events.get(key)
+            if not isinstance(entry, dict):
+                # The event the draft was editing is gone; an edit with no
+                # subject would save onto a key nobody owns.
+                self._draft_timer.stop()
+                return
+            self._show_event_input_for_specific(date, key, entry)
+        else:
+            self._show_event_input_widget(date)
+        if not self.event_input_widget.isVisible():
+            # The add gate refused (the date now holds every recurrence): the
+            # draft has nowhere to land, and keeping it would resurrect it on
+            # some later open.
+            self._draft_timer.stop()
+            return
+        self.event_input_widget.apply_editor_state(draft["state"])
+        self.editing_date = date
+        self._editing_event_key = key
+        self._fit_event_editor()
+        # The point of the restore is to keep typing where the user stopped.
+        self.event_input_widget.text_edit.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _expire_editor_draft(self) -> None:
+        """The session draft's half hour is up: drop it and say nothing."""
+        if self._editor_draft is None:
+            return
+        self._editor_draft = None
+
+    def _clear_editor_draft(self) -> None:
+        """A finished edit (save or the user's cancel) leaves nothing behind."""
+        self._editor_draft = None
+        self._draft_timer.stop()
+
+    def set_always_on_top(self, enabled: bool) -> None:
+        # The flag change hides and re-shows the native window, and Qt reports
+        # every child as hidden/shown with it: those reports are not the user
+        # opening or closing a surface, so they must not move the band.
+        self._in_setting_change = True
+        try:
+            super().set_always_on_top(enabled)
+        finally:
+            self._in_setting_change = False
+        # Qt's own flag now owns the band: forget the temporary claim without
+        # taking away what the user just asked for, then re-derive it.
+        self._band_applied = False
+        self._sync_sub_window_topmost()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # A draft restored on open shows its editor right after this window, and
+        # a popup that was hidden while it held the band comes back without it.
+        self._sync_sub_window_topmost()
+        self._restore_editor_draft()
 
     def hideEvent(self, event):
         """Override hideEvent to also close the 'Go To Date' window and its overlay,
@@ -95,6 +305,10 @@ class PersianCalendarWidget(BaseFramelessWindow):
         Any open event editor and the custom tooltip are dismissed as well:
         both outlive their parent window otherwise (the tooltip is a separate
         top-level window and would keep floating over other applications)."""
+        # First, while the editor is still up: whatever tore this popup down
+        # (a tray click, a covered window, the setting flip) must not take the
+        # user's half-written event with it.
+        self._capture_editor_draft()
         if self.go_to_window and self.go_to_window.isVisible():
             self.go_to_window.close()
         if self.event_input_widget.isVisible():
@@ -108,8 +322,13 @@ class PersianCalendarWidget(BaseFramelessWindow):
         # the user was no longer looking at.
         self._dismiss_active_overlay()
         self.overlay_blocker.hide()
+        # A hidden popup must not keep the temporary band its sub-window had.
+        self._sync_sub_window_topmost()
         self._cancel_day_tooltips()
         super().hideEvent(event)
+        # Last: every teardown above has settled, so a listener that raises
+        # another window cannot race a half-hidden popup.
+        self.popup_hidden.emit()
 
     def _dismiss_active_overlay(self):
         """Hide whichever confirm overlay is up and forget any pending action.
@@ -201,7 +420,8 @@ class PersianCalendarWidget(BaseFramelessWindow):
         # key, jdate, target_key, text, recurrence, remove_after_finish,
         # source_text - the entry text the ask previewed, so the answer can be
         # re-validated against the store when it finally arrives
-        self._pending_merge: Optional[Tuple[str, jdatetime.date, str, str, str, bool, str]] = None
+        self._pending_merge: Optional[Tuple[str, jdatetime.date, str, str, str, bool,
+                                            str, Optional[dict]]] = None
         # The read-only notice surface, re-worded per use with apply_notice: the
         # distance readout and the report of a dropped confirmation share it,
         # because both are things the user can only acknowledge and only one can
@@ -225,10 +445,22 @@ class PersianCalendarWidget(BaseFramelessWindow):
         self._merge_overlay.chosen.connect(self._on_merge_choice)
         self._merge_overlay.hide()
 
-        self.event_input_widget = EventInputWidget(self)
+        # Every surface that keeps the popup open reports its own show/hide, so
+        # the temporary topmost band (F1a) is derived from the real state
+        # instead of from each open/close path remembering to ask.
+        self._watch_sub_windows(self._notice_overlay, self._remove_overlay,
+                                self._merge_overlay)
+
+        self.event_input_widget = EventInputWidget(self, reminder_prefill=self._reminder_prefill)
         self.event_input_widget.saved.connect(self._handle_event_saved)
         self.event_input_widget.canceled.connect(self._handle_event_canceled)
+        # Every reminder-block shape change re-fits the overlay inside the
+        # popup's fixed footprint - the toggle's own feedback is the card
+        # growing (and shrinking back) over the dimmed grid.
+        self.event_input_widget.reminder_shape_changed.connect(
+            self._fit_event_editor)
         self.event_input_widget.hide()
+        self._watch_sub_windows(self.event_input_widget)
 
     def _create_header(self) -> QHBoxLayout:
         self.left_arrow_btn = QPushButton("❮")
@@ -514,10 +746,20 @@ class PersianCalendarWidget(BaseFramelessWindow):
         self.selected_date = self.current_date
         self.fill_calendar_grid()
 
-    def go_to_date(self, year, month):
+    def go_to_date(self, year, month, day=None):
+        """Navigate to a month; an explicit day also becomes the selection.
+
+        The go-to-date menu navigates only - the selection stays the user's
+        own click state - while the reminder jump names the day it wants
+        shown, and the calendar opens with that day selected, the same
+        render a click would leave."""
         try:
-            day = min(self.display_date.day, days_in_jalali_month(year, month))
-            self.display_date = jdatetime.date(year, month, day)
+            length = days_in_jalali_month(year, month)
+            picked = min(self.display_date.day, length) if day is None \
+                else min(day, length)
+            self.display_date = jdatetime.date(year, month, picked)
+            if day is not None:
+                self.selected_date = self.display_date
             self.fill_calendar_grid()
         except (ValueError, TypeError):
             pass
@@ -582,6 +824,7 @@ class PersianCalendarWidget(BaseFramelessWindow):
             self.overlay_blocker.raise_()
             window = GoToDateWindow(self)
             self.go_to_window = window
+            self._watch_sub_windows(window)
             # Delete on close so the destroyed signal always tears the overlay down,
             # no matter which close path (cancel, confirm, calendar hidden) is taken.
             window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -614,6 +857,35 @@ class PersianCalendarWidget(BaseFramelessWindow):
             return
         self.overlay_blocker.hide()
         self.normalize_day_hover()
+        # The dialog's protection ends with it: an outside click while it was
+        # up left the popup inactive, and the next click-away must land.
+        self._restore_popup_activation()
+
+    def _fit_event_editor(self):
+        """Size the editor overlay inside the popup's own fixed footprint.
+
+        The window never changes size: the card floats over the dimmed
+        grid and takes the editor's size hint, capped to the band below
+        the drag strip. Inside the card the text box is the flexing row -
+        the reminder block growing with «یادآوری» takes its room from the
+        text box, down to its two-line floor. The card anchors below the
+        drag strip and the leftover band sits under it: a centered float
+        once re-centered the card on every reminder toggle, dragging the
+        «یادآوری» row ~34px out from under the cursor mid-click. Idempotent
+        by construction - a re-fit to the same hint lands on the same
+        geometry, which is what keeps toggle on/off cycles drift-free."""
+        if not self.isVisible():
+            # The popup is closed (or still off-screen prewarming): a fit
+            # now would size an overlay nobody is looking at, and the
+            # next open fits from its own content anyway.
+            return
+        editor = self.event_input_widget
+        width = self.width() - 2 * self.EDITOR_SIDE_PAD_PX
+        band = (self.height() - self.EDITOR_TOP_PAD_PX
+                - self.EDITOR_BOTTOM_PAD_PX)
+        height = min(editor.fitted_height(width), band)
+        x = (self.width() - width) // 2
+        editor.setGeometry(x, self.EDITOR_TOP_PAD_PX, width, int(height))
 
     def _show_event_input_for_specific(self, jdate: jdatetime.date, key: str, entry: dict):
         if not jdate or self.event_input_widget.isVisible():
@@ -627,15 +899,13 @@ class PersianCalendarWidget(BaseFramelessWindow):
         # Editing may change the recurrence, so nothing is greyed out here; the
         # widget is shared with the add path and would keep its disabled rows.
         self.event_input_widget.set_disabled_recurrences(())
-        self.event_input_widget.set_data(existing_text, recurrence, remove_after_finish)
+        self.event_input_widget.set_data(existing_text, recurrence, remove_after_finish,
+                                         reminder=entry.get(REMINDER_FIELD),
+                                         anchor=jdate)
         self.overlay_blocker.resize(self.size())
         self.overlay_blocker.show()
         self.overlay_blocker.raise_()
-        width = self.width() - 40
-        height = 245
-        x = (self.width() - width) // 2
-        y = (self.height() - height) // 2 + 15
-        self.event_input_widget.setGeometry(x, y, width, height)
+        self._fit_event_editor()
         self.event_input_widget.show()
         self.event_input_widget.raise_()
 
@@ -659,21 +929,20 @@ class PersianCalendarWidget(BaseFramelessWindow):
         self.editing_date = jdate
         self._editing_event_key = None
         self.event_input_widget.set_disabled_recurrences(taken)
-        self.event_input_widget.set_data("", RECURRENCE_NONE, False)
+        # Add mode: the editor asks for the last saved reminder itself, so the
+        # next reminder starts where the last one ended. The hint measures the
+        # day being added to (the picker row is hidden in this flow).
+        self.event_input_widget.set_data("", RECURRENCE_NONE, False,
+                                         prefill_last_reminder=True, anchor=jdate)
         self.overlay_blocker.resize(self.size())
         self.overlay_blocker.show()
         self.overlay_blocker.raise_()
-        width = self.width() - 40
-        # 245px = the panel height the text box is sized for (230px) plus the
-        # ~15px تکرار row.
-        height = 245
-        x = (self.width() - width) // 2
-        y = (self.height() - height) // 2 + 15
-        self.event_input_widget.setGeometry(x, y, width, height)
+        self._fit_event_editor()
         self.event_input_widget.show()
         self.event_input_widget.raise_()
 
-    def _handle_event_saved(self, text: str, recurrence: str, remove_after_finish: bool):
+    def _handle_event_saved(self, text: str, recurrence: str, remove_after_finish: bool,
+                            reminder: Optional[dict]):
         # Save is disabled while the text is empty, so an empty text here is impossible;
         # event deletion goes through the context menu (_remove_event) instead.
         jdate, key = self.editing_date, self._editing_event_key
@@ -689,12 +958,13 @@ class PersianCalendarWidget(BaseFramelessWindow):
         if collision:
             self._pending_merge = (key, jdate, target_key, text, recurrence,
                                    remove_after_finish,
-                                   str(self.user_events.get(key, {}).get("text", "")))
+                                   str(self.user_events.get(key, {}).get("text", "")),
+                                   reminder)
         elif key is not None:
             self.event_updated_by_key.emit(key, jdate, text, recurrence,
-                                           remove_after_finish, "")
+                                           remove_after_finish, "", reminder)
         else:
-            self.event_added.emit(jdate, text, recurrence, remove_after_finish)
+            self.event_added.emit(jdate, text, recurrence, remove_after_finish, reminder)
         # Teardown first: hiding the editor takes the blocker down with it, so the
         # merge overlay has to be presented after, not before.
         self._hide_event_input_widget()
@@ -744,9 +1014,14 @@ class PersianCalendarWidget(BaseFramelessWindow):
         pending, self._pending_merge = self._pending_merge, None
         self._dismiss_active_overlay()
         self.normalize_day_hover()
+        # The card's protection ends with its answer: the next click-away must
+        # land even if the outside click that did not dismiss us happened while
+        # the card was up.
+        self._restore_popup_activation()
         if pending is None or text != self._merge_overlay.confirm_button.text():
             return
-        key, jdate, target_key, merged_text, recurrence, remove_after_finish, source_text = pending
+        (key, jdate, target_key, merged_text, recurrence, remove_after_finish,
+         source_text, reminder) = pending
         # The ask bound consent to the KEY, not to the entry the user saw: while
         # the overlay was up the shared store could change under it. The merge
         # folds into the target's CURRENT text, but the source is replaced by the
@@ -760,7 +1035,7 @@ class PersianCalendarWidget(BaseFramelessWindow):
                                  "رویداد از زمان پرسش تغییر کرده است؛ ادغام اعمال نشد.")
             return
         self.event_updated_by_key.emit(key, jdate, merged_text, recurrence,
-                                       remove_after_finish, target_key)
+                                       remove_after_finish, target_key, reminder)
 
     def _handle_event_canceled(self):
         self._hide_event_input_widget()
@@ -768,6 +1043,7 @@ class PersianCalendarWidget(BaseFramelessWindow):
     def _hide_event_input_widget(self):
         self.editing_date = None
         self._editing_event_key = None
+        self._clear_editor_draft()
         self.event_input_widget.hide()
         self.overlay_blocker.hide()
         # Both the tooltip (top-level window) and a stale hover flag would
@@ -775,6 +1051,9 @@ class PersianCalendarWidget(BaseFramelessWindow):
         # the latter leaves a cell lit as if the cursor were still on it.
         self._cancel_day_tooltips()
         self.normalize_day_hover()
+        # The editor's protection ends here: an outside click while it was up
+        # left the popup inactive, and the next click-away must land.
+        self._restore_popup_activation()
 
     def _ask_to_remove(self, *, jdate: Optional[jdatetime.date] = None,
                        key: Optional[str] = None):
@@ -831,6 +1110,8 @@ class PersianCalendarWidget(BaseFramelessWindow):
         subjects, self._pending_remove_subjects = self._pending_remove_subjects, {}
         self._dismiss_active_overlay()
         self.normalize_day_hover()
+        # The card's protection ends with its answer (see _on_merge_choice).
+        self._restore_popup_activation()
         if text != self._remove_overlay.confirm_button.text():
             return
         live_subjects = self._remove_subject(target, target_key)
@@ -874,6 +1155,8 @@ class PersianCalendarWidget(BaseFramelessWindow):
         """
         self._dismiss_active_overlay()
         self.normalize_day_hover()
+        # The notice's protection ends with it (see _on_merge_choice).
+        self._restore_popup_activation()
 
     def _remove_event_by_key(self, key: str):
         """Ask to delete the single event under ``key`` (a per-event day row)."""

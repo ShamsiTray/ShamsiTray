@@ -1,6 +1,7 @@
 """Clock/rollover tests: midnight scheduling, day rollover, time-change filter."""
 import datetime
 
+import pytest
 from PySide6.QtCore import QTimer
 
 import jdatetime
@@ -155,3 +156,90 @@ def test_single_time_change_is_not_lost_to_the_debounce(tray, monkeypatch, qtbot
 def test_time_change_filter_feeds_the_coalescer(tray):
     """The installed filter must feed the coalescer, never the work directly."""
     assert tray.event_filter.on_time_change_callback == tray._on_system_time_change
+
+
+# --- the minute tick on the wall clock -------------------------------------------
+#
+# A fixed 60 000 ms interval counts from launch, so a reminder due at HH:MM
+# could be evaluated up to a minute late. The tick is a single shot re-armed
+# from the clock after every fire: it lands just past the boundary and no
+# drift can accumulate.
+
+MINUTE_TICK_BUFFER_MS = 250
+
+
+def _freeze_clock(tray, monkeypatch, now):
+    """Freeze the controller's one clock seam on a mutable holder."""
+    holder = {"now": now}
+    monkeypatch.setattr(tray, "_reminder_now", lambda: holder["now"])
+    return holder
+
+
+@pytest.mark.parametrize("offset_s", [0, 29, 59])
+def test_the_minute_tick_is_armed_to_the_next_wall_clock_minute(
+        tray, monkeypatch, offset_s):
+    """For a launch at :00, :29 and :59 past the minute, the armed delay is
+    the real gap to the boundary - so the evaluate lands within a second of
+    HH:MM:00 whatever the launch offset was."""
+    _freeze_clock(tray, monkeypatch,
+                  datetime.datetime(2025, 10, 10, 9, 41, offset_s))
+    tray.schedule_next_minute_tick()
+    to_boundary = (60 - offset_s) * 1000
+    assert tray.minute_timer.isSingleShot()
+    assert abs(tray.minute_timer.remainingTime()
+               - (to_boundary + MINUTE_TICK_BUFFER_MS)) <= 100
+    # The lateness the old launch-anchored interval allowed, gone.
+    assert tray.minute_timer.remainingTime() - to_boundary <= 1000
+
+
+def test_the_tick_rearms_to_the_next_boundary_after_a_time_jump(
+        tray, monkeypatch):
+    """No fixed interval: every arm reads the clock, so a jump back or forward
+    lands on the boundary that follows the new time."""
+    holder = _freeze_clock(tray, monkeypatch,
+                           datetime.datetime(2025, 10, 10, 10, 0, 0))
+    tray.schedule_next_minute_tick()
+    assert abs(tray.minute_timer.remainingTime() - 60250) <= 100
+    tray.minute_timer.timeout.emit()  # the tick re-arms itself
+    assert abs(tray.minute_timer.remainingTime() - 60250) <= 100
+    holder["now"] = datetime.datetime(2025, 10, 10, 9, 30, 0)  # jumped back
+    tray.schedule_next_minute_tick()
+    assert abs(tray.minute_timer.remainingTime() - 60250) <= 100
+    holder["now"] = datetime.datetime(2025, 10, 10, 12, 34, 56, 500000)
+    tray.schedule_next_minute_tick()
+    assert abs(tray.minute_timer.remainingTime() - 3750) <= 100
+
+
+def test_a_system_time_change_realigns_the_minute_tick(tray, monkeypatch):
+    """A manual or DST clock change moves the boundary the tick is aimed at."""
+    holder = _freeze_clock(tray, monkeypatch,
+                           datetime.datetime(2025, 10, 10, 9, 0, 0))
+    tray.schedule_next_minute_tick()
+    holder["now"] = datetime.datetime(2025, 10, 10, 9, 0, 40, 250000)
+    tray._handle_system_time_change()
+    assert abs(tray.minute_timer.remainingTime() - 20000) <= 100
+
+
+def test_the_midnight_handler_realigns_the_minute_tick(tray, monkeypatch):
+    """The midnight handler fires 500 ms past the boundary - after the minute
+    tick of that same minute - and must leave the next tick on the boundary."""
+    holder = _freeze_clock(tray, monkeypatch,
+                           datetime.datetime(2025, 10, 11, 0, 0, 0, 500000))
+    tray.schedule_next_minute_tick()
+    holder["now"] = datetime.datetime(2025, 10, 11, 0, 0, 0, 600000)
+    tray._on_midnight_timer_triggered()
+    assert abs(tray.minute_timer.remainingTime() - 59650) <= 100
+
+
+def test_one_tick_evaluates_the_reminders_once_and_arms_a_full_minute(
+        tray, monkeypatch):
+    """The re-arm must not let a second tick land inside the same minute, and
+    one tick is one evaluate."""
+    _freeze_clock(tray, monkeypatch,
+                  datetime.datetime(2025, 10, 10, 10, 0, 0))
+    tray.schedule_next_minute_tick()
+    calls = []
+    monkeypatch.setattr(tray, "_evaluate_reminders", lambda: calls.append(1))
+    tray.minute_timer.timeout.emit()
+    assert calls == [1]
+    assert tray.minute_timer.remainingTime() >= 59000

@@ -8,11 +8,14 @@ cares about:
 
 - system time changes (WM_TIMECHANGE) - Qt's timers may not fire correctly if
   the system clock is adjusted manually or by a time synchronization service;
+- resume from sleep (WM_POWERBROADCAST) - a suspended machine swallows the
+  armed minute tick, so the resume is what puts it back on the wall clock;
 - system setting changes (WM_SETTINGCHANGE), filtered to the Windows light/dark
   mode broadcast ("ImmersiveColorSet") so the app can FOLLOW the system theme
   while the user has not picked one of their own.
 
-This implementation is specific to Windows (WM_TIMECHANGE / WM_SETTINGCHANGE).
+This implementation is specific to Windows (WM_TIMECHANGE / WM_POWERBROADCAST /
+WM_SETTINGCHANGE).
 """
 import ctypes.wintypes
 
@@ -92,6 +95,9 @@ class TimeChangeEventFilter(QAbstractNativeEventFilter):
                 msg = ctypes.cast(int(message), ctypes.POINTER(ctypes.wintypes.MSG)).contents
                 WM_TIMECHANGE = 0x001E
                 WM_SETTINGCHANGE = 0x001A
+                WM_POWERBROADCAST = 0x0218
+                PBT_APMRESUMESUSPEND = 0x0007
+                PBT_APMRESUMEAUTOMATIC = 0x0012
                 if msg.message == WM_TIMECHANGE:
                     # DEBUG, not INFO: Windows broadcasts this message to every
                     # top-level window and the time service can emit a burst of
@@ -101,6 +107,16 @@ class TimeChangeEventFilter(QAbstractNativeEventFilter):
                     logger.debug("WM_TIMECHANGE received.")
                     if callable(self.on_time_change_callback):
                         self.on_time_change_callback()
+                elif msg.message == WM_POWERBROADCAST:
+                    # A sleep can swallow the armed minute tick: the timer fires
+                    # late and a reminder that came due meanwhile waits for it.
+                    # A resume is the honest moment to re-aim the tick, so it
+                    # rides the same coalesced refresh a clock change does.
+                    if msg.wParam in (PBT_APMRESUMEAUTOMATIC,
+                                      PBT_APMRESUMESUSPEND):
+                        logger.debug("WM_POWERBROADCAST (resume) received.")
+                        if callable(self.on_time_change_callback):
+                            self.on_time_change_callback()
                 elif msg.message == WM_SETTINGCHANGE:
                     section = self._setting_change_section(msg.lParam)
                     # Only the theme broadcast matters; every other section

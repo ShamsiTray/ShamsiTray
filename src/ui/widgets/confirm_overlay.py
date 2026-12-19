@@ -38,7 +38,7 @@ class ConfirmOverlay(ConfirmCard, QWidget):
     chosen = Signal(str)
 
     def __init__(self, parent, title: str, *, detail: str = "",
-                 confirm_text: str = "تایید", cancel_text: str = "انصراف",
+                 confirm_text: str = "تأیید", cancel_text: str = "انصراف",
                  danger: bool = True, width: int = 265,
                  glyph: str = None, notice: bool = False):
         """Build a fixed-shape overlay card.

@@ -14,7 +14,8 @@ from PySide6.QtGui import QColor, QFontMetrics, QMouseEvent, QPainter, QPainterP
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu, QWidget
 
 from config import APP_CONFIG
-from utils.ui_helpers import (copied_pill_ground, legible_on,
+from utils.ui_helpers import (PLAIN_MENU_ITEM_PADDING_H, PLAIN_MENU_ITEM_PADDING_V,
+                              copied_pill_ground, legible_on,
                               nudge_popup_inside_work_area)
 
 from .tooltip import TONE_MIN_CONTRAST
@@ -42,7 +43,8 @@ SUBMENU_ARROW_SIZE = 12
 
 
 def paint_device_snapped_hairline(painter: QPainter, rect: QRect, color: QColor,
-                                  dpr: float, horizontal: bool = True) -> None:
+                                  dpr: float, horizontal: bool = True,
+                                  rows: Optional[int] = None) -> None:
     """Draw one divider line the way a native 1px separator renders on a
     well-aligned position: ``ceil(dpr)`` full device rows (or columns), snapped
     to the device-pixel grid.
@@ -61,8 +63,16 @@ def paint_device_snapped_hairline(painter: QPainter, rect: QRect, color: QColor,
 
     Shared by ``TrayMenu`` and ``CenteredTextMenu`` so the tray menu and the
     calendar's day menu (and its submenu) render their dividers the same way.
+
+    ``rows`` decouples the ink's thickness from the grid the line snaps to:
+    ``dpr`` must stay the REAL device ratio (it is what positions the line on
+    that grid), while ``rows`` picks the width in device pixels. The default
+    keeps the native separator's ``ceil(dpr)`` weight; a caller wanting a true
+    hairline passes 1 - a one-device-column line, still snapped, still identical
+    on every position.
     """
-    rows = max(1, math.ceil(dpr - 1e-6))
+    if rows is None:
+        rows = max(1, math.ceil(dpr - 1e-6))
 
     if horizontal:
         x0 = round(rect.left() * dpr) / dpr
@@ -192,6 +202,60 @@ class TrayMenu(QMenu):
                                       self.devicePixelRatioF() or 1.0, horizontal)
 
 
+class PaintedSeparatorMenu(QMenu):
+    """QMenu that paints its own separator lines on the device-pixel grid.
+
+    For plain-action menus (the reminder card's «بعداً» menu): the rows are
+    stock QMenu actions, and the separators between them are painted here
+    instead of by QSS so each line lands on the device-pixel grid at the
+    tray and day menus' divider thickness - native QMenu::separator lines sit
+    at fractional device positions, so at Windows scale factors like 125% the
+    ink splits across one or two physical rows and dividers can look thinner
+    than others (see ``paint_device_snapped_hairline``, which TrayMenu and
+    CenteredTextMenu share so every menu divider in the app is one recipe).
+
+    The stylesheet keeps each separator row's height for spacing but draws
+    nothing itself - the menu paints the line over the row's full geometry.
+    Its item text is transparent in that stylesheet (QSS cannot center
+    ``QMenu::item`` captions), so this painter also draws every caption
+    horizontally centered in the row's content rect - the padding constants
+    are shared with the stylesheet, so box and glyphs cannot drift.
+    """
+
+    def paintEvent(self, event):
+        super().paintEvent(event)  # QSS paints frame, boxes, hover, blank rows
+        painter = QPainter(self)
+        painter.setFont(self.font())  # the QSS-applied menu font
+        palette = APP_CONFIG.get_current_palette()
+        color = QColor(palette["TEXT_COLOR"])
+        disabled = QColor(palette["GREY_COLOR"])
+        align = Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter
+        dpr = self.devicePixelRatioF() or 1.0
+        for action in self.actions():
+            rect = self.actionGeometry(action)
+            if action.isSeparator():
+                if rect.isValid() and rect.height() > 0:
+                    paint_device_snapped_hairline(
+                        painter, rect,
+                        QColor(palette['MENU_BORDER_COLOR']), dpr)
+                continue
+            text = action.text()
+            if not text:
+                # A custom row paints itself (the sharing contract with
+                # CenteredTextMenu: a widget row's geometry is never quoted).
+                continue
+            content = rect.adjusted(PLAIN_MENU_ITEM_PADDING_H,
+                                    PLAIN_MENU_ITEM_PADDING_V,
+                                    -PLAIN_MENU_ITEM_PADDING_H,
+                                    -PLAIN_MENU_ITEM_PADDING_V)
+            painter.save()
+            if QFontMetrics(painter.font()).horizontalAdvance(text) > content.width():
+                painter.setClipRect(content)
+            painter.setPen(color if action.isEnabled() else disabled)
+            painter.drawText(content, align, text)
+            painter.restore()
+
+
 def centered_menu_stylesheet(palette: dict) -> str:
     """The shared day-cell menu stylesheet (parent menu AND submenus, so a
     submenu never falls back to the stock Qt popup look).
@@ -269,6 +333,31 @@ def paint_copied_row_ground(painter: QPainter, row: QRect,
                              TONE_MIN_CONTRAST["success"]))
 
 
+def copied_row_parts(text: str, row: QRect,
+                     metrics: QFontMetrics) -> tuple[str, str, QRectF, QRectF]:
+    """The copied row's caption split into its mark and its words, placed.
+
+    The words own the row's center; the mark sits to their left without
+    shifting them. Independent draws also keep bidi from moving the mark.
+
+    Answers ``(mark, words, words_rect, mark_rect)``: two full-row-height
+    bands with their horizontal placement already final (``mark`` is empty and
+    ``mark_rect`` invalid when the text carries no leading mark).
+    """
+    head, separator, rest = text.partition(" ")
+    mark, words = (head, rest) if separator else ("", text)
+    words_advance = metrics.horizontalAdvance(words)
+    words_left = QRectF(row).center().x() - words_advance / 2.0
+    words_rect = QRectF(words_left, row.top(), words_advance, row.height())
+    if not mark:
+        return mark, words, words_rect, QRectF()
+    gap = metrics.horizontalAdvance(" ")
+    mark_advance = metrics.horizontalAdvance(mark)
+    mark_rect = QRectF(words_left - gap - mark_advance, row.top(),
+                       mark_advance, row.height())
+    return mark, words, words_rect, mark_rect
+
+
 def attach_centered_submenu(parent_menu: QMenu, submenu: QMenu, title: str) -> QMenu:
     """Attach a ``CenteredTextMenu`` popup under a day menu with the shared
     chrome: take the centered stylesheet (so a submenu never falls back to the
@@ -329,6 +418,7 @@ class CenteredTextMenu(QMenu):
         palette = APP_CONFIG.get_current_palette()
         rtl = self.layoutDirection() == Qt.LayoutDirection.RightToLeft
         align = Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter
+        align_left = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         metrics = QFontMetrics(painter.font())
         for action in self.actions():
             if action.isSeparator():
@@ -377,23 +467,34 @@ class CenteredTextMenu(QMenu):
             # Every caption homes on ONE anchor - its row's content-rect
             # centre - so the whole column reads as one evenly centered set;
             # arrow clearance needs no per-row ink inset (the constants' note
-            # carries that rationale).
-            advance = metrics.horizontalAdvance(text)
+            # carries that rationale). The copied row is the exception: its
+            # pill spans the WHOLE row and it keeps no arrow, so its anchor is
+            # the row itself. Its caption is painted as words + mark so bidi
+            # cannot move the mark to the other side.
+            anchor = geo if copy_done else content
+            mark, words, words_rect, mark_rect = (
+                copied_row_parts(text, anchor, metrics) if copy_done
+                else ("", "", QRectF(), QRectF()))
             painter.save()
-            if copy_done:
-                # The copied caption carries a leading neutral ✓: under the
-                # menu's RTL bidi base its side is undecided and the glyph
-                # lands far right. The row pins its paint direction LTR so the
-                # checkmark stays left on every locale - the floating flash's
-                # <span dir="ltr"> answers the same push.
-                painter.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
-            if advance > content.width():
-                # Overhang safety net (only injected geometry produces a row
-                # narrower than its caption): the glyphs are centered and
-                # clipped to the content rect, reaching neither gutter.
-                painter.setClipRect(content)
             painter.setPen(color)
-            painter.drawText(content, align, text)
+            if copy_done:
+                painter.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
+                painted = (words_rect.united(mark_rect) if mark_rect.isValid()
+                           else words_rect)
+                if not anchor.contains(painted.toAlignedRect()):
+                    # Overhang safety net (only injected geometry produces a
+                    # row narrower than its caption): the glyphs stay clipped
+                    # to the row, reaching neither gutter.
+                    painter.setClipRect(anchor)
+                # Both bands are exactly their advance width; each has an
+                # explicit position independent of the other segment.
+                painter.drawText(words_rect, align_left, words)
+                if mark_rect.isValid():
+                    painter.drawText(mark_rect, align_left, mark)
+            else:
+                if metrics.horizontalAdvance(text) > anchor.width():
+                    painter.setClipRect(anchor)
+                painter.drawText(anchor, align, text)
             painter.restore()
 
     def _paint_submenu_arrow(self, painter: QPainter, row: QRect, rtl: bool,

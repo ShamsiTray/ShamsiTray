@@ -207,3 +207,41 @@ def test_settingchange_without_callback_is_safe():
     filt = TimeChangeEventFilter(None)  # no second callback wired
     msg, section_buf, addr = _setting_msg(WM_SETTINGCHANGE, "ImmersiveColorSet")
     assert filt.nativeEventFilter("windows_generic_MSG", addr) == (False, 0)
+
+
+# --- WM_POWERBROADCAST / resume ----------------------------------------------------
+#
+# A sleep can swallow the minute tick that was armed before it: the timer fires
+# late, and a reminder that came due meanwhile waits for it. The resume broadcast
+# is what puts the tick back on the wall clock, so it rides the same coalesced
+# refresh a clock change does.
+
+WM_POWERBROADCAST = 0x0218
+PBT_APMRESUMESUSPEND = 0x0007
+PBT_APMRESUMEAUTOMATIC = 0x0012
+PBT_APMSUSPEND = 0x0004
+
+
+def _power_msg(wparam: int):
+    msg = ctypes.wintypes.MSG()
+    msg.message = WM_POWERBROADCAST
+    msg.wParam = wparam
+    return msg, ctypes.addressof(msg)
+
+
+@pytest.mark.parametrize("wparam", [PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND])
+def test_a_resume_broadcast_fires_the_time_refresh(wparam):
+    seen = []
+    filt = TimeChangeEventFilter(lambda: seen.append(1))
+    msg, addr = _power_msg(wparam)
+    assert filt.nativeEventFilter("windows_generic_MSG", addr) == (False, 0)
+    assert seen == [1]
+
+
+def test_a_suspend_broadcast_does_not_fire_the_time_refresh():
+    """Only the resume half matters: suspending is not a reason to reschedule."""
+    seen = []
+    filt = TimeChangeEventFilter(lambda: seen.append(1))
+    msg, addr = _power_msg(PBT_APMSUSPEND)
+    filt.nativeEventFilter("windows_generic_MSG", addr)
+    assert seen == []

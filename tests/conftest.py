@@ -83,6 +83,49 @@ def redirect_boot_failure_log(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def silent_reminder_pings(monkeypatch):
+    """Keep the reminder card's ping off the host audio in tests.
+
+    A test that surfaces a due reminder drives a real reconcile round, and
+    the round's ping goes through winsound - the developer would hear the
+    Windows notification sound once per reminder boot across the suite.
+    Tests exercise the ping directly with a swapped seam, so the binding is
+    dropped outright the way the stray network checks are.
+    """
+    import core.app_controller as controller
+
+    monkeypatch.setattr(controller, "play_reminder_sound", lambda: None)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def load_app_fonts():
+    """Load the bundled fonts once, before any test measures.
+
+    ``Vazirmatn`` is not installed on this machine, so a bare
+    ``QFont(APP_CONFIG.FONT_FAMILY)`` measures through a fallback whose
+    resolution follows the application font database's contents -
+    ``test_config``'s Font Awesome glyph check (an ``addApplicationFont``
+    call) shifts every later Persian-text measurement, and which world a
+    test landed in depended on where the load fell in the session. Loading
+    the real faces first pins every measurement to the fonts the app
+    itself ships and runs with, and a later ``addApplicationFont`` cannot
+    move a family that is already present.
+
+    The fixture does not request ``qapp``: pytest-qt's is session-scoped,
+    but ``test_menu_widgets`` shadows it with a module-scoped override, and
+    a session-scoped fixture cannot reach a narrower scope. ``load_fonts``
+    only needs a live QApplication, so the session seeds one on demand the
+    same way every app fixture here does - a later ``qapp`` finds it and
+    reuses it."""
+    from PySide6.QtWidgets import QApplication
+
+    from utils.asset_loader import load_fonts
+
+    QApplication.instance() or QApplication([])
+    load_fonts()
+
+
+@pytest.fixture(autouse=True)
 def redirect_shared_log_handlers(tmp_path, monkeypatch):
     """The suite's own log writes land in a per-test file, never the real one.
 
@@ -227,7 +270,8 @@ def dispose_tray_controllers(monkeypatch):
             app.removeNativeEventFilter(icon.event_filter)
             icon.deleteLater()
             for name in ("calendar_widget", "converter_window", "distance_window",
-                         "event_manager_window", "holiday_viewer_window"):
+                         "event_manager_window", "holiday_viewer_window",
+                         "reminder_card"):
                 window = getattr(icon, name, None)
                 if window is not None:
                     window.deleteLater()

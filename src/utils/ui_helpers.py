@@ -258,6 +258,183 @@ def _win32_release_capture() -> None:
     ctypes.windll.user32.ReleaseCapture()
 
 
+# Win32's "top of the topmost band". A plain Python -1 crosses a bare ctypes
+# call as a 32-bit int and loses its sign extension on the way to the pointer
+# argument - see ``_typed_user32``.
+HWND_TOPMOST = -1
+# The other half of the band: "back among the ordinary windows".
+HWND_NOTOPMOST = -2
+_SWP_NOMOVE_NOSIZE_NOACTIVATE = 0x2 | 0x1 | 0x10
+_GWL_EXSTYLE = -20
+_WS_EX_TOPMOST = 0x00000008
+# GetWindow's "next window above this one in the Z order": the walk the
+# covered-verdict climbs.
+GW_HWNDPREV = 3
+# DwmGetWindowAttribute's cloak flag: a suspended UWP app or a virtual
+# desktop's other windows keep a rect and stay "visible" to Win32, and only
+# the DWM knows they paint nothing.
+DWMWA_CLOAKED = 14
+
+
+class _WIN32_RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+# The one typed user32 the Z movers share, built on first use. Declaring the
+# prototypes is not bookkeeping: without ``argtypes`` ctypes passes Python ints
+# as 32-bit C ints, so ``HWND_TOPMOST`` (-1) reaches the pointer argument as
+# 0x00000000FFFFFFFF instead of a window handle, ``SetWindowPos`` refuses it,
+# and the caller - which cannot see the error - believes the card was raised.
+# That silent refusal is how the reminder card lost its band for good after the
+# first sink. ``use_last_error`` makes a refusal nameable.
+_typed_user32_dll = None
+
+
+def _typed_user32():
+    """The typed user32 singleton (lazily loaded, signatures declared once)."""
+    global _typed_user32_dll
+    if _typed_user32_dll is None:
+        dll = ctypes.WinDLL("user32", use_last_error=True)
+        dll.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                     ctypes.c_int, ctypes.c_int,
+                                     ctypes.c_int, ctypes.c_int,
+                                     ctypes.c_uint]
+        dll.SetWindowPos.restype = ctypes.c_bool
+        dll.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        dll.GetWindowLongW.restype = ctypes.c_long
+        dll.GetWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        dll.GetWindow.restype = ctypes.c_void_p
+        dll.IsWindowVisible.argtypes = [ctypes.c_void_p]
+        dll.IsWindowVisible.restype = ctypes.c_bool
+        dll.GetWindowThreadProcessId.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        dll.GetWindowThreadProcessId.restype = ctypes.c_ulong
+        dll.GetWindowRect.argtypes = [ctypes.c_void_p,
+                                      ctypes.POINTER(_WIN32_RECT)]
+        dll.GetWindowRect.restype = ctypes.c_bool
+        _typed_user32_dll = dll
+    return _typed_user32_dll
+
+
+# The DWM query behind the cloak verdict: the one thing Win32's own
+# ``IsWindowVisible`` cannot answer. Loaded lazily and separately, because a
+# session without a compositor (or a very old Windows) has no dwmapi and the
+# walk must still run.
+_typed_dwmapi_dll = None
+
+
+def _typed_dwmapi():
+    """The typed dwmapi singleton (lazily loaded, signatures declared once)."""
+    global _typed_dwmapi_dll
+    if _typed_dwmapi_dll is None:
+        dll = ctypes.WinDLL("dwmapi", use_last_error=True)
+        dll.DwmGetWindowAttribute.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
+        dll.DwmGetWindowAttribute.restype = ctypes.c_long
+        _typed_dwmapi_dll = dll
+    return _typed_dwmapi_dll
+
+
+def win32_z_move(hwnd: int, insert_after: int, flags: int) -> bool:
+    """(Windows) One positionless Z move through the typed call.
+
+    Returns the call's own verdict; a refusal is a DEBUG line carrying
+    ``GetLastError``, never a raise - a card under something is still better
+    than a dialog."""
+    ok = bool(_typed_user32().SetWindowPos(hwnd, insert_after, 0, 0, 0, 0,
+                                           flags))
+    if not ok:
+        logger.debug(
+            "SetWindowPos(hwnd=%s, insert_after=%s, flags=%s) refused: "
+            "GetLastError=%s", hwnd, insert_after, flags,
+            ctypes.get_last_error())
+    return ok
+
+
+def win32_set_topmost(hwnd: int, enabled: bool) -> bool:
+    """(Windows) Put ``hwnd`` in the topmost band, or take it back out of it.
+
+    Positionless and activation-free like every Z move here: the window
+    neither moves, resizes nor takes focus, so a popup can claim the band while
+    the user is typing in it. Returns the call's verdict; off Windows there is
+    nothing to move and the answer is False."""
+    if sys.platform != "win32":
+        return False
+    return win32_z_move(hwnd, HWND_TOPMOST if enabled else HWND_NOTOPMOST,
+                        _SWP_NOMOVE_NOSIZE_NOACTIVATE)
+
+
+def win32_has_topmost_style(hwnd: int):
+    """(Windows) Whether the window still carries ``WS_EX_TOPMOST``.
+
+    ``None`` means the handle could not be read (a window Qt has not mapped
+    yet, or a platform without real HWNDs), which is not the same verdict as
+    "the style is missing": only a definite ``False`` may be reported as a
+    lost band."""
+    ctypes.set_last_error(0)
+    style = _typed_user32().GetWindowLongW(hwnd, _GWL_EXSTYLE)
+    if style == 0 and ctypes.get_last_error():
+        return None
+    return bool(style & _WS_EX_TOPMOST)
+
+
+def win32_window_is_cloaked(hwnd: int) -> bool:
+    """(Windows) Whether the DWM says the window paints nothing.
+
+    A suspended UWP app or another virtual desktop's window still answers
+    ``IsWindowVisible`` and still owns a rect, so a walk that only asked Win32
+    would believe it covers the card. A machine whose DWM refuses the query
+    (or has no dwmapi at all) answers "not cloaked" - the ordinary case."""
+    if sys.platform != "win32":
+        return False
+    try:
+        dwmapi = _typed_dwmapi()
+    except OSError:
+        return False
+    cloaked = ctypes.c_int(0)
+    result = dwmapi.DwmGetWindowAttribute(
+        hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+    return result == 0 and cloaked.value != 0
+
+
+def _rects_overlap(first: "_WIN32_RECT", second: "_WIN32_RECT") -> bool:
+    return (first.left < second.right and second.left < first.right
+            and first.top < second.bottom and second.top < first.bottom)
+
+
+def win32_covered_by_foreign(hwnd: int) -> bool:
+    """(Windows) Is another program's window above ``hwnd`` and over it?
+
+    The walk starts at the window directly above ``hwnd`` in the Z order and
+    climbs. A window counts only when it is visible, not DWM-cloaked, owned by
+    ANOTHER process, and its rect overlaps ``hwnd``'s. Our own windows never
+    count: the card's own «بعداً» menu is a popup of this process, and a
+    re-assert while it is open is exactly the bug this verdict exists to
+    prevent - the menu would end up beneath the card it belongs to.
+
+    ``False`` for an unreadable handle, which keeps a card that Qt has not
+    mapped yet from asking for a band it cannot join."""
+    if sys.platform != "win32":
+        return False
+    user32 = _typed_user32()
+    card = _WIN32_RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(card)):
+        return False
+    own_pid = ctypes.windll.kernel32.GetCurrentProcessId()
+    above = user32.GetWindow(hwnd, GW_HWNDPREV)
+    while above:
+        if user32.IsWindowVisible(above) and not win32_window_is_cloaked(above):
+            owner = ctypes.c_ulong()
+            user32.GetWindowThreadProcessId(above, ctypes.byref(owner))
+            if owner.value != own_pid:
+                other = _WIN32_RECT()
+                if (user32.GetWindowRect(above, ctypes.byref(other))
+                        and _rects_overlap(card, other)):
+                    return True
+        above = user32.GetWindow(above, GW_HWNDPREV)
+    return False
+
+
 class HoverDriverMixin:
     """Repairs Qt's mouse delivery for frameless surfaces opened by a tray click.
 
@@ -627,6 +804,36 @@ def set_popup_pixel_scroll(combo: QComboBox) -> None:
     combo.view().setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
 
 
+def ensure_popup_fits(combo: QComboBox) -> None:
+    """Widen a combo's popup right before it opens so no row is elided.
+
+    ``fit_combo_width`` pre-measures the text with one fixed pixel size and a
+    tuned ``extra`` chrome allowance - numbers fitted on one host, so a wider
+    font raster elsewhere (another Windows DPI, a different font plug-in)
+    still elides popup rows to «...». This answers at the only moment the
+    popup's own numbers are settled - immediately before it opens:
+    ``view().sizeHintForColumn`` measures every item in the font the view
+    will actually paint in on THIS machine, and the chrome between that text
+    and the viewport is the scrollbar plus the popup frame, both sized by
+    this app's own stylesheet. Nothing is ever narrowed: a popup that
+    already fits keeps its width, and the measurement needs no geometry, so
+    a still-hidden view is fine.
+    """
+    view = combo.view()
+    content = view.sizeHintForColumn(0)
+    if content <= 0:
+        return
+    scrollbar = view.verticalScrollBar()
+    # The scrollbar rides between the content and the viewport whenever the
+    # popup scrolls, and the frame draws a border on each side; charging the
+    # scrollbar while it is hidden only leaves a couple of spare pixels.
+    chrome = ((scrollbar.sizeHint().width() if scrollbar is not None else 0)
+              + 2 * max(view.frameWidth(), 1))
+    need = content + chrome
+    if view.minimumWidth() < need:
+        view.setMinimumWidth(need)
+
+
 class DigitsFirstCombo(QComboBox):
     """Combo whose mixed «digits - month» labels always render digits-first.
 
@@ -660,6 +867,22 @@ class DigitsFirstCombo(QComboBox):
         # Top-level popup windows do not reliably inherit the widget direction
         # on every platform; pin it so the rows render digits-first as well.
         self.view().setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        ensure_popup_fits(self)
+        super().showPopup()
+
+
+class FittingCombo(QComboBox):
+    """A plain combo whose popup is guaranteed never to elide a row.
+
+    ``ensure_popup_fits`` runs at every ``showPopup`` with the popup's own
+    font metrics, so the rows read whole on any machine's raster without a
+    per-surface width tune. Every styled combo whose labels need no pinned
+    bidi base takes this over ``QComboBox``; labels that do belong to
+    ``DigitsFirstCombo``, which carries the same guarantee.
+    """
+
+    def showPopup(self):
+        ensure_popup_fits(self)
         super().showPopup()
 
 def fit_combo_width(combo: QComboBox, *, font_size: int = 14, bold: bool = False,
@@ -692,6 +915,69 @@ def fit_combo_width(combo: QComboBox, *, font_size: int = 14, bold: bool = False
         # The dropdown is as wide as the combo by default; keep it wide enough
         # for item padding plus the scrollbar so no row is ever elided.
         combo.view().setMinimumWidth(min_width)
+
+
+# The focus reasons that mean "the keyboard put me here" (a Tab walk, a
+# Shift-Tab walk, or a mnemonic/shortcut). The focus ring shows only for
+# these - a mouse click, a window activation and a programmatic
+# ``setFocus()`` leave it off, so clicking a control never outlines it.
+KEYBOARD_FOCUS_REASONS = frozenset((
+    Qt.FocusReason.TabFocusReason,
+    Qt.FocusReason.BacktabFocusReason,
+    Qt.FocusReason.ShortcutFocusReason,
+))
+# The dynamic property the gated ``:focus`` QSS clauses read; a bool change
+# needs unpolish/polish to re-evaluate them.
+KEYBOARD_FOCUS_PROPERTY = "keyboardFocused"
+
+
+class KeyboardFocusRingMixin:
+    """Track why focus arrived: the focus ring shows only for keyboard focus.
+
+    Mixed into the editor's clickables (checkboxes, chips, the time field,
+    the dialog buttons): ``focusInEvent`` records whether the reason was
+    one of ``KEYBOARD_FOCUS_REASONS``, mirrors it into the
+    ``KEYBOARD_FOCUS_PROPERTY`` dynamic property the ``:focus`` QSS
+    clauses are gated on, and repaints for the paint-only widgets.
+    """
+
+    _keyboard_focused = False
+
+    def focusInEvent(self, event) -> None:
+        self._apply_keyboard_focus(event.reason() in KEYBOARD_FOCUS_REASONS)
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event) -> None:
+        self._apply_keyboard_focus(False)
+        super().focusOutEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        # A press that lands on a control which already holds keyboard focus
+        # never re-enters focusInEvent, so the stale verdict would keep the
+        # ring painted over a pointer-driven control. Any press means the
+        # pointer is now driving; the next Tab arms the ring again.
+        self._apply_keyboard_focus(False)
+        super().mousePressEvent(event)
+
+    def _apply_keyboard_focus(self, on: bool) -> None:
+        if self._keyboard_focused == on:
+            return
+        self._keyboard_focused = on
+        self.setProperty(KEYBOARD_FOCUS_PROPERTY, on)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.update()
+
+
+def keyboard_focus_ring_css(selector: str, palette: dict,
+                            color: Optional[str] = None) -> str:
+    """The ``:focus`` clause gated to keyboard focus: a mouse click never
+    draws the ring. The widget carries a 1px base border (transparent when
+    its resting look has none) so the ring swaps the border color without
+    moving any geometry. ``color`` defaults to the theme accent."""
+    ink = color if color is not None else palette['ACCENT_COLOR']
+    return (f'{selector}[{KEYBOARD_FOCUS_PROPERTY}="true"]:focus '
+            f'{{ border-color: {ink}; }}')
 
 
 def accent_button_stylesheet(palette: dict, *, padding: str = "8px 18px",
@@ -728,10 +1014,13 @@ def accent_button_stylesheet(palette: dict, *, padding: str = "8px 18px",
     disabled_text = rgba_string(text_color, 0.43)
     font_rule = f" font-size: {font_size}px;" if font_size else ""
     return (
-        f"QPushButton {{ background-color: {base.name()}; color: {text_color}; border: none; border-radius: {radius}px; padding: {padding};{font_rule} font-family: '{APP_CONFIG.FONT_FAMILY}'; font-weight: bold; }}"
+        f"QPushButton {{ background-color: {base.name()}; color: {text_color}; border: 1px solid transparent; border-radius: {radius}px; padding: {padding};{font_rule} font-family: '{APP_CONFIG.FONT_FAMILY}'; font-weight: bold; }}"
         f"QPushButton:hover {{ background-color: {hover_color.name()}; color: {hover_text}; }}"
         f"QPushButton:pressed {{ background-color: {pressed_color.name()}; }}"
-        f"QPushButton:disabled {{ background-color: {disabled_bg.name()}; color: {disabled_text}; }}")
+        f"QPushButton:disabled {{ background-color: {disabled_bg.name()}; color: {disabled_text}; }}"
+        # The keyboard ring rides the label's own polarity color: on an
+        # accent fill, the accent itself is invisible.
+        + keyboard_focus_ring_css("QPushButton", palette, color=text_color))
 
 
 def ghost_button_stylesheet(palette: dict, *, padding: str = "8px 18px") -> str:
@@ -750,9 +1039,10 @@ def danger_button_stylesheet(palette: dict) -> str:
     """Shared destructive (holiday-red) button style for cancel/delete actions."""
     base = QColor(palette['HOLIDAY_COLOR'])
     return (
-        f"QPushButton {{ background-color: {base.darker(120).name()}; color: white; border: none; border-radius: 8px; padding: 8px 18px; font-family: '{APP_CONFIG.FONT_FAMILY}'; font-weight: bold; }}"
+        f"QPushButton {{ background-color: {base.darker(120).name()}; color: white; border: 1px solid transparent; border-radius: 8px; padding: 8px 18px; font-family: '{APP_CONFIG.FONT_FAMILY}'; font-weight: bold; }}"
         f"QPushButton:hover {{ background-color: {base.darker(110).name()}; }}"
-        f"QPushButton:pressed {{ background-color: {base.darker(140).name()}; }}")
+        f"QPushButton:pressed {{ background-color: {base.darker(140).name()}; }}"
+        + keyboard_focus_ring_css("QPushButton", palette, color="white"))
 
 
 # One value owns both bottom insets of a scrolled tool-window list: the
@@ -1021,14 +1311,42 @@ def legible_on(color_hex: str, background_hex: str, min_ratio: float = 3.0) -> s
 
     The accent is tuned as a button fill with white text on it (the dark
     theme's #398439 reads about 2:1 on the card), so text that borrows the
-    accent's hue reaches it through this instead of using it raw."""
+    accent's hue reaches it through this instead of using it raw. The verdict
+    reads the hex the function RETURNS: ``name()`` truncates the working
+    QColor to 6-digit channels, and a nudge judged at full precision could
+    truncate a hair below the floor it just cleared."""
     color, background = QColor(color_hex), QColor(background_hex)
     lighten = _luminance(background) < 0.5
     for _ in range(12):
-        if contrast_ratio(color, background) >= min_ratio:
-            break
+        returned = color.name()
+        if contrast_ratio(QColor(returned), background) >= min_ratio:
+            return returned
         color = color.lighter(112) if lighten else color.darker(112)
     return color.name()
+
+
+# The contrast floor a MUTED ink must clear: small, normal-weight text (the
+# WCAG normal-text 4.5:1), which is what every quiet label in this app is.
+MUTED_MIN_CONTRAST = 4.5
+
+
+def muted_ink(palette, ground_hex: str, *,
+              minimum: float = MUTED_MIN_CONTRAST,
+              base: str = None) -> str:
+    """The pack's quiet grey, floored against the ground it prints on.
+
+    Every pack ships ONE ``GREY_COLOR``, tuned for some other surface; the
+    labels that read it as ink sit on fills the pack never judged it against
+    (a spent chip's wash, a row's field fill, a card's own ground) and the
+    measured ratio fell to 1.63:1 on some packs. The floor lifts the grey
+    only as far as its own ground demands, so a pack whose grey already
+    reads keeps the colour it was designed with - the same walk
+    ``legible_on`` gives the accent, with the grey as its base.
+
+    ``base`` names a different starting ink (the hover walk's idea); the
+    default is the palette's own grey.
+    """
+    return legible_on(base or palette["GREY_COLOR"], ground_hex, minimum)
 
 
 # The near-black candidate the gallery palettes were rendered with (see
@@ -1131,17 +1449,46 @@ def copied_pill_ground(palette: dict) -> str:
                       COPIED_WASH_ALPHA / 255)
 
 
-def plain_menu_stylesheet(palette: dict, *, dividers: bool = False) -> str:
-    """The stock-QMenu popup look shared by the tray menu and the calendar's
-    go-to-date popup: one rounded frame clause, optionally followed by the
-    11px no-paint separator clause the spacing rows need (the tray menu's
-    separator rows provide spacing only - TrayMenu paints the actual divider
-    lines, so the clause must not draw anything itself)."""
+PLAIN_MENU_ITEM_PADDING_V = 6
+PLAIN_MENU_ITEM_PADDING_H = 14
+
+
+def plain_menu_stylesheet(palette: dict, *, dividers: bool = False,
+                          items: bool = False) -> str:
+    """The stock-QMenu popup look shared by the tray menu, the calendar's
+    go-to-date popup and the reminder card's «بعداً» menu: one rounded
+    frame clause, optionally followed by the 11px no-paint separator clause
+    the spacing rows need (the tray menu's separator rows provide spacing
+    only - TrayMenu paints the actual divider lines, so the clause must not
+    draw anything itself).
+
+    ``items`` is for a menu whose rows are plain actions (no custom row
+    widgets to paint themselves): the app font at the day menus' 14px bold,
+    the padded row, the rounded MENU_HOVER_COLOR hover, and the same 11px
+    spacing rows between the items - the hairline is painted by the menu
+    itself (PaintedSeparatorMenu) exactly like the tray and day menus'
+    dividers, so QSS never draws a line at a fractional device position.
+    The item text is ``transparent`` because QSS has no ``text-align: center``
+    for ``QMenu::item``: the menu paints the captions centered in the row's
+    content rect (the box this padding defines), so the padding constants are
+    shared with that painter."""
     sheet = (f"QMenu {{ background-color: {palette['BACKGROUND_COLOR']}; "
              f"border: 1px solid {palette['MENU_BORDER_COLOR']}; "
              f"border-radius: 8px; padding: 5px; }}")
-    if dividers:
+    # One separator clause for either flag: a caller may pass both (the
+    # spacing rows are one thing, and Qt parses a repeated rule as a second
+    # silent copy of itself).
+    if dividers or items:
         sheet += "QMenu::separator { height: 11px; background-color: transparent; }"
+    if items:
+        hover = palette["MENU_HOVER_COLOR"]
+        hover_css = f"rgba({hover[0]}, {hover[1]}, {hover[2]}, {hover[3]})"
+        sheet += (f"QMenu {{ font-family: '{APP_CONFIG.FONT_FAMILY}';"
+                  " font-size: 14px; font-weight: bold; }"
+                  f"QMenu::item {{ padding: {PLAIN_MENU_ITEM_PADDING_V}px "
+                  f"{PLAIN_MENU_ITEM_PADDING_H}px; color: transparent; }}"
+                  f"QMenu::item:selected {{ background-color: {hover_css};"
+                  " border-radius: 6px; }")
     return sheet
 
 

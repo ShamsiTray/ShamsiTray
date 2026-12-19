@@ -34,28 +34,38 @@ Editing rules:
 """
 from typing import Dict, Optional
 
+import math
+
 import jdatetime
 from pathlib import Path
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QPainter
 from PySide6.QtWidgets import (QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
-                             QLineEdit, QPushButton, QStackedWidget, QVBoxLayout,
-                             QWidget)
+                              QLineEdit, QPushButton, QStackedWidget, QVBoxLayout,
+                              QWidget)
 
 from config import APP_CONFIG
+from core.reminder_engine import occurrence_acked
 from ui.widgets.checkbox import CustomCheckbox
 from ui.widgets.confirm_dialog import ConfirmDialog
-from ui.widgets.event_input import (EventInputWidget, delete_confirmation_message,
-                                   recurrence_label)
+from ui.widgets.event_input import (EventInputWidget, _ElidingLabel,
+                                    delete_confirmation_message, recurrence_label,
+                                    reminder_lead_label)
+from ui.widgets.reminder_card import countdown_text
+from ui.widgets.reminder_controls import (REMINDER_DAILY_TEXT,
+                                          reminder_chip_sentence)
 from ui.widgets.overlay_blocker import OverlayBlocker
-from ui.widgets.tooltip import CustomTooltip, TooltipButton, TooltipLabel
+from ui.widgets.menu_widgets import paint_device_snapped_hairline
+from ui.widgets.tooltip import (CustomTooltip, HoverTooltipMixin, TooltipButton,
+                                TooltipLabel)
 from ui.widgets.window_chrome import WindowTitleBar, apply_windows_styles
-from utils.ui_helpers import hover_border_color
+from utils.ui_helpers import hover_border_color, mix_colors, muted_ink
 from utils.date_utils import (days_in_jalali_month, normalize_search_text,
                               persian_month_name, to_persian_digits)
 from utils.event_io import (RECURRENCE_MONTHLY, RECURRENCE_NONE,
-                            RECURRENCE_YEARLY, ask_is_stale, breakable,
-                            events_sorted_by_next_occurrence,
+                            RECURRENCE_YEARLY, REMINDER_DAILY_FIELD,
+                            REMINDER_FIELD, ask_is_stale,
+                            breakable, events_sorted_by_next_occurrence,
                             export_events_to_file, import_events_from_file,
                             is_expired_one_time, keys_share_visible_date,
                             make_event_key, next_occurrence_jdate, normalize_reminder,
@@ -116,28 +126,152 @@ def _event_anchor_month(key: str) -> Optional[int]:
     return parsed[1]  # None for monthly events -> they match any month filter
 
 
+def _row_countdown_text(key: str, today: jdatetime.date) -> str:
+    """The manager row's muted day counter: the reminder card's countdown
+    ladder toward the event's date, «N روز پیش» behind it.
+
+    A one-time event counts from its stored date even when that is past -
+    exactly the negative case the card never meets (its reminders never
+    fire behind the clock). A recurring event counts to
+    ``next_occurrence_jdate``'s next round, which is never behind today.
+    Unparseable keys (not a store shape) answer empty."""
+    target = next_occurrence_jdate(key, today)
+    if target is None:
+        return ""
+    days = (target - today).days
+    if days >= 0:
+        return countdown_text(days)
+    return f"{to_persian_digits(-days)} روز پیش"
+
+
+class _CountdownLabel(_ElidingLabel):
+    """The row's day counter: the paint-time elision caption under the
+    meta row's yield rule.
+
+    The elision keeps the layout's arithmetic on the full wording (the
+    size hint still answers the whole text), while the tiny minimum is
+    what makes the counter the meta row's one yielder: under squeeze the
+    layout spends this label's slack first, so the date line and the
+    reminder chip - whose labels hold their own widths - never move at
+    125% DPI. The direction is pinned RTL: the counter is a Persian run
+    in an RTL row, and its digits-led wording must never let a stray
+    direction decide the paragraph base (the paint carries the mark).
+    """
+
+    # The width the counter can be squeezed to: one elided «…» plus air.
+    # The height stays the line's own.
+    _MIN_WIDTH_PX = 14
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+
+    def minimumSizeHint(self) -> QSize:
+        hint = super().minimumSizeHint()
+        return QSize(self._MIN_WIDTH_PX, hint.height())
+
+
+def _divider_slot_width(dpr: float) -> int:
+    """Logical width of the reminder chip's divider spacer: room for the
+    snapped ink, one device column (the chip's hairline - ``rows=1`` to the
+    shared snapper - is ``1/dpr`` logical px, rounded up)."""
+    return max(1, math.ceil(1.0 / dpr))
+
+
+class _ReminderChip(HoverTooltipMixin, QFrame):
+    """The reminder chip's frame: the QSS fill plus the divider's ink.
+
+    The divider's ink is painted here, over a transparent spacer slot, rather
+    than by the slot widget's own background: a 1-logical-px widget's fill
+    lands on fractional device positions at Windows scale factors like 125%
+    (its ink is aliased out across one or two physical columns depending on
+    its x), which is what made some chip dividers look thicker than others.
+    ``paint_device_snapped_hairline`` answers that, but assumes its painter's
+    origin sits on the global integer device grid - true for a top-level
+    menu's own paint pass, not for a nested widget's. The chip re-grounds its
+    painter onto that grid first, so the snapped columns land on true
+    physical pixels and every row's divider renders identically. The ink is
+    ONE device column (``rows=1`` to the snapper): the hairline weight of the
+    old 1px intent, but guaranteed - the snapper's native ``ceil(dpr)`` weight
+    (two solid columns at 125%) reads bolder than the chip wants, and the
+    grid ratio stays real either way, so the column snaps and is identical on
+    every row.
+
+    The chip is also the reminder's one tooltip target (the hover mixin):
+    hovering anywhere on it - the padding included - says the reminder
+    sentence, while the segments and the date line carry none.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._init_hover_tooltip()
+        self._divider_slot = None
+        self._divider_color = QColor("#000000")
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        slot = self._divider_slot
+        if slot is None:
+            return
+        painter = QPainter(self)
+        painter.save()
+        device = painter.deviceTransform()
+        # Cancel only the fractional part of the origin: the offset is
+        # affine, so cancelling it whole would walk the ink off the slot.
+        painter.translate(-(device.dx() - round(device.dx())) / device.m11(),
+                          -(device.dy() - round(device.dy())) / device.m22())
+        paint_device_snapped_hairline(painter, slot.geometry(), self._divider_color,
+                                      self.devicePixelRatioF(), horizontal=False,
+                                      rows=1)
+        painter.restore()
+
+
 class EventRow(QFrame):
     """One event inside the manager list: title, date line, icon actions."""
     edit_requested = Signal(str)
     delete_requested = Signal(str)
 
-    def __init__(self, key: str, entry: dict, is_expired_one_time: bool, parent=None):
+    def __init__(self, key: str, entry: dict, is_expired_one_time: bool,
+                 reminder_acked: bool = False,
+                 today: Optional[jdatetime.date] = None, parent=None):
         """Build one manager row from a store entry: the text raw (Plain
         format, long tokens made breakable, whole content kept in the
         accessible name), the date line spelled from the key - carrying the
         auto-delete marker only when a one-time event is flagged, since a
-        silently self-deleting row must say so - and the FontAwesome edit /
-        delete glyphs, named for screen readers with the trash toned danger
-        as the row's one destructive action."""
+        silently self-deleting row must say so - the reminder segments
+        inside one filled chip, and the FontAwesome edit / delete
+        glyphs, named for screen readers with the trash toned danger as
+        the row's one destructive action. ``reminder_acked`` is the
+        controller's verdict that the reminder's current occurrence is
+        already acknowledged: the segments read spent (grey) until the
+        occurrence passes. ``today`` is the day the muted counter after
+        the date counts from («امروز/فردا/N روز دیگر», «N روز پیش»
+        behind): refresh_list passes its own build day, so the counter
+        re-decides on every rebuild like the expired verdict beside it."""
         super().__init__(parent)
         self.key = key
         self._expired = is_expired_one_time
+        self._reminder_acked = reminder_acked
         # Only a one-time event can carry the flag (the editor drops it for a
         # recurring one), so the marker below has exactly one meaning.
         self._auto_delete = (recurrence_of_key(key) == RECURRENCE_NONE
                              and bool(entry.get("remove_after_finish", False)))
         self.setObjectName("EventRow")
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        # The stored reminder, normalized here so the row never has to trust
+        # the entry's shape: the date line shows the bell + clock + lead and
+        # the tooltip says what they mean.
+        self._reminder = normalize_reminder(entry.get(REMINDER_FIELD))
+        # The day counter's wording is derived per build from the key, so a
+        # refresh (re-run on every day move) is what re-decides it. Parented
+        # here so a wording-less key can never leave it a stray top-level.
+        self._today = today if today is not None else jdatetime.date.today()
+        countdown = _row_countdown_text(key, self._today)
+        self.countdown_label = _CountdownLabel(self)
+        self.countdown_label.setText(f"· {countdown}" if countdown else "")
+        self.countdown_label.setAccessibleName(countdown)
+        if not countdown:
+            self.countdown_label.hide()
 
         row = QHBoxLayout(self)
         row.setContentsMargins(14, 10, 10, 10)
@@ -166,14 +300,104 @@ class EventRow(QFrame):
         # The date line spells the recurrence out («هر سال - ۵ مهر»), so the row
         # carries no second badge repeating it. Only the auto-delete marker has
         # nowhere else to live - without it the row looks like any other
-        # one-time event until it silently disappears.
+        # one-time event until it silently disappears. The reminder's segments
+        # are separate labels: in one rich-text line the runs reordered across
+        # the span boundaries - the lead's digit stranded beside the date and
+        # «۲ روز قبل» read at the far end, with the auto-delete marker in the
+        # line it scrambled again - while one label per segment keeps every
+        # paragraph a single directional story.
         self.date_label = TooltipLabel()
         self.date_label.setTextFormat(Qt.TextFormat.RichText)
         self.date_label.setObjectName("EventDateLabel")
         self.date_label.setAlignment(right)
+        # Tooltips are per target: hovering the auto-delete tag says the
+        # auto-delete sentence, hovering the chip says the reminder
+        # sentence, and the date line - which displays itself - carries
+        # neither. The tag therefore leaves the date label's rich text
+        # and becomes its own label (still one dot-plus-marker run in
+        # one paragraph, its own directional story), which is also what
+        # gives it a surface to hover.
+        self.tag_label = None
         if self._auto_delete:
-            self.date_label.setToolTip(AUTO_DELETE_TOOLTIP)
-        text_box.addWidget(self.date_label)
+            self.tag_label = TooltipLabel()
+            self.tag_label.setTextFormat(Qt.TextFormat.RichText)
+            self.tag_label.setToolTip(AUTO_DELETE_TOOLTIP)
+        if self._reminder is not None:
+            clock = str(self._reminder.get("time", ""))
+            days = int(self._reminder.get("days_before", 0))
+            # A same-day chain is one fire identical to the plain reminder,
+            # so the mark only means something from one day before on.
+            daily = days > 0 and bool(self._reminder.get(REMINDER_DAILY_FIELD))
+            lead = reminder_lead_label(days)
+            if daily:
+                lead += f" · {REMINDER_DAILY_TEXT}"
+            # The chip says one fact, so its tooltip and the segments'
+            # accessible names carry one full sentence built by the shared
+            # owner: the row never assembles wording of its own, so a
+            # re-word reaches every surface at once.
+            reminder_tooltip = reminder_chip_sentence(self._reminder)
+            self.bell_label = TooltipLabel(APP_CONFIG.FAS.FA_BELL)
+            self.clock_label = TooltipLabel(to_persian_digits(clock))
+            self.lead_label = TooltipLabel(lead)
+            self.bell_label.setAccessibleName(reminder_tooltip)
+            self.clock_label.setAccessibleName(reminder_tooltip)
+            self.lead_label.setAccessibleName(reminder_tooltip)
+        self.date_label.setAccessibleName(_event_date_label(self.key))
+        meta_row = QHBoxLayout()
+        meta_row.setContentsMargins(0, 0, 0, 0)
+        meta_row.setSpacing(4)
+        # The row is RTL, so the first-added label reads first from the right.
+        # The day counter rides directly after the date - it qualifies the
+        # date - and carries its own separator dot inside its text, the way
+        # the tag does; the paint-time elision makes it the meta row's one
+        # yielder under squeeze (_CountdownLabel owns the why).
+        self.meta_row = meta_row
+        meta_row.addWidget(self.date_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        meta_row.addWidget(self.countdown_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        if self.tag_label is not None:
+            meta_row.addWidget(self.tag_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        if self._reminder is not None:
+            # The reminder segments live in one filled chip: a quiet
+            # rounded rect marks the bell+clock+lead run as one
+            # machine-made fact. Each segment keeps its own label (one
+            # rich-text line reordered its runs across the span
+            # boundaries) AND a pinned direction: the clock is a
+            # digits-only run that must read left to right whatever sits
+            # beside it, the bell's glyph is strong LTR text that must
+            # never anchor a shared paragraph, and the lead is plain
+            # Persian. The chip's one separator - the hairline between
+            # the clock and the lead - is painted by the chip itself
+            # (_ReminderChip owns the why); the spacer here only
+            # reserves its slot in the layout.
+            self._reminder_chip = _ReminderChip()
+            self._reminder_chip.setObjectName("ReminderChip")
+            self._reminder_chip.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+            chip_row = QHBoxLayout(self._reminder_chip)
+            chip_row.setContentsMargins(8, 2, 8, 2)
+            chip_row.setSpacing(4)
+            self.bell_label.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
+            self.clock_label.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
+            self.lead_label.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+            self.reminder_divider = QWidget()
+            self.reminder_divider.setFixedSize(
+                _divider_slot_width(self.devicePixelRatioF()), 12)
+            self._reminder_chip._divider_slot = self.reminder_divider
+            self._reminder_chip.setToolTip(reminder_tooltip)
+            chip_row.addWidget(self.bell_label, 0, Qt.AlignmentFlag.AlignVCenter)
+            chip_row.addWidget(self.clock_label, 0, Qt.AlignmentFlag.AlignVCenter)
+            chip_row.addWidget(self.reminder_divider, 0,
+                               Qt.AlignmentFlag.AlignVCenter)
+            chip_row.addWidget(self.lead_label, 0, Qt.AlignmentFlag.AlignVCenter)
+            # The separator dot rides between the (tag or date) and the
+            # chip: with an auto-delete tag it reads date tag · chip,
+            # without one date · chip. A decorative separator - no
+            # tooltip, no accessible name.
+            self.meta_dot = QLabel("·")
+            meta_row.addWidget(self.meta_dot, 0, Qt.AlignmentFlag.AlignVCenter)
+            meta_row.addWidget(self._reminder_chip, 0,
+                               Qt.AlignmentFlag.AlignVCenter)
+        meta_row.addStretch(1)
+        text_box.addLayout(meta_row)
         row.addLayout(text_box, 1)
 
         self.edit_button = TooltipButton(APP_CONFIG.FAS.FA_PEN)
@@ -195,7 +419,15 @@ class EventRow(QFrame):
         # stays neutral.
         self.delete_button.TOOLTIP_TONE = "danger"
 
-        self._tooltip_widgets = (self.date_label, self.edit_button, self.delete_button)
+        # Exactly the row's tooltip-bearing surfaces: the scroll
+        # dismissal and the press/hide cancels walk this list.
+        self._tooltip_widgets = []
+        if self.tag_label is not None:
+            self._tooltip_widgets.append(self.tag_label)
+        if self._reminder is not None:
+            self._tooltip_widgets.append(self._reminder_chip)
+        self._tooltip_widgets += [self.edit_button, self.delete_button]
+        self._tooltip_widgets = tuple(self._tooltip_widgets)
 
         self.edit_button.clicked.connect(lambda: self.edit_requested.emit(self.key))
         self.delete_button.clicked.connect(lambda: self.delete_requested.emit(self.key))
@@ -208,10 +440,12 @@ class EventRow(QFrame):
 
     def update_styles(self):
         """Re-theme the row for the current palette: an expired row greys both
-        lines, a live one keeps the date span accented (plus the auto-delete
-        marker in the holiday tone), the hover border derives from this
-        pack's own colours, and the delete glyph rides its matching red wash
-        while the edit glyph stays neutral."""
+        lines and greys the reminder chip whole (ink and fill), a spent
+        reminder (acked for its current occurrence) greys the chip's ink the
+        same way, a live one keeps the date span accented (plus the
+        auto-delete marker in the holiday tone), the hover border derives
+        from this pack's own colours, and the delete glyph rides its
+        matching red wash while the edit glyph stays neutral."""
         palette = APP_CONFIG.get_current_palette()
         font = APP_CONFIG.FONT_FAMILY
         self.setStyleSheet(
@@ -223,13 +457,89 @@ class EventRow(QFrame):
             f"color: {palette['GREY_COLOR'] if self._expired else palette['TEXT_COLOR']}; "
             f"font-family: '{font}'; font-size: 14px; font-weight: bold;")
 
-        date_color = palette['GREY_COLOR'] if self._expired else palette['ACCENT_COLOR']
-        meta = f"<span style='color:{date_color}; font-weight:bold'>{_event_date_label(self.key)}</span>"
-        if self._auto_delete:
-            meta += (f"<span style='color:{palette['GREY_COLOR']}'> · </span>"
-                     f"<span style='color:{palette['HOLIDAY_COLOR']}'>{AUTO_DELETE_MARKER}</span>")
-        self.date_label.setText(meta)
+        # An expired row's date span, and the day counter in every state,
+        # are the row's muted ink: the pack's grey floored against the
+        # row's own field fill, the ground they actually print on.
+        row_fill = palette['INPUT_BG_COLOR']
+        date_color = muted_ink(palette, row_fill) if self._expired else palette['ACCENT_COLOR']
+        # RLM (\u200f) leads the date span: the digits-only date carries no
+        # strong character of its own, so the mark pins the label's paragraph
+        # to the RTL reading instead of leaving it to the platform default.
+        self.date_label.setText(
+            f"<span style='color:{date_color}; font-weight:bold'>\u200f"
+            f"{_event_date_label(self.key)}</span>")
+        if self.tag_label is not None:
+            # One dot-plus-marker run in the tag's own paragraph: the dot
+            # separates it from the date, the marker rides the holiday
+            # tone in every state (it is a warning, not a muted fact).
+            self.tag_label.setText(
+                f"<span style='color:{palette['GREY_COLOR']}'> · </span>"
+                f"<span style='color:{palette['HOLIDAY_COLOR']}'>{AUTO_DELETE_MARKER}</span>")
+        if self._reminder is not None:
+            # The bell greys with the row or with the acked occurrence; the
+            # clock and the lead read the text colour until one of those -
+            # nothing inside the chip is muted while the reminder is live.
+            # The divider is the pack's own grey in every state. An expired
+            # row greys the whole chip together (ink and fill); an acked
+            # occurrence greys only the ink - the fill is chrome, like the
+            # row's own border, which does not grey either. The glyph's own
+            # family is named in the stylesheet: under Vazirmatn the
+            # fallback walk logs a DirectWrite raster-font failure per
+            # candidate.
+            # The fill is derived from the pack, not a stock key: the chip
+            # sits on the row's own INPUT_BG_COLOR fill, so no palette
+            # carries a fill that is already distinct and subtle on it.
+            # The live chip lifts toward the pack's text colour (the
+            # hover-border walk's same derive-from-the-pack idea); an
+            # expired row swaps the lift for a grey wash, so the whole
+            # chip reads spent with its ink. It is computed FIRST because
+            # the spent ink is floored against the fill it prints on, not
+            # against the row's.
+            if self._expired:
+                fill = mix_colors(palette['INPUT_BG_COLOR'],
+                                  palette['GREY_COLOR'], 0.12)
+            else:
+                fill = mix_colors(palette['INPUT_BG_COLOR'],
+                                  palette['TEXT_COLOR'], 0.07)
+            spent = self._expired or self._reminder_acked
+            # A spent chip's clock and lead are normal-weight 12px text and
+            # take the text floor; the bell is a glyph and takes the
+            # large-text one.
+            bell_color = (muted_ink(palette, fill, minimum=3.0) if spent
+                          else palette['ACCENT_COLOR'])
+            text_color = (muted_ink(palette, fill) if spent
+                          else palette['TEXT_COLOR'])
+            self.bell_label.setStyleSheet(
+                f"font-family: '{APP_CONFIG.FONT_AWESOME_FAMILY}'; font-size: 12px; color: {bell_color};")
+            self.clock_label.setStyleSheet(
+                f"font-family: '{font}'; font-size: 12px; font-weight: bold; color: {text_color};")
+            self.lead_label.setStyleSheet(
+                f"font-family: '{font}'; font-size: 12px; color: {text_color};")
+            self.meta_dot.setStyleSheet(
+                f"font-family: '{font}'; font-size: 12px; color: {palette['GREY_COLOR']};")
+            # The ink the chip paints over the divider slot reads the
+            # pack's own grey in every state; the paint happens in
+            # _ReminderChip.paintEvent, so the colour rides the chip.
+            self._reminder_chip._divider_color = QColor(palette['GREY_COLOR'])
+            self._reminder_chip.update()
+            self._reminder_chip.setStyleSheet(
+                f"QFrame#ReminderChip {{ border: none;"
+                f" border-radius: 6px; background-color: {fill}; }}")
         self.date_label.setStyleSheet(f"font-family: '{font}'; font-size: 12px;")
+        # The day counter: muted grey in every state (the date line already
+        # carries the accent; an expired row is grey through and through).
+        # The ink and the ruler ride the paint: the elision must be measured
+        # with the font the QSS spells, and the colour cannot ride a span
+        # because the label paints its own elided ink.
+        self.countdown_label.setStyleSheet(f"font-family: '{font}'; font-size: 12px;")
+        countdown_font = QFont(font)
+        countdown_font.setPixelSize(12)
+        self.countdown_label.set_measure_font(countdown_font)
+        self.countdown_label.set_ink(QColor(muted_ink(palette, row_fill)))
+        if self.tag_label is not None:
+            # The dot/marker colours ride the rich-text spans (set in the
+            # text above); the label itself only carries the font.
+            self.tag_label.setStyleSheet(f"font-family: '{font}'; font-size: 12px;")
 
         red = QColor(palette['HOLIDAY_COLOR'])
         red_hover = f"rgba({red.red()}, {red.green()}, {red.blue()}, 40)"
@@ -249,6 +559,15 @@ class EventManagerWindow(BaseFramelessWindow):
     TASKBAR_ICON = True  # taskbar entry so a minimized manager can be reopened
 
     WIDTH, HEIGHT = 580, 528
+    # The editor overlay keeps this much air on the window's edges even in
+    # its tallest honest state: that state (reminder on, the custom lead
+    # row open, the daily row visible) hints taller than the window itself,
+    # and an edge-to-edge overlay would cover the window's drag strip and
+    # read as a replacement window rather than a card. 8 is the thinnest
+    # margin that state allows: its fitted hint overflows the cap (S7
+    # removed the reserved limit line, whose row this margin once paid for)
+    # while the editor's own minimum stays below it.
+    EDITOR_OVERLAY_MARGIN_PX = 8
 
     def __init__(self, controller):
         super().__init__()
@@ -261,6 +580,14 @@ class EventManagerWindow(BaseFramelessWindow):
         # skips its rebuild while it still matches. Sound as a shallow copy
         # because store entries are replaced, never mutated in place.
         self._built_from: Optional[Dict[str, dict]] = None
+        # The ack-store half of the same freshness snapshot (the rows' spent
+        # verdicts read it); recorded by refresh_list beside _built_from.
+        self._built_acked: Optional[tuple] = None
+        # The build date completes the same snapshot: the rows' expired/spent
+        # verdicts are decided per refresh against today, so a manager that
+        # sat open (or minimized) across midnight must rebuild on its next
+        # show even though neither store moved.
+        self._built_today: Optional[jdatetime.date] = None
         # The rows refresh_list built, in list order. The scroll handler reads
         # this instead of findChildren per tick - a recursive tree scan plus
         # fresh Python wrappers on every wheel step was most of the dismissal's
@@ -345,9 +672,16 @@ class EventManagerWindow(BaseFramelessWindow):
         filter_row.addWidget(self.type_combo)
 
         # Unticking hides one-time events whose date has already passed;
-        # recurring events never "pass" so they are always listed.
-        self.past_checkbox = CustomCheckbox("نمایش رویدادهای گذشته", is_checked=True)
-        self.past_checkbox.toggled.connect(self.refresh_list)
+        # recurring events never "pass" so they are always listed. The tick is
+        # the user's preference, so it survives the reopen; an unreadable
+        # stored value reads as the True default rather than a half state.
+        stored_show_past = self.controller.settings.value(
+            APP_CONFIG.EVENTS_SHOW_PAST_SETTING_KEY, None)
+        self.past_checkbox = CustomCheckbox(
+            "نمایش رویدادهای گذشته",
+            is_checked=(stored_show_past if isinstance(stored_show_past, bool)
+                        else True))
+        self.past_checkbox.toggled.connect(self._on_show_past_toggled)
         filter_row.addSpacing(6)
         filter_row.addWidget(self.past_checkbox)
         filter_row.addSpacing(10)           # back to the header's 18px margin line
@@ -401,9 +735,19 @@ class EventManagerWindow(BaseFramelessWindow):
         footer_row.addStretch()
         main_layout.addLayout(footer_row)
 
-        self.event_input_widget = EventInputWidget(self)
+        # Wide reminder block: «یادآوری:» labels the checkbox + lead-picker
+        # row, «ساعت:» the clock row with its presets, and the «هر روز»
+        # switch plus the live summary align under the content column.
+        self.event_input_widget = EventInputWidget(self,
+                                                   reminder_prefill=self.controller.reminder_prefill,
+                                                   reminder_single_line=True)
         self.event_input_widget.saved.connect(self._on_edit_saved)
         self.event_input_widget.canceled.connect(self._hide_event_input_widget)
+        # Every reminder-block shape change re-fits the overlay from the
+        # editor's size hint - the toggle's own feedback is the editor
+        # growing (and shrinking back) inside the window.
+        self.event_input_widget.reminder_shape_changed.connect(
+            self._fit_event_editor_overlay)
         self.event_input_widget.hide()
 
         # Click-blocking scrim behind the editor, mirroring the calendar
@@ -413,7 +757,13 @@ class EventManagerWindow(BaseFramelessWindow):
 
     def hideEvent(self, event):
         """Hiding the window must also tear down the editor overlay, so a
-        stale scrim can never eat clicks after the manager reopens."""
+        stale scrim can never eat clicks after the manager reopens - but a
+        minimize also lands here (Qt hides the window for it), and the
+        draft must survive the restore exactly as left: the editor, its
+        text and the scrim stay, only a real hide or a close tears down."""
+        if self.isMinimized():
+            super().hideEvent(event)
+            return
         if self.event_input_widget.isVisible():
             self.event_input_widget.hide()
         self._editing_key = None
@@ -425,8 +775,14 @@ class EventManagerWindow(BaseFramelessWindow):
         # An unchanged store is already on screen from the construction-time
         # build; a redundant rebuild's deferred layout collapses the scrollbar
         # range to (0,0) for a frame - the rail vanishing and returning, the
-        # reopen twitch - so only a store change since that build reopens one.
-        if self.user_events != self._built_from:
+        # reopen twitch - so only a store, ack-store or DATE change since
+        # that build reopens one: the rows' expired/spent verdicts were
+        # decided against the build day, and midnight invalidates them
+        # without touching either store.
+        if (self.user_events != self._built_from
+                or tuple(self.controller.reminder_acked_ids())
+                != self._built_acked
+                or jdatetime.date.today() != self._built_today):
             self.refresh_list()
 
     # --- data plumbing ---
@@ -444,6 +800,12 @@ class EventManagerWindow(BaseFramelessWindow):
         save-failure dialog are handled in one place.
         """
         return self.controller.event_service
+
+    def _on_show_past_toggled(self, checked: bool):
+        """Persist the filter, then rebuild the list the way any filter does."""
+        self.controller.settings.setValue(
+            APP_CONFIG.EVENTS_SHOW_PAST_SETTING_KEY, checked)
+        self.refresh_list()
 
     def refresh_list(self):
         """Rebuild the event rows from the live store, applying search + filters."""
@@ -470,6 +832,7 @@ class EventManagerWindow(BaseFramelessWindow):
         self._rows = []
 
         today = jdatetime.date.today()
+        acked_ids = self.controller.reminder_acked_ids()
         show_past = self.past_checkbox.isChecked()
         shown = 0
         for key in events_sorted_by_next_occurrence(self.user_events):
@@ -500,7 +863,10 @@ class EventManagerWindow(BaseFramelessWindow):
                     continue
             if is_expired and not show_past and selected_type != _TYPE_PAST:
                 continue
-            row = EventRow(key, entry, is_expired)
+            row = EventRow(key, entry, is_expired,
+                           reminder_acked=occurrence_acked(key, entry, acked_ids,
+                                                           today=today),
+                           today=today)
             row.edit_requested.connect(self._on_edit_requested)
             row.delete_requested.connect(self._on_delete_requested)
             self.rows_layout.insertWidget(self.rows_layout.count() - 1, row)
@@ -526,6 +892,14 @@ class EventManagerWindow(BaseFramelessWindow):
         self.content_stack.setCurrentWidget(self.empty_label if shown == 0 else self.scroll_area)
         self._restyle_dynamic_children()
         self._built_from = dict(self.user_events)
+        # The freshness check covers the ack store too: a row's spent state
+        # reads it per refresh, so a minimized manager (its rebuild skipped
+        # while hidden) must not reopen showing yesterday's acks.
+        self._built_acked = tuple(acked_ids)
+        # ... and the day the verdicts were decided on - midnight turns an
+        # in-date row expired and a spent row's chip grey with no store
+        # change, so the snapshot must carry the date beside the stores.
+        self._built_today = today
 
     def _on_list_scrolled(self):
         """Run the row-tooltip dismissal once per scroll gesture.
@@ -600,22 +974,40 @@ class EventManagerWindow(BaseFramelessWindow):
         self._editing_key = None
         self._edit_initial = None
         self.event_input_widget.set_title("افزودن رویداد جدید")
-        self.event_input_widget.set_data("", RECURRENCE_NONE, False)
+        # Add mode: the editor asks for the last saved reminder itself, so the
+        # next reminder starts where the last one ended.
+        self.event_input_widget.set_data("", RECURRENCE_NONE, False,
+                                         prefill_last_reminder=True)
         self.event_input_widget.set_date_selector_visible(True)
         self._show_event_input_overlay()
 
     def _show_event_input_overlay(self):
-        """Center the editor overlay over the window (size depends on mode)."""
-        width = self.width() - 60
-        # isHidden(): the overlay itself is still hidden here, so isVisible()
-        # would always report False for the date row.
-        height = 340 if not self.event_input_widget.date_row.isHidden() else 300
-        x = (self.width() - width) // 2
-        y = (self.height() - height) // 2
+        """Center the editor overlay over the window, fitted to its hint."""
         self.overlay_blocker.present()
-        self.event_input_widget.setGeometry(x, y, width, height)
+        self._fit_event_editor_overlay()
         self.event_input_widget.show()
         self.event_input_widget.raise_()
+
+    def _fit_event_editor_overlay(self):
+        """Size the editor overlay from the editor's own size hint.
+
+        The overlay's height follows the reminder block (the toggle grows
+        and shrinks it), centered in the window. The honest widest state -
+        reminder on, the custom lead row open, the daily row visible -
+        hints TALLER than the window itself, so the fit is capped to the
+        window minus a margin on every side: the stretch-priority text
+        box sheds its height before any other row compresses (it reaches
+        its floor first, and the editor's own minimum stays below the
+        cap - S7 removed the reserved limit line). Idempotent by
+        construction - a re-fit to the same hint lands on the same
+        geometry, which is what keeps toggle on/off cycles drift-free."""
+        editor = self.event_input_widget
+        width = self.width() - 60
+        needed = min(editor.fitted_height(width),
+                     self.height() - 2 * self.EDITOR_OVERLAY_MARGIN_PX)
+        x = (self.width() - width) // 2
+        y = (self.height() - needed) // 2
+        editor.setGeometry(x, y, width, int(needed))
 
     def _on_edit_requested(self, key: str):
         if key not in self.user_events or self.event_input_widget.isVisible():
@@ -624,14 +1016,11 @@ class EventManagerWindow(BaseFramelessWindow):
         self._edit_initial = None
         entry = self.user_events[key]
         recurrence = entry.get("recurrence", RECURRENCE_NONE)
-        self.event_input_widget.set_title("ویرایش رویداد")
-        self.event_input_widget.set_data(
-            entry.get("text", ""), recurrence,
-            entry.get("remove_after_finish", False))
-        # The date selector is visible in edit mode too, prefilled with the
-        # event's own anchor: one-time events keep their full date; recurring
-        # ones open on their next occurrence (today or later), so switching
-        # them to one-time lands on a sensible, already-visible date.
+        # The event's own anchor: one-time events keep their full date;
+        # recurring ones open on their next occurrence (today or later), so
+        # switching them to one-time lands on a sensible, already-visible
+        # date. It is the editor's hint occurrence too, and the late-reminder
+        # gate's baseline needs it before the load settles.
         today = jdatetime.date.today()
         if recurrence == RECURRENCE_NONE:
             parsed = parse_event_key(key)
@@ -648,11 +1037,22 @@ class EventManagerWindow(BaseFramelessWindow):
                 initial = today
         else:
             initial = next_occurrence_jdate(key) or today
+        self.event_input_widget.set_title("ویرایش رویداد")
+        # Edit mode: the event's own reminder (or none) is the truth - no
+        # last-used prefill can surprise a pre-checked checkbox onto an event
+        # that never had one.
+        self.event_input_widget.set_data(
+            entry.get("text", ""), recurrence,
+            entry.get("remove_after_finish", False),
+            reminder=entry.get(REMINDER_FIELD), anchor=initial)
+        # The date selector is visible in edit mode too, prefilled with the
+        # event's own anchor.
         self.event_input_widget.set_date_selector_visible(True, initial)
         self._edit_initial = (initial, recurrence)
         self._show_event_input_overlay()
 
-    def _on_edit_saved(self, text: str, recurrence: str, remove_after_finish: bool):
+    def _on_edit_saved(self, text: str, recurrence: str, remove_after_finish: bool,
+                       reminder: Optional[dict]):
         editing_key = self._editing_key
         picked_date = self.event_input_widget.event_date()
         if recurrence != RECURRENCE_NONE:
@@ -716,19 +1116,20 @@ class EventManagerWindow(BaseFramelessWindow):
         if editing_key is not None and new_key != editing_key:
             replace_keys.append(editing_key)
         entry = {"text": text, "recurrence": recurrence, "remove_after_finish": remove_after_finish}
-        # This editor owns no reminder field yet; keep the edited entry's own
-        # reminder across the whole-record replace, never a collision target's.
-        if editing_key is not None:
-            reminder = normalize_reminder(
-                self.user_events.get(editing_key, {}).get("reminder"))
-            if reminder is not None:
-                entry["reminder"] = reminder
+        # The editor already saved a canonical dict; the one normalizer still
+        # guards this direct path so a junk reminder can never reach the store
+        # around the service's own normalize.
+        normalized = normalize_reminder(reminder)
+        if normalized is not None:
+            entry[REMINDER_FIELD] = normalized
         # Through the service: one transactional save, so a failed save rolls the
         # store back here too. Writing the store dict directly would keep the
         # mutated state that never reached the disk.
         if self.event_store.upsert(new_key, entry, replace_keys=replace_keys):
             action = "added" if editing_key is None else "updated"
             logger.info(f"Event {new_key!r} {action} via the event manager.")
+            if normalized is not None:
+                self.controller.note_reminder_prefill(normalized)
             self.events_changed.emit()
 
     def _colliding_keys(self, new_key: str, exclude: Optional[str] = None) -> list:

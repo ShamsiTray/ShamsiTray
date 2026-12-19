@@ -1,11 +1,13 @@
 """Tests for the new windows: event manager, holiday viewer."""
 import datetime
+import math
 import re
 
 import jdatetime
 import pytest
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt
-from PySide6.QtGui import QColor, QCursor
+from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QImage,
+                           QPainter, QRegion, QTextLayout, QTextOption)
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox,
                              QDialog, QLabel, QStyle, QStyleOptionSlider,
@@ -14,30 +16,37 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox,
 from config import APP_CONFIG
 import core.event_service as event_service_module
 import ui.windows.event_manager_window as manager_module
+from core.reminder_engine import ack_id
 from utils.ui_helpers import contrast_ratio
 from ui.windows.base_window import BaseFramelessWindow
 from ui.windows.calendar_window import PersianCalendarWidget
 from ui.widgets.confirm_card import ConfirmCard
 from ui.widgets.confirm_dialog import ConfirmDialog, _DIALOG_WRAPPERS
 from ui.widgets.confirm_overlay import ConfirmOverlay
+from ui.widgets.reminder_card import countdown_text
 from ui.widgets.tooltip import CustomTooltip
 from ui.windows.event_manager_window import (AUTO_DELETE_MARKER,
                                              AUTO_DELETE_TOOLTIP,
                                              EventManagerWindow,
+                                             EventRow,
                                              _event_date_label)
 from utils.event_io import recurrence_of_key as _event_recurrence
 from ui.widgets.checkbox import CustomCheckbox
-from ui.widgets.event_input import EventInputWidget
+from ui.widgets.event_input import (EventInputWidget, REMINDER_PAST_HINT,
+                                    _ElidingLabel)
 from ui.widgets.go_to_date import GoToDateWindow
+from ui.widgets.reminder_controls import daily_span_label
 from ui.windows.date_distance_window import DateDistanceWindow
 from ui.windows.holiday_viewer_window import (HolidayMonthHeader, HolidayRowWidget,
                                               HolidayViewerWindow, split_lunar_date)
 from ui.windows.converter_window import DateConverterWindow
 from utils.date_utils import to_persian_digits
 from utils.event_io import (RECURRENCE_MONTHLY, RECURRENCE_NONE,
-                            RECURRENCE_YEARLY, make_event_key)
+                            RECURRENCE_YEARLY, REMINDER_DAILY_FIELD,
+                            REMINDER_FIELD, make_event_key,
+                            next_occurrence_jdate)
 from utils.ui_helpers import (SCROLL_BOTTOM_PAD_PX, error_line_edit_stylesheet,
-                              hover_border_color)
+                              hover_border_color, mix_colors, muted_ink)
 
 
 @pytest.fixture(autouse=True)
@@ -373,7 +382,7 @@ def test_manager_edit_updates_text_and_recurrence(manager):
     manager.controller.add_user_event(today, "قدیمی", "none", False)
     key = today.strftime("%Y-%m-%d")
     manager._editing_key = key
-    manager._on_edit_saved("ویرایش‌شده", RECURRENCE_YEARLY, False)
+    manager._on_edit_saved("ویرایش‌شده", RECURRENCE_YEARLY, False, None)
     assert key not in manager.controller.user_events
     yearly_key = make_event_key(today, RECURRENCE_YEARLY)
     assert manager.controller.user_events[yearly_key]["text"] == "ویرایش‌شده"
@@ -382,7 +391,7 @@ def test_manager_edit_updates_text_and_recurrence(manager):
 def test_manager_edit_recurring_ignores_auto_delete(manager):
     manager.controller.user_events["0000-05-05"] = {"text": "سالانه", "recurrence": "yearly", "remove_after_finish": False}
     manager._editing_key = "0000-05-05"
-    manager._on_edit_saved("به‌روز", RECURRENCE_YEARLY, True)   # flag must be dropped
+    manager._on_edit_saved("به‌روز", RECURRENCE_YEARLY, True, None)   # flag must be dropped
     assert manager.controller.user_events["0000-05-05"]["remove_after_finish"] is False
 
 
@@ -396,7 +405,7 @@ def test_manager_adds_a_one_time_beside_a_yearly_event_on_the_same_day(manager, 
     manager._editing_key = None
     manager.event_input_widget.event_date = lambda: jdatetime.date(1405, 8, 1)
 
-    manager._on_edit_saved("یک‌بار", RECURRENCE_NONE, False)
+    manager._on_edit_saved("یک‌بار", RECURRENCE_NONE, False, None)
 
     assert asked == []
     assert set(manager.user_events) == {"0000-08-01", "1405-08-01"}
@@ -412,7 +421,7 @@ def test_manager_adds_a_monthly_beside_a_one_time_event_on_the_same_day(manager,
     manager._editing_key = None
     manager.event_input_widget.event_date = lambda: jdatetime.date(1405, 8, 1)
 
-    manager._on_edit_saved("Pay bills", RECURRENCE_MONTHLY, False)
+    manager._on_edit_saved("Pay bills", RECURRENCE_MONTHLY, False, None)
 
     assert asked == []
     assert set(manager.user_events) == {"1405-08-01", "0000-00-01"}
@@ -428,7 +437,7 @@ def test_manager_adds_a_yearly_beside_a_one_time_event_on_the_same_day(manager, 
     manager._editing_key = None
     manager.event_input_widget.event_date = lambda: jdatetime.date(1405, 8, 1)
 
-    manager._on_edit_saved("Dentist", RECURRENCE_YEARLY, False)
+    manager._on_edit_saved("Dentist", RECURRENCE_YEARLY, False, None)
 
     assert asked == []
     assert set(manager.user_events) == {"1405-08-01", "0000-08-01"}
@@ -442,7 +451,7 @@ def test_manager_adds_a_one_time_beside_a_monthly_event_on_the_same_day(manager,
     manager._editing_key = None
     manager.event_input_widget.event_date = lambda: jdatetime.date(1405, 8, 1)
 
-    manager._on_edit_saved("Doctor", RECURRENCE_NONE, False)
+    manager._on_edit_saved("Doctor", RECURRENCE_NONE, False, None)
 
     assert asked == []
     assert set(manager.user_events) == {"0000-00-01", "1405-08-01"}
@@ -458,7 +467,7 @@ def test_manager_asks_before_replacing_the_same_recurrence_on_the_same_day(manag
     manager._editing_key = None
     manager.event_input_widget.event_date = lambda: jdatetime.date(1405, 8, 1)
 
-    manager._on_edit_saved("تازه", RECURRENCE_NONE, False)
+    manager._on_edit_saved("تازه", RECURRENCE_NONE, False, None)
 
     assert asked == [["1405-08-01"]]
     assert list(manager.user_events) == ["1405-08-01"]
@@ -476,7 +485,7 @@ def test_manager_re_adding_a_monthly_replaces_it_on_its_own_anchor(manager, monk
     manager._editing_key = None
     manager.event_input_widget.event_date = lambda: jdatetime.date(1405, 7, 30)
 
-    manager._on_edit_saved("تازه", RECURRENCE_MONTHLY, False)
+    manager._on_edit_saved("تازه", RECURRENCE_MONTHLY, False, None)
 
     assert asked == [["0000-00-31"]]
     assert list(manager.user_events) == ["0000-00-31"]
@@ -490,7 +499,7 @@ def test_manager_declining_the_replace_keeps_the_stored_event(manager, monkeypat
     manager._editing_key = None
     manager.event_input_widget.event_date = lambda: jdatetime.date(1405, 8, 1)
 
-    manager._on_edit_saved("سالانه تازه", RECURRENCE_YEARLY, False)
+    manager._on_edit_saved("سالانه تازه", RECURRENCE_YEARLY, False, None)
 
     assert list(manager.user_events) == ["0000-08-01"]
 
@@ -507,7 +516,7 @@ def test_manager_moving_onto_another_events_day_replaces_it(manager, monkeypatch
     manager._on_edit_requested("1404-05-05")
     manager.event_input_widget.event_date = lambda: jdatetime.date(1405, 8, 1)
 
-    manager._on_edit_saved("یک‌بار", RECURRENCE_NONE, False)
+    manager._on_edit_saved("یک‌بار", RECURRENCE_NONE, False, None)
 
     assert asked == [["0000-08-01"]]
     assert list(manager.user_events) == ["1405-08-01"]
@@ -528,7 +537,7 @@ def test_manager_moving_onto_a_date_with_two_events_asks_about_both(manager, mon
     manager._on_edit_requested("1405-09-01")
     manager.event_input_widget.event_date = lambda: jdatetime.date(1405, 8, 1)
 
-    manager._on_edit_saved("جابه‌جا شد", RECURRENCE_NONE, False)
+    manager._on_edit_saved("جابه‌جا شد", RECURRENCE_NONE, False, None)
 
     assert asked == [["0000-08-01", "1405-08-01"]]
     assert list(manager.user_events) == ["1405-08-01"]
@@ -555,7 +564,7 @@ def test_manager_leaves_a_save_whose_confirmation_outlived_its_snapshot(manager,
         return True
 
     monkeypatch.setattr(manager, "_confirm_replace", confirm_while_the_store_moves)
-    manager._on_edit_saved("جابه‌جا شد", RECURRENCE_NONE, False)
+    manager._on_edit_saved("جابه‌جا شد", RECURRENCE_NONE, False, None)
 
     assert confirmed == [["0000-08-01"]]
     # The move never happened: no key was written and the edited one survives.
@@ -569,7 +578,7 @@ def test_manager_unchanged_save_keeps_a_clamped_anchor(manager):
                                          "remove_after_finish": False}
     manager._on_edit_requested("0000-00-31")
 
-    manager._on_edit_saved("پایان ماه ویرایش‌شده", RECURRENCE_MONTHLY, False)
+    manager._on_edit_saved("پایان ماه ویرایش‌شده", RECURRENCE_MONTHLY, False, None)
 
     assert list(manager.user_events) == ["0000-00-31"]
     assert manager.user_events["0000-00-31"]["text"] == "پایان ماه ویرایش‌شده"
@@ -581,14 +590,14 @@ def test_manager_moving_the_date_reanchors_the_event(manager):
     manager._on_edit_requested("0000-00-31")
     manager.event_input_widget.event_date = lambda: jdatetime.date(1405, 3, 15)
 
-    manager._on_edit_saved("پایان ماه", RECURRENCE_MONTHLY, False)
+    manager._on_edit_saved("پایان ماه", RECURRENCE_MONTHLY, False, None)
 
     assert list(manager.user_events) == ["0000-00-15"]
 
 
 def test_manager_edit_preserves_an_imported_reminder(manager):
-    """The editor has no reminder controls yet, so a text-only edit must keep
-    the stored entry's reminder through the whole-record upsert and save."""
+    """A text-only edit saves the event's reminder through the whole-record
+    upsert and disk write."""
     import json
     reminder = {"days_before": 2, "time": "09:00"}
     manager.user_events["1405-09-01"] = {
@@ -596,7 +605,7 @@ def test_manager_edit_preserves_an_imported_reminder(manager):
         "remove_after_finish": False, "reminder": reminder,
     }
     manager._on_edit_requested("1405-09-01")
-    manager._on_edit_saved("داروی جدید", RECURRENCE_NONE, False)
+    manager._on_edit_saved("داروی جدید", RECURRENCE_NONE, False, reminder)
 
     saved = json.loads(APP_CONFIG.USER_EVENTS_FILE_PATH.read_text(encoding="utf-8"))
     entry = saved["events"]["1405-09-01"]
@@ -611,7 +620,7 @@ def test_manager_recurrence_change_keeps_the_events_own_reminder(manager):
         "remove_after_finish": False, "reminder": reminder,
     }
     manager._on_edit_requested("1405-08-01")
-    manager._on_edit_saved("یادآوری", RECURRENCE_YEARLY, False)
+    manager._on_edit_saved("یادآوری", RECURRENCE_YEARLY, False, reminder)
 
     assert list(manager.user_events) == ["0000-08-01"]
     assert manager.user_events["0000-08-01"]["reminder"] == reminder
@@ -633,7 +642,7 @@ def test_manager_move_keeps_the_source_reminder_not_the_replaced_events(manager,
     }
     manager._on_edit_requested("1405-09-01")
     manager.event_input_widget.event_date = lambda: jdatetime.date(1405, 8, 1)
-    manager._on_edit_saved("منبع", RECURRENCE_NONE, False)
+    manager._on_edit_saved("منبع", RECURRENCE_NONE, False, source_reminder)
 
     assert list(manager.user_events) == ["1405-08-01"]
     assert manager.user_events["1405-08-01"]["reminder"] == source_reminder
@@ -658,7 +667,7 @@ def test_manager_add_flow_creates_today_event(manager):
     assert manager._editing_key is None
     picked = manager.event_input_widget.event_date()
     assert picked == jdatetime.date.today()
-    manager._on_edit_saved("رویداد تازه", RECURRENCE_NONE, False)
+    manager._on_edit_saved("رویداد تازه", RECURRENCE_NONE, False, None)
     key = jdatetime.date.today().strftime("%Y-%m-%d")
     assert manager.controller.user_events[key]["text"] == "رویداد تازه"
     assert not manager.event_input_widget.isVisible()
@@ -671,7 +680,7 @@ def test_manager_add_flow_picked_date(manager):
     widget.year_input.setText(to_persian_digits(1403))
     widget.month_combo.setCurrentIndex(widget.month_combo.findData(1))
     widget.day_combo.setCurrentIndex(widget.day_combo.findData(1))
-    manager._on_edit_saved("نوروز", RECURRENCE_NONE, False)
+    manager._on_edit_saved("نوروز", RECURRENCE_NONE, False, None)
     assert manager.controller.user_events["1403-01-01"]["text"] == "نوروز"
 
 
@@ -692,7 +701,7 @@ def test_manager_add_flow_recurring_drops_auto_delete(manager):
     manager._on_add_requested()
     manager.event_input_widget.recurrence_combo.setCurrentIndex(
         manager.event_input_widget.recurrence_combo.findText("ماهانه"))
-    manager._on_edit_saved("ماهانه تازه", RECURRENCE_MONTHLY, True)
+    manager._on_edit_saved("ماهانه تازه", RECURRENCE_MONTHLY, True, None)
     today = jdatetime.date.today()
     key = make_event_key(today, RECURRENCE_MONTHLY)
     assert manager.controller.user_events[key]["remove_after_finish"] is False
@@ -704,7 +713,7 @@ def test_manager_add_replace_confirmed(manager, monkeypatch):
     manager.controller.add_user_event(today, "قدیمی", "none", False)
     manager._on_add_requested()
     monkeypatch.setattr(manager, "_confirm_replace", lambda keys: True)
-    manager._on_edit_saved("جایگزین", RECURRENCE_NONE, False)
+    manager._on_edit_saved("جایگزین", RECURRENCE_NONE, False, None)
     assert manager.controller.user_events[key]["text"] == "جایگزین"
 
 
@@ -714,7 +723,7 @@ def test_manager_add_replace_declined(manager, monkeypatch):
     manager.controller.add_user_event(today, "قدیمی", "none", False)
     manager._on_add_requested()
     monkeypatch.setattr(manager, "_confirm_replace", lambda keys: False)
-    manager._on_edit_saved("جایگزین", RECURRENCE_NONE, False)
+    manager._on_edit_saved("جایگزین", RECURRENCE_NONE, False, None)
     assert manager.controller.user_events[key]["text"] == "قدیمی"
 
 
@@ -736,7 +745,7 @@ def test_manager_edit_shows_prefilled_date_selector(manager):
     # Move the event to day 15 and save; the store key must be re-anchored.
     widget = manager.event_input_widget
     widget.day_combo.setCurrentIndex(14)
-    manager._on_edit_saved("برای ویرایش", "none", False)
+    manager._on_edit_saved("برای ویرایش", "none", False, None)
     new_key = make_event_key(anchor.replace(day=15), "none")
     assert new_key in manager.controller.user_events
     assert key not in manager.controller.user_events
@@ -770,18 +779,491 @@ def test_event_input_text_edit_has_multi_line_minimum():
     assert widget.text_edit.minimumHeight() >= 40
 
 
-def test_calendar_event_overlay_restored_to_original_size(tray):
-    """The calendar editor overlay is back at the original compact size
-    (upstream used 230px; the added recurrence row costs ~15px more)."""
+def test_calendar_event_overlay_fits_inside_the_fixed_window(tray):
+    """The editor overlay sizes itself from its own content, capped to the
+    band below the drag strip - the popup window itself never changes
+    size for the editor (the user's ask: the card may resize, but stays
+    inside the calendar)."""
     calendar = tray.calendar_widget
     calendar.show()
     calendar._show_event_input_widget(jdatetime.date.today())
     try:
-        assert calendar.event_input_widget.isVisible()
-        assert 230 <= calendar.event_input_widget.height() <= 250
-        assert calendar.event_input_widget.width() == calendar.width() - 40
+        assert (calendar.width(), calendar.height()) == (
+            APP_CONFIG.CALENDAR_WIDTH, APP_CONFIG.CALENDAR_HEIGHT)
+        editor = calendar.event_input_widget
+        assert editor.isVisible()
+        width = calendar.width() - 2 * PersianCalendarWidget.EDITOR_SIDE_PAD_PX
+        band = (calendar.height() - PersianCalendarWidget.EDITOR_TOP_PAD_PX
+                - PersianCalendarWidget.EDITOR_BOTTOM_PAD_PX)
+        assert editor.width() == width
+        assert editor.height() == min(editor.fitted_height(width), band)
+        assert editor.geometry().bottom() <= calendar.height() \
+            - PersianCalendarWidget.EDITOR_BOTTOM_PAD_PX
+        assert editor.y() >= PersianCalendarWidget.EDITOR_TOP_PAD_PX
     finally:
         calendar._hide_event_input_widget()
+
+
+def test_calendar_editor_toggle_cycles_are_drift_free(tray):
+    """The reminder toggle re-fits the overlay, and every on/off cycle
+    lands the editor on exactly its starting geometry with the window
+    still at its natural size - the fit is idempotent by construction."""
+    calendar = tray.calendar_widget
+    calendar.show()
+    calendar._show_event_input_widget(jdatetime.date.today())
+    try:
+        editor = calendar.event_input_widget
+        start = editor.geometry()
+        window_start = (calendar.width(), calendar.height())
+        for checked in (True, False, True, False):
+            editor.reminder_checkbox.setChecked(checked)
+        assert editor.geometry() == start
+        assert (calendar.width(), calendar.height()) == window_start
+    finally:
+        calendar._hide_event_input_widget()
+
+
+def test_manager_editor_overlay_keeps_margins_in_its_tallest_state(manager):
+    """R4: the tallest honest state (reminder on, the custom lead row
+    open, the daily row visible) hints TALLER than the fixed 528px window,
+    and the old fit capped at the window itself - the overlay landed
+    edge-to-edge over the drag strip. The fit keeps a margin on every
+    side now. R10's always-visible chip row grows that state, and S7
+    removed the reserved limit line: the state's fitted hint overflows
+    the 512px cap (probed 610 at the manager width with the bundled
+    font) while its own minimum sits below it, so the stretch-priority
+    text box absorbs the difference and the margins stay whole."""
+    editor = manager.event_input_widget
+    manager._on_add_requested()
+    # A future date raises the firable ceiling to the full 30 days the
+    # tallest state needs (today's date caps the leads at none).
+    editor.date_row.set_date(jdatetime.date.today() + jdatetime.timedelta(days=60))
+    QApplication.processEvents()
+    editor.reminder_checkbox.setChecked(True)
+    QApplication.processEvents()
+    picker = editor.lead_picker
+    picker._custom_chip.click()
+    # A4: the notice answers a refused attempt, so the tallest state types
+    # past the ceiling (the live clamp shows 30) rather than picking 30.
+    picker._value_edit.setText(to_persian_digits("99"))
+    picker._commit_typed()
+    QApplication.processEvents()
+    assert picker.value() == 30 and picker._stepper_open
+    assert editor.daily_checkbox.isVisibleTo(editor)
+    # The refused attempt names its notice - hosted by the summary line
+    # since S7, so the state spends no row on it.
+    assert picker.limit_message()
+
+    manager._fit_event_editor_overlay()
+    geom = editor.geometry()
+    margin = manager.EDITOR_OVERLAY_MARGIN_PX
+    assert geom.top() >= margin
+    assert manager.height() - geom.bottom() >= margin
+    assert geom.left() >= margin
+    assert manager.width() - geom.right() >= margin
+    # The cap never squeezes the overlay below what its rows need: the
+    # editor's own minimum fits the cap, so the text box is what yields.
+    assert geom.height() >= editor.minimumSizeHint().height()
+    assert editor.text_edit.height() >= editor.text_edit.minimumHeight()
+
+
+def test_the_recurrence_row_keeps_its_own_metrics(manager):
+    """F3 + K8: «تکرار» is the row the user knows - 34 px tall, the combo at
+    its fitted 112x34 and 10 px of air above and below. The shared label
+    column widened the label BOX (its right edge aligned with «تاریخ:» and
+    «یادآوری:»), and the grid's one gap puts the combo 12 px past it; the
+    row's own numbers never moved with either and are pinned here so a
+    future re-layout cannot quietly trade them again."""
+    editor = manager.event_input_widget
+    manager._on_add_requested()
+    QApplication.processEvents()
+    editor.layout().activate()
+    combo = editor.recurrence_combo
+    labels = (*editor._reminder_row_labels, editor.date_row.row_label)
+    label = next(w for w in labels if w.text() == "تکرار:")
+    row = combo.geometry()
+    assert combo.height() == 34 and label.height() == 34
+    assert combo.width() == 112
+    assert label.y() == row.y()
+    assert label.x() - (row.x() + row.width()) == 12
+    assert combo.y() - (editor.text_edit.y() + editor.text_edit.height()) == 10
+    assert (editor.remove_after_finish_checkbox.y()
+            - (combo.y() + combo.height())) == 10
+    # One label column: equal widths, one shared right edge at the
+    # editor's content margin.
+    widths = {w.width() for w in labels}
+    assert len(widths) == 1
+    rights = {w.mapTo(editor, QPoint(w.width(), 0)).x() for w in labels}
+    assert rights == {editor.width() - 15}
+
+
+def test_manager_stepper_rides_the_chip_row_without_moving_the_card(manager):
+    """S8: the wide editor's stepper rides the chip row's line - opening
+    it changes neither the editor's fitted height nor its geometry (no
+    re-fit), and the «هر روز» row and the summary keep their seat under
+    the controls."""
+    editor = manager.event_input_widget
+    manager._on_add_requested()
+    editor.date_row.set_date(jdatetime.date.today() + jdatetime.timedelta(days=60))
+    QApplication.processEvents()
+    editor.reminder_checkbox.setChecked(True)
+    QApplication.processEvents()
+    picker = editor.lead_picker
+    picker._chips[1].click()
+    QApplication.processEvents()
+    manager._fit_event_editor_overlay()
+    QApplication.processEvents()
+    panel = editor.lead_panel
+    fitted = editor.fitted_height(editor.width())
+    card = editor.geometry()
+    daily = panel.daily_row.geometry()
+    summary = panel.summary_label.geometry()
+    picker_height = picker.height()
+    assert panel.daily_row.isVisibleTo(panel)
+    picker._custom_chip.click()
+    QApplication.processEvents()
+    assert picker._stepper.isVisibleTo(editor)
+    assert picker.height() == picker_height
+    assert editor.fitted_height(editor.width()) == fitted
+    assert editor.geometry() == card
+    assert panel.daily_row.geometry() == daily
+    assert panel.summary_label.geometry() == summary
+    assert (panel.daily_row.width() == panel.width()
+            and panel.daily_row.x() == 0)
+    # One line: the stepper shares the chips' y, never a second row.
+    assert (picker._stepper.mapTo(picker, QPoint(0, 0)).y()
+            == picker._chips_host.mapTo(picker, QPoint(0, 0)).y())
+
+
+def test_the_manager_editor_summary_holds_its_line_while_the_clock_is_typed(
+        manager):
+    """R4: the wide editor's summary line is a standing slot.
+
+    A torn clock is no reminder value, and the line used to leave with it:
+    its row collapsed and the stretch text box grew into the freed space,
+    so the whole reminder block jumped under the cursor on every keystroke.
+    The line now keeps the last live wording in a fixed one-line slot:
+    typing, stepping and deleting digits move nothing, and the line is
+    never empty while the reminder is ticked."""
+    editor = manager.event_input_widget
+    manager._on_add_requested()
+    editor.date_row.set_date(jdatetime.date.today() + jdatetime.timedelta(days=60))
+    QApplication.processEvents()
+    editor.reminder_checkbox.setChecked(True)
+    QApplication.processEvents()
+    manager._fit_event_editor_overlay()
+    QApplication.processEvents()
+
+    label = editor.reminder_hint_label
+    fields = editor.time_field
+    width = editor.width()
+    assert label.isVisibleTo(editor) and label.text()
+    settled = {
+        "overlay": editor.height(),
+        "fitted": editor.fitted_height(width),
+        "seat": label.mapTo(editor, QPoint(0, 0)).y(),
+        "line": label.height(),
+        "text_box": editor.text_edit.height(),
+    }
+    texts = []
+    heights = []
+
+    def after(target, key_text=None, key_code=None):
+        if key_text is not None:
+            QTest.keyClicks(target, key_text)
+        else:
+            QTest.keyClick(target, key_code)
+        QApplication.processEvents()
+        # The line never leaves and never blanks while the reminder is on.
+        assert label.isVisibleTo(editor)
+        assert label.text()
+        # Nothing above the line moved: the overlay, the line's seat, the
+        # line's own box and the text box it borders all stand still.
+        assert editor.height() == settled["overlay"]
+        assert editor.fitted_height(width) == settled["fitted"]
+        assert label.mapTo(editor, QPoint(0, 0)).y() == settled["seat"]
+        assert label.height() == settled["line"]
+        assert editor.text_edit.height() == settled["text_box"]
+        texts.append(label.text())
+        heights.append(editor.height())
+
+    hour, minute = fields._hour_cell, fields._minute_cell
+    hour.setFocus()
+    QApplication.processEvents()
+    # «1» tears the hour, «19» completes it and walks to the minute; the
+    # minute then tears and completes the same way; «5»/«50» repeat it.
+    after(hour, key_text="1")
+    after(hour, key_text="9")
+    assert fields.time() == "19:00"
+    after(minute, key_text="1")
+    after(minute, key_text="9")
+    assert fields.time() == "19:19"
+    after(minute, key_text="5")
+    after(minute, key_text="0")
+    assert fields.time() == "19:50"
+    # Backspace to empty: the line stands through every half-erased step.
+    after(minute, key_code=Qt.Key.Key_Backspace)
+    after(minute, key_code=Qt.Key.Key_Backspace)
+    after(minute, key_code=Qt.Key.Key_Backspace)
+    assert fields.time() is None
+    # Arrow stepping out of a torn minute (and back).
+    hour.setFocus()
+    QApplication.processEvents()
+    after(hour, key_code=Qt.Key.Key_Up)
+    after(hour, key_code=Qt.Key.Key_Down)
+    assert fields.time() is None
+    # A paste fills both cells in one user act.
+    QApplication.clipboard().setText("07:45")
+    try:
+        after(hour, key_code=Qt.Key.Key_Up)
+        hour.setFocus()
+        QApplication.processEvents()
+        QTest.keyClick(hour, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+        QApplication.processEvents()
+        assert label.isVisibleTo(editor) and label.text()
+        assert editor.text_edit.height() == settled["text_box"]
+        texts.append(label.text())
+        heights.append(editor.height())
+    finally:
+        QApplication.clipboard().clear()
+    assert fields.time() == "07:45"
+    assert len(set(heights)) == 1
+    # Only an unticked reminder takes the line down - the checkbox is the
+    # reminder's one visible truth.
+    editor.reminder_checkbox.setChecked(False)
+    QApplication.processEvents()
+    assert not label.isVisibleTo(editor)
+    assert editor.fitted_height(width) < settled["fitted"]
+
+
+def _compact_content_gap(editor):
+    """The real gap between the lowest visible content row and the buttons.
+
+    Measured from painted geometry, not the editor's own hint: a stale
+    stack pin or a cached section layout can make ``fitted_height`` and
+    the rows agree on the wrong number, which is exactly the blank line
+    this measures."""
+    stack = editor._reminder_stack
+    on_sub = stack.currentWidget() is editor._reminder_scroll
+    summary = (editor._subpage_summary_label if on_sub
+               else editor.reminder_hint_label)
+    bottoms = [
+        widget.mapTo(editor, widget.rect().bottomLeft()).y()
+        for widget in (summary, editor.daily_row)
+        if widget.isVisibleTo(editor)
+    ]
+    button_top = editor.save_button.mapTo(
+        editor, editor.save_button.rect().topLeft()).y()
+    return button_top - max(bottoms)
+
+
+def _assert_compact_card_settled(editor, expected_gap):
+    stack = editor._reminder_stack
+    on_sub = stack.currentWidget() is editor._reminder_scroll
+    summary = (editor._subpage_summary_label if on_sub
+               else editor.reminder_hint_label)
+    needed = editor._summary_wrap_height(summary.text(), summary.width())
+    assert summary.height() == needed
+    assert stack.height() == stack._pinned_height
+    assert _compact_content_gap(editor) == expected_gap
+
+
+def _fresh_compact_gap(qtbot):
+    """The gap a freshly built compact card carries in the same state.
+
+    The gap is the layout's own: content changes can grow or shrink the
+    rows but never the space between the last row and the buttons. A
+    fresh card's number is therefore the honest reference for every
+    settled state."""
+    fresh = EventInputWidget()
+    qtbot.addWidget(fresh)
+    fresh.show()
+    anchor = jdatetime.date.today() + jdatetime.timedelta(days=40)
+    fresh.set_data("متن", RECURRENCE_NONE, False, anchor=anchor,
+                   reminder={"days_before": 2, "time": "19:50"})
+    QApplication.processEvents()
+    fresh.resize(265, fresh.fitted_height(265))
+    QApplication.processEvents()
+    fresh._open_reminder_page()
+    QApplication.processEvents()
+    qtbot.mouseClick(fresh.lead_picker._custom_chip, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    fresh.lead_picker.set_value(29)
+    QApplication.processEvents()
+    fresh.resize(265, fresh.fitted_height(265))
+    QApplication.processEvents()
+    gap = _compact_content_gap(fresh)
+    # The reference window must not hold activation: a click in the real
+    # popup only focuses its field while that window is the active one.
+    fresh.close()
+    QApplication.processEvents()
+    return gap
+
+
+def test_the_compact_card_leaves_no_blank_line_after_picker_actions(calendar,
+                                                                    qtbot):
+    """K4: the reported blank line came from a section layout nested in
+    the reminder panel keeping the picker's transient two-row hint - the
+    page's minimum carried a hidden stepper row under the summary until
+    the next minute tick. Every path that changes the picker, the
+    stepper, the daily row or the summary must leave the same gap a fresh
+    card carries: typing in the box and pressing Enter, stepping with
+    +/-, opening and closing the stepper, picking a preset, ticking the
+    daily row, and the minute tick."""
+    calendar._show_event_input_widget(
+        jdatetime.date.today() + jdatetime.timedelta(days=40))
+    QApplication.processEvents()
+    calendar.activateWindow()
+    QApplication.processEvents()
+    editor = calendar.event_input_widget
+    try:
+        expected = _fresh_compact_gap(qtbot)
+        calendar.activateWindow()
+        QApplication.processEvents()
+        qtbot.mouseClick(editor.reminder_checkbox, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        qtbot.mouseClick(editor._reminder_pill, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert editor._reminder_stack.currentWidget() \
+            is editor._reminder_scroll
+        picker = editor.lead_picker
+        qtbot.mouseClick(picker._custom_chip, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert picker._stepper_open
+        _assert_compact_card_settled(editor, expected)
+
+        edit = picker._value_edit
+        for digits in ("5", "30", "29"):
+            qtbot.mouseClick(edit, Qt.MouseButton.LeftButton)
+            assert edit.hasFocus()
+            assert edit.selectedText() == edit.text()
+            QTest.keyClicks(edit, digits)
+            QTest.keyClick(edit, Qt.Key.Key_Return)
+            QApplication.processEvents()
+            assert edit.hasFocus()
+            assert picker.value() == int(digits)
+            _assert_compact_card_settled(editor, expected)
+
+        stepped = picker.value()
+        qtbot.mouseClick(picker._plus_button, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert picker.value() == stepped + 1
+        _assert_compact_card_settled(editor, expected)
+        qtbot.mouseClick(picker._minus_button, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert picker.value() == stepped
+        _assert_compact_card_settled(editor, expected)
+
+        # A preset pick is the stepper's return; «…» opens it again.
+        qtbot.mouseClick(picker._chips[1], Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert not picker._stepper_open
+        _assert_compact_card_settled(editor, expected)
+        qtbot.mouseClick(picker._custom_chip, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert picker._stepper_open
+        _assert_compact_card_settled(editor, expected)
+
+        qtbot.mouseClick(editor.daily_checkbox, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert editor.daily_checkbox.isChecked()
+        _assert_compact_card_settled(editor, expected)
+        qtbot.mouseClick(editor.daily_checkbox, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert not editor.daily_checkbox.isChecked()
+        _assert_compact_card_settled(editor, expected)
+
+        # The minute tick is the path that used to be the only cure: it
+        # must leave a settled card, not be needed to settle one.
+        editor._update_reminder_hint()
+        QApplication.processEvents()
+        _assert_compact_card_settled(editor, expected)
+    finally:
+        calendar._hide_event_input_widget()
+
+
+def test_the_wide_editor_measure_keeps_no_transient_picker_row(manager):
+    """K4 in the wide shape: the same shared invalidation covers the
+    manager editor's fit. After the typing sequence that used to leave a
+    transient two-row picker hint in the panel's section layout, the fit
+    the overlay reads is the live layout's own measure."""
+    editor = manager.event_input_widget
+    manager._on_add_requested()
+    editor.date_row.set_date(jdatetime.date.today() + jdatetime.timedelta(days=60))
+    QApplication.processEvents()
+    editor.reminder_checkbox.setChecked(True)
+    QApplication.processEvents()
+    picker = editor.lead_picker
+    qtbot_click = None
+    qtbot_click = picker._custom_chip.click
+    qtbot_click()
+    QApplication.processEvents()
+    assert picker._stepper_open
+    edit = picker._value_edit
+    for digits in ("5", "30", "29"):
+        edit.setFocus()
+        edit.selectAll()
+        QTest.keyClicks(edit, digits)
+        QTest.keyClick(edit, Qt.Key.Key_Return)
+        QApplication.processEvents()
+        assert picker.value() == int(digits)
+        fitted = editor.fitted_height(editor.width())
+        assert fitted == editor.layout().sizeHint().height()
+    # The panel's lead section carries the picker's live hint, never the
+    # stepper's transient one: the editor's height is the rows' own.
+    lead_section = editor.lead_panel.layout().itemAt(0).layout()
+    heading = editor.lead_panel.lead_heading
+    gap = lead_section.spacing()
+    assert lead_section.sizeHint().height() == (
+        heading.sizeHint().height() + gap + picker.sizeHint().height())
+
+
+def test_calendar_editor_anchor_keeps_the_toggle_row_still(tray):
+    """The card anchors below the drag strip and its height follows the
+    reminder state (C2): the «یادآوری» row the cursor is on never moves -
+    nothing above it changes and the top edge stays put - the card grows
+    DOWNWARD when the reminder turns on (the bottom edge is the only edge
+    that moves), and unchecking shrinks it back to the off height."""
+    calendar = tray.calendar_widget
+    calendar.show()
+    calendar._show_event_input_widget(jdatetime.date.today())
+    try:
+        editor = calendar.event_input_widget
+        checkbox = editor.reminder_checkbox
+        assert editor.y() == PersianCalendarWidget.EDITOR_TOP_PAD_PX
+        off = checkbox.mapTo(calendar, checkbox.rect().topLeft()).y()
+        off_height = editor.height()
+        checkbox.setChecked(True)
+        QApplication.processEvents()
+        assert editor.y() == PersianCalendarWidget.EDITOR_TOP_PAD_PX
+        on = checkbox.mapTo(calendar, checkbox.rect().topLeft()).y()
+        assert on == off
+        # C2: the checked state shows the pill and the summary line,
+        # growing the card downward - the old constant card is gone.
+        assert editor.height() > off_height
+        checkbox.setChecked(False)
+        QApplication.processEvents()
+        assert editor.height() == off_height
+    finally:
+        calendar._hide_event_input_widget()
+
+
+def test_manager_event_overlay_fits_inside_the_fixed_window(manager):
+    """The manager editor follows the reminder block's shape inside its
+    own fixed frame: the overlay's height tracks the fitted hint, capped
+    to the window minus a margin on every side (the tallest honest state
+    hints taller than the frame itself), and the frame never moves."""
+    manager._on_add_requested()
+    editor = manager.event_input_widget
+    width = manager.width() - 60
+    cap = manager.height() - 2 * manager.EDITOR_OVERLAY_MARGIN_PX
+    assert editor.height() == min(editor.fitted_height(width), cap)
+    frame = (manager.width(), manager.height())
+    editor.reminder_checkbox.setChecked(True)
+    assert editor.height() == min(editor.fitted_height(width), cap)
+    assert editor.height() >= editor.layout().minimumSize().height()
+    editor.reminder_checkbox.setChecked(False)
+    assert (manager.width(), manager.height()) == frame
 
 
 def test_event_input_recurrence_combo_sized_to_contents():
@@ -1164,6 +1646,70 @@ def test_manager_past_filter_shows_recurring_even_when_hiding_past(manager):
               for i in range(manager.rows_layout.count() - 1)
               if manager.rows_layout.itemAt(i).widget() is not None]
     assert "سالانه" in labels
+
+
+def _manager_row_labels(manager):
+    return [manager.rows_layout.itemAt(i).widget().text_label.text()
+            for i in range(manager.rows_layout.count() - 1)
+            if manager.rows_layout.itemAt(i).widget() is not None]
+
+
+def test_the_show_past_filter_starts_checked_on_a_fresh_store(tray, qtbot):
+    """A pristine store lists everything and nothing is written: hiding past
+    events is the user's own act, not a default the app persists for them."""
+    assert tray.settings.value(APP_CONFIG.EVENTS_SHOW_PAST_SETTING_KEY, None) is None
+    window = EventManagerWindow(tray)
+    qtbot.addWidget(window)
+    window.show()
+    QApplication.processEvents()
+    assert window.past_checkbox.isChecked() is True
+    assert tray.settings.value(APP_CONFIG.EVENTS_SHOW_PAST_SETTING_KEY, None) is None
+
+
+def test_a_junk_show_past_value_reads_as_the_default(tray, qtbot):
+    """A hand-edited store cannot leave the filter in a half state: anything
+    that is not a real bool reads as the True default."""
+    tray.settings.setValue(APP_CONFIG.EVENTS_SHOW_PAST_SETTING_KEY, "yes")
+    window = EventManagerWindow(tray)
+    qtbot.addWidget(window)
+    window.show()
+    QApplication.processEvents()
+    assert window.past_checkbox.isChecked() is True
+
+
+def test_the_show_past_filter_survives_a_reopen(tray, qtbot):
+    """Untick, close, reopen through the tray opener: the filter is still off
+    and the passed event is still hidden; ticking it back writes True."""
+    today = jdatetime.date.today()
+    yesterday = today - datetime.timedelta(days=1)
+    tray.add_user_event(yesterday, "گذشته", "none", False)
+    tray.add_user_event(today, "امروز", "none", False)
+
+    tray._open_event_manager()
+    window = tray.event_manager_window
+    qtbot.addWidget(window)
+    QApplication.processEvents()
+    assert "گذشته" in _manager_row_labels(window)
+
+    QTest.mouseClick(window.past_checkbox, Qt.MouseButton.LeftButton)
+    assert window.past_checkbox.isChecked() is False
+    assert tray.settings.value(APP_CONFIG.EVENTS_SHOW_PAST_SETTING_KEY, None) is False
+    assert "گذشته" not in _manager_row_labels(window)
+
+    window.close()
+    QApplication.processEvents()
+    tray._open_event_manager()
+    reopened = tray.event_manager_window
+    qtbot.addWidget(reopened)
+    QApplication.processEvents()
+    assert reopened is not window
+    assert reopened.past_checkbox.isChecked() is False
+    assert "گذشته" not in _manager_row_labels(reopened)
+
+    QTest.mouseClick(reopened.past_checkbox, Qt.MouseButton.LeftButton)
+    assert reopened.past_checkbox.isChecked() is True
+    assert tray.settings.value(APP_CONFIG.EVENTS_SHOW_PAST_SETTING_KEY, None) is True
+    assert "گذشته" in _manager_row_labels(reopened)
 
 
 # --- themed confirmation dialog ---
@@ -1557,7 +2103,7 @@ def test_event_recurring_saves_even_with_unusable_year(manager):
     widget = manager.event_input_widget
     widget.recurrence_combo.setCurrentIndex(widget.recurrence_combo.findText("ماهانه"))
     widget.year_input.setText(to_persian_digits(9999))  # greyed, out of range
-    manager._on_edit_saved("روز ماه", RECURRENCE_MONTHLY, False)
+    manager._on_edit_saved("روز ماه", RECURRENCE_MONTHLY, False, None)
     today = jdatetime.date.today()
     assert manager.controller.user_events[make_event_key(today, RECURRENCE_MONTHLY)]["text"] == "روز ماه"
 
@@ -1646,6 +2192,420 @@ def test_manager_hide_window_tears_down_overlay(manager):
     assert not manager.overlay_blocker.isVisible()
 
 
+def test_minimizing_the_manager_keeps_its_editor(manager):
+    """R1: Qt fires hideEvent for a minimize too, and the teardown it
+    carried used to close the open editor. The teardown is gated on
+    ``isMinimized()``: the hidden-with-minimize-flag shape Windows
+    delivers keeps the editor, its draft text and the scrim, and the
+    restore brings them back exactly as left - while the real hide
+    (the test above) still tears everything down."""
+    manager._on_add_requested()
+    editor = manager.event_input_widget
+    editor.text_edit.setPlainText("پیش نویس")
+    QApplication.processEvents()
+    assert editor.isVisibleTo(manager)
+    assert manager.overlay_blocker.isVisible()
+
+    manager.setWindowState(manager.windowState() | Qt.WindowState.WindowMinimized)
+    manager.hide()
+    QApplication.processEvents()
+    assert editor.isVisibleTo(manager)
+    assert manager.overlay_blocker.isVisibleTo(manager)
+
+    manager.setWindowState(Qt.WindowState.WindowNoState)
+    manager.showNormal()
+    QApplication.processEvents()
+    assert editor.isVisible()
+    assert editor.text_edit.toPlainText() == "پیش نویس"
+    assert manager.overlay_blocker.isVisible()
+    assert manager._editing_key is None
+
+    # A real hide (no minimize flag) still tears everything down.
+    manager.hide()
+    QApplication.processEvents()
+    assert not editor.isVisibleTo(manager)
+    assert not manager.overlay_blocker.isVisible()
+
+
+def _ink_columns(widget) -> list:
+    """The glyph's ink columns inside a widget, left to right.
+
+    A themed label paints no ground of its own, so what survives a grab is
+    the ink - the one way to ask where a caption actually reads."""
+    image = widget.grab().toImage()
+    columns = []
+    for x in range(image.width()):
+        for y in range(image.height()):
+            color = image.pixelColor(x, y)
+            if color.alpha() > 0 and color.value() > 90:
+                columns.append(x)
+                break
+    return columns
+
+
+def test_the_manager_editor_rows_share_one_form_grid(manager):
+    """K8 + O4 + R1: the wide editor keeps TWO edges, not one.
+
+    The captioned rows («تاریخ:», «تکرار:», «یادآوری:») keep the shared
+    label column - one width, one trailing widget edge at the editor's
+    content margin - and every caption's INK hugs its own control at the
+    same 12 px beat, so the shorter captions carry their slack at the
+    column's reading-start side and their right edges are ragged by
+    design. The bare rows carry no caption at all (their boxes are named
+    by the label column above them), so the caption column is the only
+    thing that ever insets a row: they run at the editor's own content
+    edge, flush with the text box and the title. Their vertical rhythm is
+    the one the date row and the text box already keep."""
+    manager._on_add_requested()
+    editor = manager.event_input_widget
+    QApplication.processEvents()
+    # The reminder is ON: the panel only has a geometry while it is shown,
+    # and the bare-row rule has to hold in the state the user reads it in.
+    editor.reminder_checkbox.setChecked(True)
+    QApplication.processEvents()
+    manager._fit_event_editor_overlay()
+    QApplication.processEvents()
+    editor.layout().activate()
+    QApplication.processEvents()
+
+    def box(widget):
+        origin = widget.mapTo(editor, QPoint(0, 0))
+        return origin.x(), origin.y(), widget.width(), widget.height()
+
+    def right_edge(widget):
+        return widget.mapTo(editor, QPoint(widget.width() - 1, 0)).x()
+
+    reminder_label, recurrence_label = editor._reminder_row_labels
+    date_label = editor.date_row.row_label
+    labels = (date_label, recurrence_label, reminder_label)
+    labelled = ((date_label, editor.year_input),
+                (recurrence_label, editor.recurrence_combo),
+                (reminder_label, editor.reminder_checkbox))
+    content_edge = right_edge(editor.text_edit)
+
+    # One label column: one widget width, one widget edge. The ink hugs
+    # each control instead: every caption's control-side ink gap is the
+    # same 12 px beat, and the captions' reading-start ends are ragged.
+    assert len({label.width() for label in labels}) == 1
+    assert {right_edge(label) for label in labels} == {content_edge}
+    ink_gaps = []
+    ink_starts = []
+    for label, control in labelled:
+        columns = _ink_columns(label)
+        assert columns, label.text()
+        ink_edge = label.mapTo(editor, QPoint(min(columns), 0)).x()
+        control_edge = control.mapTo(
+            editor, QPoint(control.width() - 1, 0)).x() + 1
+        ink_gaps.append(ink_edge - control_edge)
+        ink_starts.append(label.mapTo(editor, QPoint(max(columns), 0)).x())
+        label_x, label_y, _, label_h = box(label)
+        control_x, control_y, control_w, control_h = box(control)
+        assert abs((label_y + label_h / 2.0)
+                   - (control_y + control_h / 2.0)) <= 1
+    assert max(ink_gaps) - min(ink_gaps) <= 1, ink_gaps
+    assert abs(ink_gaps[0] - 12) <= 1, ink_gaps
+    # R1's trade: the reading-start ends are no longer on one beat.
+    assert len(set(ink_starts)) > 1, ink_starts
+
+    # One control column, 12 px past the label column.
+    assert len({right_edge(control) for _, control in labelled}) == 1
+    assert (content_edge - right_edge(labelled[0][1])
+            == labels[0].width() + 12)
+    # The date row's month and day fields read on from the year field, left
+    # of the column edge (they are inside the labelled row's own field row,
+    # not controls of their own).
+    assert right_edge(editor.day_combo) < box(editor.year_input)[0]
+    assert right_edge(editor.month_combo) < box(editor.year_input)[0]
+
+    # The bare rows run on the content edge itself.
+    assert right_edge(editor.remove_after_finish_checkbox) == content_edge
+    assert right_edge(editor.lead_panel) == content_edge
+
+    # Every vertical gap between the rows is the same one.
+    rows = [
+        (None, editor.title_label),
+        (date_label, editor.year_input),
+        (None, editor.text_edit),
+        (recurrence_label, editor.recurrence_combo),
+        (None, editor.remove_after_finish_checkbox),
+        (reminder_label, editor.reminder_checkbox),
+    ]
+    spans = []
+    for label, control in rows:
+        widgets = [widget for widget in (label, control) if widget is not None]
+        tops = [box(widget)[1] for widget in widgets]
+        bottoms = [box(widget)[1] + box(widget)[3] for widget in widgets]
+        spans.append((min(tops), max(bottoms)))
+    gaps = [spans[index + 1][0] - spans[index][1]
+            for index in range(len(spans) - 1)]
+    # The date row and the text box keep the reference gap.
+    reference = spans[2][0] - spans[1][1]
+    assert gaps == [reference] * len(gaps)
+
+
+def test_the_label_column_is_exactly_its_widest_caption(manager):
+    """The column is the widest caption's own advance, with no padding.
+
+    The +4 this used to carry pushed every control 4 px past the shared
+    12 px beat, and the widest caption («یادآوری:») showed that excess in
+    its own gap - the one row where the column's slack cannot be blamed on
+    a shorter label.
+    """
+    manager._on_add_requested()
+    editor = manager.event_input_widget
+    QApplication.processEvents()
+    font = QFont(APP_CONFIG.FONT_FAMILY)
+    font.setPixelSize(13)
+    font.setBold(True)
+    metrics = QFontMetrics(font)
+    reminder_label, recurrence_label = editor._reminder_row_labels
+    date_label = editor.date_row.row_label
+    widest = max(metrics.horizontalAdvance(label.text())
+                 for label in (date_label, recurrence_label, reminder_label))
+    assert reminder_label.text() == "یادآوری:"
+    assert widest == metrics.horizontalAdvance(reminder_label.text())
+    for label in (date_label, recurrence_label, reminder_label):
+        assert label.width() == widest
+
+
+def test_the_widest_label_inks_twelve_pixels_off_its_control(manager):
+    """Ink, not geometry: the widest caption's last glyph reaches the
+    column's control-side edge, so the 12 px beat is what the eye sees
+    between «یادآوری:» and the box it names."""
+    manager._on_add_requested()
+    editor = manager.event_input_widget
+    QApplication.processEvents()
+    editor.reminder_checkbox.setChecked(True)
+    QApplication.processEvents()
+    manager._fit_event_editor_overlay()
+    QApplication.processEvents()
+    editor.layout().activate()
+    QApplication.processEvents()
+
+    reminder_label = editor._reminder_row_labels[0]
+    control = editor.reminder_checkbox
+    label_ink = _ink_columns(reminder_label)
+    assert label_ink
+    # The caption is right-aligned in its column, so the leftover - the
+    # glyph's own side bearing, if any - sits at the control's side.
+    assert min(label_ink) <= 2
+    label_x = reminder_label.mapTo(manager, QPoint(0, 0)).x()
+    control_x = control.mapTo(manager, QPoint(0, 0)).x()
+    assert label_x - (control_x + control.width()) == 12
+    assert label_x + min(label_ink) - (control_x + control.width()) <= 14
+
+
+def test_the_reminder_caption_colon_rides_on_the_control_side(manager):
+    """«یادآوری:» reads with its colon at the caption's left end - the
+    control's side - exactly like «تاریخ:» and «تکرار:».
+
+    The colon is the caption's trailing run; under RTL that is the word's
+    left end, which is where R1 puts the ink (the captions are aligned to
+    the control side). Pixel extents alone cannot tell which glyph sits at
+    which end - both ends move alike when the colon is dropped - so the
+    check reads the laid-out glyph positions: the colon paints at x=0 of
+    the line. A leading-colon twin is the discriminating control: the same
+    glyph then lands on the far (reading-start) side.
+    """
+    manager._on_add_requested()
+    editor = manager.event_input_widget
+    QApplication.processEvents()
+
+    font = QFont(APP_CONFIG.FONT_FAMILY)
+    font.setPixelSize(13)
+    font.setBold(True)
+
+    def colon_columns(text):
+        """The colon glyph's x positions in a right-to-left laid-out line."""
+        layout = QTextLayout(text, font)
+        option = QTextOption()
+        option.setTextDirection(Qt.LayoutDirection.RightToLeft)
+        layout.setTextOption(option)
+        layout.beginLayout()
+        line = layout.createLine()
+        layout.endLayout()
+        found = []
+        for run in line.glyphRuns():
+            colon_glyphs = run.rawFont().glyphIndexesForString(":")
+            for index, glyph in enumerate(run.glyphIndexes()):
+                if glyph in colon_glyphs:
+                    found.append(run.positions()[index].x())
+        return found, line.naturalTextWidth()
+
+    for label in (*editor._reminder_row_labels, editor.date_row.row_label):
+        text = label.text()
+        assert text.endswith(":")
+        with_colon, width = colon_columns(text)
+        assert len(with_colon) == 1, text
+        # The control side is the line's left end under RTL.
+        assert with_colon[0] < width / 2.0, text
+        assert with_colon[0] <= 1.0, text
+        # Control: the same colon, logically first, lands on the other side.
+        leading, leading_width = colon_columns(":" + text.rstrip(":"))
+        assert len(leading) == 1
+        assert leading[0] > leading_width / 2.0
+
+
+def test_the_clock_gaps_match_in_both_editors(tray, qtbot):
+    """The clock reads «[۱۹] : [۵۰]» with the same 2 px beat in both editor
+    shapes.
+
+    The wide editor's clock row left the field unaligned, so the row's
+    leftover width landed inside the field and the box layout spread it
+    into the hour/colon/minute gaps; the compact shape anchors the field
+    and keeps its own width.
+    """
+    def gaps(field):
+        hour = field._hour_cell
+        colon = field._colon
+        minute = field._minute_cell
+        assert hour.x() + hour.width() <= colon.x() <= minute.x()
+        return (colon.x() - (hour.x() + hour.width()),
+                minute.x() - (colon.x() + colon.width()))
+
+    manager = tray._open_event_manager()
+    manager = tray.event_manager_window
+    qtbot.addWidget(manager)
+    QApplication.processEvents()
+    manager._on_add_requested()
+    wide_editor = manager.event_input_widget
+    QApplication.processEvents()
+    wide_editor.reminder_checkbox.setChecked(True)
+    QApplication.processEvents()
+    manager._fit_event_editor_overlay()
+    QApplication.processEvents()
+    wide_editor.layout().activate()
+    QApplication.processEvents()
+    wide_field = wide_editor.time_field
+    assert wide_field.isVisible()
+    # The field keeps its own width: a stretched field is what spread the
+    # gaps in the first place.
+    assert wide_field.width() == wide_field.sizeHint().width()
+    wide_gaps = gaps(wide_field)
+    assert wide_gaps == (2, 2)
+
+    manager.close()
+    QApplication.processEvents()
+
+    tray.show_calendar()
+    QApplication.processEvents()
+    tray.calendar_widget._show_event_input_widget(jdatetime.date.today())
+    QApplication.processEvents()
+    compact_editor = tray.calendar_widget.event_input_widget
+    QTest.mouseClick(compact_editor.reminder_checkbox,
+                     Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    # The clock lives on the sub-page: it only has a geometry once the pill
+    # opens it.
+    QTest.mouseClick(compact_editor._reminder_pill, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    compact_field = compact_editor.time_field
+    assert compact_field.isVisible()
+    assert compact_field.width() == compact_field.sizeHint().width()
+    assert gaps(compact_field) == wide_gaps
+    tray.calendar_widget.hide()
+    QApplication.processEvents()
+
+
+def test_the_manager_editor_bare_rows_ink_on_the_content_edge(manager):
+    """O4: everything a bare row paints reads from the content edge the text
+    box and the title end on - the auto-delete caption, both panel headings,
+    the chip row, the daily switch's caption and the summary line.
+
+    The panel used to hang on the control column, so its rows sat ~60 px
+    inside the editor's own edge while the title above them ran to it: two
+    reading edges in one form. The widgets' geometry says where a row is,
+    but only the ink says where it READS, so both are asked."""
+    manager._on_add_requested()
+    editor = manager.event_input_widget
+    QApplication.processEvents()
+    editor.date_row.set_date(jdatetime.date.today() + jdatetime.timedelta(days=60))
+    QApplication.processEvents()
+    editor.reminder_checkbox.setChecked(True)
+    QApplication.processEvents()
+    # A lead with days: the «هر روز» row exists, so its caption inks too.
+    editor.lead_picker._chips[7].click()
+    QApplication.processEvents()
+    manager._fit_event_editor_overlay()
+    QApplication.processEvents()
+    editor.layout().activate()
+    QApplication.processEvents()
+
+    panel = editor.lead_panel
+    content_edge = editor.text_edit.mapTo(
+        editor, QPoint(editor.text_edit.width() - 1, 0)).x()
+
+    def ink_right(label):
+        columns = _ink_columns(label)
+        assert columns, label.text()
+        return label.mapTo(editor, QPoint(max(columns), 0)).x()
+
+    auto_delete_caption = editor.remove_after_finish_checkbox.text_label
+    assert auto_delete_caption.isVisible()
+    assert abs(ink_right(auto_delete_caption) - content_edge) <= 1
+
+    assert panel.daily_row.isVisible()
+    for label in (panel.lead_heading, panel.time_heading,
+                  panel.daily_row.checkbox.text_label,
+                  panel.summary_label):
+        assert label.isVisible()
+        assert abs(ink_right(label) - content_edge) <= 1, label.text()
+
+    # The chip row is a row of widgets, so its edge is its geometry, not its
+    # ink: the chips start at the same reading edge.
+    chips = [chip for chip in panel.lead_picker._chips.values()
+             if not chip.isHidden()]
+    assert chips
+    assert max(chip.mapTo(editor, QPoint(chip.width() - 1, 0)).x()
+               for chip in chips) == content_edge
+
+
+def test_manager_rows_rebuild_after_midnight(manager, monkeypatch):
+    """R2: the rows' expired/spent verdicts are decided when refresh_list
+    builds them, against the build day. A manager that sat across midnight
+    (its reopen rebuild skipped while the store and the ack list matched)
+    used to show yesterday's verdicts; the freshness snapshot carries the
+    build date, so the next show rebuilds and a today event turns expired
+    with its chip grey - no store change at all."""
+    class FakeDayN(jdatetime.date):
+        @classmethod
+        def today(cls):
+            return cls(1405, 8, 26)
+
+    monkeypatch.setattr(manager_module.jdatetime, "date", FakeDayN)
+    manager.controller.user_events["1405-08-26"] = {
+        "text": "یادداشت امروز", "recurrence": "none", "remove_after_finish": False,
+        "reminder": {"days_before": 0, "time": "09:00"}}
+    manager.past_checkbox.setChecked(True)  # expired rows stay listed
+    manager.refresh_list()
+    row = manager._rows[0]
+    assert row._expired is False
+    palette = APP_CONFIG.get_current_palette()
+    assert _label_color(row.bell_label) == palette['ACCENT_COLOR']
+
+    class FakeDayN1(jdatetime.date):
+        @classmethod
+        def today(cls):
+            return cls(1405, 8, 27)
+
+    monkeypatch.setattr(manager_module.jdatetime, "date", FakeDayN1)
+    # No store change, no ack change - only the day moved. The show-time
+    # freshness check must still force the rebuild.
+    manager.hide()
+    manager.show()
+    row = manager._rows[0]
+    assert row.key == "1405-08-26"
+    assert row._expired is True
+    spent = muted_ink(palette, _spent_chip_ground(palette, expired=True),
+                      minimum=3.0)
+    assert _label_color(row.bell_label) == spent
+    assert _label_color(row.clock_label) == muted_ink(
+        palette, _spent_chip_ground(palette, expired=True))
+    # The row's title keeps the pack's own grey (outside the muted-ink
+    # floor's scope): the rebuild still greys it with the row.
+    assert palette['GREY_COLOR'] in row.text_label.styleSheet()
+
+
 # --- text-only import/export buttons, short search placeholder ---
 
 def test_manager_import_export_buttons_are_text_only(manager):
@@ -1702,6 +2662,31 @@ def test_import_events_from_dialog_success(manager, monkeypatch, tmp_path):
     assert manager._import_events_from_dialog() is True
     assert manager.controller.user_events["1405-08-01"]["text"] == "imported"
     assert boxes  # summary box shown
+    # A clean file never carries the dropped-reminder line.
+    assert "یادآوری نامعتبر" not in boxes[0][2]
+
+
+def test_import_summary_names_dropped_reminders(manager, monkeypatch, tmp_path):
+    """A reminder the normalizer rejected is dropped by fault isolation -
+    the event survives without it - and the summary says so once the file
+    carried at least one: the user must not lose reminders silently."""
+    entry = _entry("imported")
+    entry["reminder"] = {"days_before": "soon"}
+    import_file = _write_import_file(tmp_path, {"1405-08-01": entry})
+    monkeypatch.setattr(manager_module.QFileDialog, "getOpenFileName",
+                        staticmethod(lambda *a, **k: (import_file, "")))
+    boxes = []
+    monkeypatch.setattr(manager_module.ConfirmDialog, "notify",
+                        staticmethod(lambda *a, **k: boxes.append((a[1], a[2]))))
+
+    assert manager._import_events_from_dialog() is True
+    stored = manager.controller.user_events["1405-08-01"]
+    assert stored["text"] == "imported"
+    assert "reminder" not in stored
+    assert len(boxes) == 1
+    summary = boxes[0][1]
+    assert "وارد شد" in summary
+    assert "یادآوری نامعتبر نادیده گرفته شد" in summary
 
 
 def test_import_events_from_dialog_canceled(manager, monkeypatch):
@@ -2006,8 +2991,8 @@ def test_manager_and_viewer_combos_match_the_working_converter_recipe(manager):
 # --- auto-delete marker on rows flagged to remove after their date ---
 
 def test_manager_rows_mark_auto_delete_events(manager):
-    """A flagged row says so in its date line and explains it on hover; every
-    other one-time row stays plain."""
+    """A flagged row carries the marker in its own tag label beside the
+    date and explains it on hover; every other one-time row stays plain."""
     today = jdatetime.date.today()
     key = make_event_key(today, RECURRENCE_NONE)
     manager.controller.add_user_event(today, "یک‌بار مصرف", "none", False)
@@ -2019,10 +3004,14 @@ def test_manager_rows_mark_auto_delete_events(manager):
             for i in range(manager.rows_layout.count() - 1)
             if manager.rows_layout.itemAt(i).widget() is not None]
     assert len(rows) == 2
-    marked = [AUTO_DELETE_MARKER in row.date_label.text() for row in rows]
-    assert marked.count(True) == 1
-    # The explanation rides the themed tooltip, stored rather than handed to Qt.
-    assert [row.date_label._tooltip_text for row in rows].count(AUTO_DELETE_TOOLTIP) == 1
+    tagged = [row for row in rows if row.tag_label is not None]
+    assert len(tagged) == 1
+    assert AUTO_DELETE_MARKER in tagged[0].tag_label.text()
+    assert AUTO_DELETE_MARKER not in tagged[0].date_label.text()
+    # The explanation rides the themed tooltip on the tag itself, stored
+    # rather than handed to Qt.
+    assert tagged[0].tag_label._tooltip_text == AUTO_DELETE_TOOLTIP
+    assert tagged[0].date_label._tooltip_text == ""
 
 
 def test_manager_row_actions_are_themed_icon_buttons(manager):
@@ -2042,6 +3031,752 @@ def test_manager_row_actions_are_themed_icon_buttons(manager):
     # Only the destructive action is coloured.
     assert row.edit_button.TOOLTIP_TONE == "neutral"
     assert row.delete_button.TOOLTIP_TONE == "danger"
+
+
+# --- reminder line on rows (the bell, the clock and the lead) ------------------------
+
+def _row_with_reminder(entry, expired=False):
+    entry = dict(entry)
+    entry[REMINDER_FIELD] = {"days_before": 2, "time": "09:30"}
+    return EventRow("1405-08-25", entry, expired)
+
+
+def _label_color(label):
+    """The colour declaration of one meta label's stylesheet."""
+    sheet = label.styleSheet()
+    start = sheet.index("color: ") + len("color: ")
+    return sheet[start:].split(";")[0].strip()
+
+
+def test_a_reminder_line_shows_the_bell_clock_and_lead():
+    row = _row_with_reminder({"text": "Doctor", "recurrence": "none",
+                              "remove_after_finish": False})
+    assert row.bell_label.text() == APP_CONFIG.FAS.FA_BELL
+    assert row.clock_label.text() == "۰۹:۳۰"
+    # The lead wording rides the shared owner with its bidi mark for the
+    # editor's combo; zero-width and invisible in the row's QLabel.
+    assert row.lead_label.text() == "\u200f۲ روز قبل"
+    assert _label_color(row.bell_label) == APP_CONFIG.current_palette["ACCENT_COLOR"]
+    # Nothing inside the live chip is muted: the clock and the lead read
+    # the row's own text colour.
+    assert _label_color(row.clock_label) == APP_CONFIG.current_palette["TEXT_COLOR"]
+    assert _label_color(row.lead_label) == APP_CONFIG.current_palette["TEXT_COLOR"]
+
+
+def test_the_reminder_line_reads_date_then_chip_in_one_direction():
+    """The date line's segments are separate labels laid out in reading
+    order: one rich-text line reordered its runs across the span
+    boundaries - the lead's digit stranded beside the date and «۲ روز
+    قبل» read at the far end, and the auto-delete marker in the line
+    scrambled it again even with run-boundary marks - while one label
+    per segment keeps every paragraph a single directional story.
+    Inside the chip the bell, the clock, the divider and the lead keep
+    that same one-label-per-segment order, and each label's direction is
+    pinned: the clock is a digits-only run that must read left to right
+    whatever sits beside it, the bell's glyph is strong LTR text that
+    must never anchor a shared paragraph, the lead plain Persian."""
+    row = _row_with_reminder({"text": "Doctor", "recurrence": "none",
+                              "remove_after_finish": False})
+    widgets = [row._reminder_chip.layout().itemAt(index).widget()
+               for index in range(row._reminder_chip.layout().count())]
+    assert [w for w in widgets if w is not None] == [
+        row.bell_label, row.clock_label, row.reminder_divider,
+        row.lead_label]
+    # The meta row reads date, day counter, dot, chip: the counter
+    # qualifies the date, the dot still separates the chip.
+    meta_widgets = [row.meta_row.itemAt(index).widget()
+                    for index in range(row.meta_row.count())]
+    assert [w for w in meta_widgets if w is not None] == [
+        row.date_label, row.countdown_label, row.meta_dot, row._reminder_chip]
+    # The reading start stays pinned RTL: the digits-only date carries RLM.
+    assert "\u200f" in row.date_label.text()
+    # The separator dot rides BETWEEN the labels, not inside the date
+    # text: the approved-image dot between the date and the chip (and,
+    # with an auto-delete tag inside the date label, after the tag too).
+    assert row.meta_dot.text() == "·"
+    assert "·" not in row.date_label.text()
+    assert row.bell_label.layoutDirection() == Qt.LayoutDirection.LeftToRight
+    assert row.clock_label.layoutDirection() == Qt.LayoutDirection.LeftToRight
+    assert row.lead_label.layoutDirection() == Qt.LayoutDirection.RightToLeft
+    assert "-" not in row.clock_label.text() + row.lead_label.text()
+
+
+def test_the_chip_divider_is_a_device_snapped_hairline():
+    """The chip's one separator: 12px tall, in the pack's own grey,
+    standing between the clock and the lead. The ink is the chip's job,
+    snapped to the global device-pixel grid over a transparent spacer
+    slot - a plain 1px widget's fill lands on fractional device
+    positions at 125%/150%, which is what made some chip dividers look
+    thicker than others. The ink is ONE device column: the hairline
+    choice (rows=1 to the shared snapper), whose grid ratio stays the
+    real one, so the column snaps and is identical on every row."""
+    row = _row_with_reminder({"text": "Doctor", "recurrence": "none",
+                              "remove_after_finish": False})
+    chip = row._reminder_chip
+    slot = row.reminder_divider
+    assert isinstance(chip, manager_module._ReminderChip)
+    assert chip._divider_slot is slot
+    assert chip._divider_color == QColor(APP_CONFIG.current_palette["GREY_COLOR"])
+    # The slot reserves room for the snapped ink and paints nothing.
+    dpr = row.devicePixelRatioF()
+    assert slot.maximumHeight() == 12
+    assert slot.maximumWidth() == max(1, math.ceil(1.0 / dpr))
+    assert slot.styleSheet() == ""
+
+
+def test_the_reminder_segments_read_inside_one_chip():
+    """The chip marks the bell+clock+lead run as one machine-made fact: a
+    quiet filled rounded rect, no border, its fill derived from the pack
+    (the row's own fill lifted toward the text colour) so it reads on
+    every theme."""
+    row = _row_with_reminder({"text": "Doctor", "recurrence": "none",
+                              "remove_after_finish": False})
+    chip = row._reminder_chip
+    assert chip.objectName() == "ReminderChip"
+    sheet = chip.styleSheet()
+    assert "border: none" in sheet
+    assert "border-radius: 6px" in sheet
+    palette = APP_CONFIG.current_palette
+    fill = mix_colors(palette["INPUT_BG_COLOR"], palette["TEXT_COLOR"], 0.07)
+    assert f"background-color: {fill}" in sheet
+
+
+def _spent_chip_ground(palette, expired=False):
+    """The fill a spent chip's ink prints on: the live lift, or the grey
+    wash an expired row swaps it for."""
+    if expired:
+        return mix_colors(palette["INPUT_BG_COLOR"], palette["GREY_COLOR"], 0.12)
+    return mix_colors(palette["INPUT_BG_COLOR"], palette["TEXT_COLOR"], 0.07)
+
+
+def _assert_reads(ink, ground, minimum):
+    """The ink really clears ``minimum`` on the ground it prints on."""
+    assert contrast_ratio(QColor(ink), QColor(ground)) >= minimum
+
+
+def test_an_acked_reminder_greys_the_ink_but_not_the_chip_fill():
+    """The controller's spent verdict reads like an expired row's ink -
+    bell, clock and lead grey - while the chip's fill stays the live
+    lift: the fill is chrome, like the row's own border, which does not
+    grey on an acknowledged occurrence either. The grey is the muted ink
+    on THAT fill: the chip is a wash of its own, not the row's ground."""
+    row = EventRow("1405-08-25", {"text": "Doctor", "recurrence": "none",
+                                  "remove_after_finish": False,
+                                  REMINDER_FIELD: {"days_before": 2, "time": "09:30"}},
+                   False, reminder_acked=True)
+    palette = APP_CONFIG.current_palette
+    fill = _spent_chip_ground(palette)
+    grey = muted_ink(palette, fill)
+    assert _label_color(row.clock_label) == grey
+    assert _label_color(row.lead_label) == grey
+    assert _label_color(row.bell_label) == muted_ink(palette, fill, minimum=3.0)
+    assert _label_color(row.clock_label) != palette["ACCENT_COLOR"]
+    _assert_reads(grey, fill, 4.5)
+    _assert_reads(_label_color(row.bell_label), fill, 3.0)
+    assert f"background-color: {fill}" in row._reminder_chip.styleSheet()
+
+
+def test_an_expired_reminder_line_greys_the_whole_chip():
+    """An expired row greys the chip together with its ink: bell, clock
+    and lead grey AND the fill swaps the text lift for a grey wash, so
+    the whole fact reads spent like the row's own lines. (The divider's
+    ink is the pack's own grey in every state, so it has nothing left to
+    grey into.) The ink is floored against the wash itself."""
+    row = _row_with_reminder({"text": "Doctor", "recurrence": "none",
+                              "remove_after_finish": False}, expired=True)
+    palette = APP_CONFIG.current_palette
+    fill = _spent_chip_ground(palette, expired=True)
+    grey = muted_ink(palette, fill)
+    assert _label_color(row.clock_label) == grey
+    assert _label_color(row.lead_label) == grey
+    assert _label_color(row.bell_label) == muted_ink(palette, fill, minimum=3.0)
+    _assert_reads(grey, fill, 4.5)
+    _assert_reads(_label_color(row.bell_label), fill, 3.0)
+    assert f"background-color: {fill}" in row._reminder_chip.styleSheet()
+
+
+def test_a_plain_event_row_carries_no_bell():
+    row = EventRow("1405-08-25", {"text": "Plain", "recurrence": "none"}, False)
+    assert not hasattr(row, "bell_label")
+    assert not hasattr(row, "_reminder_chip")
+    assert not hasattr(row, "meta_dot")
+    assert row.tag_label is None
+    assert APP_CONFIG.FAS.FA_BELL not in row.date_label.text()
+    assert row.date_label._tooltip_text == ""
+
+
+# --- R13: the rows' muted day counter -------------------------------------------------
+
+def test_the_row_counts_the_days_to_a_future_event():
+    """The counter rides the reminder card's ladder: a one-time event
+    five days out reads «۵ روز دیگر» right after the date, muted; its
+    accessible name carries the wording without the separator dot."""
+    today = jdatetime.date(1405, 8, 20)
+    row = EventRow("1405-08-25", {"text": "Doctor", "recurrence": "none"}, False,
+                   today=today)
+    assert row.countdown_label.text() == "· ۵ روز دیگر"
+    assert row.countdown_label.accessibleName() == "۵ روز دیگر"
+
+
+def test_the_counter_words_today_and_tomorrow():
+    """The ladder's first two rungs ride the same helper the reminder card
+    counts with."""
+    today = jdatetime.date(1405, 8, 20)
+    row = EventRow(make_event_key(today), {"text": "Doctor",
+                                           "recurrence": "none"}, False,
+                   today=today)
+    assert row.countdown_label.text() == "· امروز"
+    tomorrow = EventRow("1405-08-21", {"text": "Doctor",
+                                       "recurrence": "none"}, False,
+                        today=today)
+    assert tomorrow.countdown_label.text() == "· فردا"
+
+
+def test_a_past_one_time_event_counts_behind():
+    """«N روز پیش» for a past one-time event - the wording the reminder
+    card never needs, because its reminders never fire behind the clock."""
+    today = jdatetime.date(1405, 8, 20)
+    row = EventRow("1405-08-10", {"text": "Doctor", "recurrence": "none"}, True,
+                   today=today)
+    assert row.countdown_label.text() == "· ۱۰ روز پیش"
+    assert row.countdown_label.accessibleName() == "۱۰ روز پیش"
+
+
+def _painted_counter(label):
+    """Paint ``label`` onto a white image without the widget background."""
+    image = QImage(max(1, label.width()), max(1, label.height()),
+                   QImage.Format.Format_ARGB32)
+    image.fill(Qt.GlobalColor.white)
+    label.render(image, QPoint(0, 0), QRegion(),
+                 QWidget.RenderFlag.DrawChildren)
+    return image
+
+
+def _counter_reference(label, mark):
+    """The counter's own elided line drawn right-aligned under an explicit
+    base mark: RLM forces the RTL base, LRM the LTR one. Same font, ink
+    and rect as the paint, so byte equality names the base it used."""
+    font = QFont(label._measure_font)
+    text = QFontMetrics(font).elidedText(
+        label.text(), Qt.TextElideMode.ElideRight, label.width())
+    image = QImage(max(1, label.width()), max(1, label.height()),
+                   QImage.Format.Format_ARGB32)
+    image.fill(Qt.GlobalColor.white)
+    painter = QPainter(image)
+    painter.setFont(font)
+    painter.setPen(QColor(label._ink))
+    painter.drawText(image.rect(),
+                     Qt.AlignmentFlag.AlignRight
+                     | Qt.AlignmentFlag.AlignVCenter, mark + text)
+    painter.end()
+    return image
+
+
+def _image_bytes(image):
+    return image.bits().tobytes()
+
+
+@pytest.mark.parametrize("offset", [0, 1, 28, -10])
+def test_the_counter_paints_its_wording_in_rtl_reading_order(qtbot, offset):
+    """The rendered order, not just the string: «· ۲۸ روز دیگر» must paint
+    digits-first with the separator dot at the reading edge, exactly like
+    the same line drawn with an explicit RLM. An LTR base paints the words
+    before the number and the dot at the far end, so equality with the RLM
+    reference (and difference from the LRM one) is the pin."""
+    today = jdatetime.date(1405, 8, 20)
+    target = today + jdatetime.timedelta(days=offset)
+    row = EventRow(make_event_key(target),
+                   {"text": "Doctor", "recurrence": "none"}, False,
+                   today=today)
+    qtbot.addWidget(row)
+    row.resize(560, row.sizeHint().height())
+    row.show()
+    QApplication.processEvents()
+    label = row.countdown_label
+    wording = (countdown_text(offset) if offset >= 0
+               else f"{to_persian_digits(-offset)} روز پیش")
+    assert label.text() == f"· {wording}"
+    rendered = _image_bytes(_painted_counter(label))
+    assert rendered == _image_bytes(_counter_reference(label, "\u200f"))
+    assert rendered != _image_bytes(_counter_reference(label, "\u200e"))
+
+
+def test_the_counter_sits_after_the_date_with_its_dot_between(qtbot):
+    """The counter reads after the date, and its separator dot rides the
+    counter's own reading edge - so the dot sits between the two, never
+    after the wording (the LTR-base failure)."""
+    today = jdatetime.date(1405, 8, 20)
+    row = EventRow(make_event_key(today),
+                   {"text": "Doctor", "recurrence": "none"}, False,
+                   today=today)
+    qtbot.addWidget(row)
+    row.resize(560, row.sizeHint().height())
+    row.show()
+    QApplication.processEvents()
+    assert row.countdown_label.text() == "· امروز"
+    assert row.date_label.x() > row.countdown_label.x()
+    assert (row.date_label.geometry().left()
+            > row.countdown_label.geometry().right())
+
+
+def test_a_recurring_event_counts_to_its_next_round():
+    """A recurring event never counts behind today: the expected wording
+    derives from the same next_occurrence the store answers, so the test
+    does not re-derive the clamping."""
+    today = jdatetime.date(1405, 8, 20)
+    key = "0000-05-05"
+    row = EventRow(key, {"text": "سالانه", "recurrence": "yearly"}, False,
+                   today=today)
+    target = next_occurrence_jdate(key, today)
+    expected = countdown_text((target - today).days)
+    assert row.countdown_label.accessibleName() == expected
+    assert row.countdown_label.text() == f"· {expected}"
+
+
+def test_the_counter_mutes_itself_in_every_state():
+    """The counter is a muted fact: its ink is the pack's grey floored
+    against the row's own field fill - the ground it prints on - and
+    stays that on an expired one, while the paint carries both the
+    colour and the elision's ruler."""
+    today = jdatetime.date(1405, 8, 20)
+    palette = APP_CONFIG.current_palette
+    ground = palette["INPUT_BG_COLOR"]
+    ink = muted_ink(palette, ground)
+    live = EventRow("1405-08-25", {"text": "Doctor", "recurrence": "none"}, False,
+                    today=today)
+    expired = EventRow("1405-08-10", {"text": "Doctor", "recurrence": "none"}, True,
+                       today=today)
+    assert "color:" not in live.countdown_label.styleSheet()
+    assert QColor(live.countdown_label._ink).name() == QColor(ink).name()
+    assert QColor(expired.countdown_label._ink).name() == QColor(ink).name()
+    assert contrast_ratio(QColor(ink), QColor(ground)) >= 4.5
+    measure = live.countdown_label._measure_font
+    assert measure.pixelSize() == 12
+    assert measure.family() == APP_CONFIG.FONT_FAMILY
+
+
+def test_the_counter_yields_before_the_chip():
+    """The 125% DPI squeeze lands on the counter first: it is the
+    paint-time elision caption whose minimum is tiny, so a real narrow
+    row spends the counter's slack while the reminder chip and the date
+    line hold their own widths."""
+    from PySide6.QtWidgets import QApplication
+    row = _row_with_reminder({"text": "Doctor", "recurrence": "none",
+                              "remove_after_finish": False})
+    row.show()
+    QApplication.processEvents()
+    assert isinstance(row.countdown_label, _ElidingLabel)
+    hint = row.countdown_label.sizeHint().width()
+    slack = hint - row.countdown_label.minimumSizeHint().width()
+    assert hint > 20
+    assert slack >= 10
+    chip_wide = row._reminder_chip.width()
+    counter_wide = row.countdown_label.width()
+    date_wide = row.date_label.width()
+    # The row is at its size hint, so the meta row's items already sit on
+    # them (the trailing stretch holds no width of its own): narrowing the
+    # row by 10 logical px - inside the counter's slack - routes the
+    # deficit to the counter alone.
+    row.setFixedWidth(row.width() - 10)
+    QApplication.processEvents()
+    assert row.countdown_label.width() < counter_wide
+    assert row._reminder_chip.width() == chip_wide
+    assert row.date_label.width() == date_wide
+    row.close()
+
+
+def test_the_tag_reads_between_the_date_and_the_chip():
+    """With a reminder AND the flag, the meta row reads date, counter,
+    tag, dot, chip: the tag is its own label (its dot inside), the grey
+    dot rides between the tag and the chip, and without a reminder the
+    tag still sits beside the counter with no chip after it."""
+    row = EventRow("1405-08-25", {"text": "Doctor", "recurrence": "none",
+                                  "remove_after_finish": True,
+                                  REMINDER_FIELD: {"days_before": 2, "time": "09:30"}}, False)
+    meta_widgets = [row.meta_row.itemAt(index).widget()
+                    for index in range(row.meta_row.count())]
+    assert [w for w in meta_widgets if w is not None] == [
+        row.date_label, row.countdown_label, row.tag_label, row.meta_dot,
+        row._reminder_chip]
+    assert "·" not in row.date_label.text()
+    assert row.tag_label.text().startswith("<span")
+    assert AUTO_DELETE_MARKER in row.tag_label.text()
+    # The tag is a warning in every state: it keeps the holiday tone on
+    # an expired row too, where the date span greys.
+    expired = EventRow("1405-08-25", {"text": "Doctor", "recurrence": "none",
+                                      "remove_after_finish": True}, True)
+    assert AUTO_DELETE_MARKER in expired.tag_label.text()
+    assert expired.tag_label.text() == row.tag_label.text()
+    palette = APP_CONFIG.current_palette
+    assert "\u200f" in expired.date_label.text()
+    assert muted_ink(palette, palette["INPUT_BG_COLOR"]) in expired.date_label.text()
+
+
+def test_the_tag_and_the_chip_explain_themselves():
+    """Tooltips are per target: hovering the tag says the auto-delete
+    sentence, hovering the chip says the reminder sentence, and the
+    date line - which displays itself - carries neither. The segments
+    carry none either: the chip is the reminder's one hover surface."""
+    row = EventRow("1405-08-25", {"text": "Doctor", "recurrence": "none",
+                                  "remove_after_finish": True,
+                                  REMINDER_FIELD: {"days_before": 2, "time": "09:30"}}, False)
+    assert row.tag_label._tooltip_text == AUTO_DELETE_TOOLTIP
+    assert row._reminder_chip._tooltip_text == (
+        "یادآوری: ۲ روز قبل از رویداد، ساعت\u00a0۰۹:۳۰")
+    assert row.date_label._tooltip_text == ""
+    assert row.bell_label._tooltip_text == ""
+    assert row.clock_label._tooltip_text == ""
+    assert row.lead_label._tooltip_text == ""
+    # The row's cancel list walks exactly the tooltip bearers it has.
+    assert row._reminder_chip in row._tooltip_widgets
+    assert row.tag_label in row._tooltip_widgets
+    assert row.date_label not in row._tooltip_widgets
+    # The dot separator covers the tag case too: the meta dot rides
+    # between the tag and the chip, so the line reads date tag · chip.
+    assert row.meta_dot.text() == "·"
+
+
+def test_the_reminder_tooltip_words_the_lead_against_the_event():
+    """«۲ روز قبل» alone read as if counted from today; the tooltip
+    spells what it is before - «۲ روز قبل از رویداد». «همان روز» already
+    says its day and stays as is, and the clock joins «ساعت» the way the
+    editor's summary line joins it: «، ساعت» plus a no-break space, so a
+    wrapped tooltip never strands the time."""
+    row = EventRow("1405-08-25", {"text": "Doctor", "recurrence": "none",
+                                  REMINDER_FIELD: {"days_before": 0, "time": "23:00"}}, False)
+    assert row._reminder_chip._tooltip_text == (
+        "یادآوری: همان روز، ساعت\u00a0۲۳:۰۰")
+
+
+def test_a_daily_chain_chips_the_shared_daily_mark():
+    """The manager row says the chain where the date line already says the
+    lead: the chip's lead segment appends « · هر روز», while the chip's
+    tooltip names the whole span through the shared span owner - «هر روز
+    از ۲ روز قبل تا روز رویداد» - so the chip and the editor's switch row
+    word it the same way."""
+    row = EventRow("1405-08-25", {"text": "Doctor", "recurrence": "none",
+                                  "remove_after_finish": False,
+                                  REMINDER_FIELD: {"days_before": 2, "time": "09:30",
+                                                   "daily": True}}, False)
+    assert row.lead_label.text() == "\u200f۲ روز قبل · هر روز"
+    sentence = "یادآوری: هر روز از ۲ روز قبل تا روز رویداد، ساعت\u00a0۰۹:۳۰"
+    assert row._reminder_chip._tooltip_text == sentence
+    assert row.bell_label.accessibleName() == sentence
+    assert row.lead_label.accessibleName() == sentence
+    assert row._reminder_chip.accessibleDescription() == sentence
+
+
+def test_the_daily_span_wording_has_one_owner():
+    """S10: the manager chip's daily sentence is built from the span owner
+    the editor's switch row shows, so the two surfaces cannot describe the
+    chain differently. A whole-week lead rides the same «هفته» arithmetic
+    as every other lead surface."""
+    row = EventRow("1405-08-25", {"text": "Doctor", "recurrence": "none",
+                                  "remove_after_finish": False,
+                                  REMINDER_FIELD: {"days_before": 14, "time": "08:00",
+                                                   "daily": True}}, False)
+    assert daily_span_label(14) == "از ۲ هفته قبل تا روز رویداد"
+    assert row._reminder_chip._tooltip_text == (
+        "یادآوری: هر روز از ۲ هفته قبل تا روز رویداد، ساعت\u00a0۰۸:۰۰")
+
+
+def test_a_same_day_daily_chain_reads_as_the_plain_reminder():
+    """A lead-0 chain is one fire identical to a plain reminder: no «هر روز»
+    mark - the chip never claims a repetition that is not there."""
+    row = EventRow("1405-08-25", {"text": "Doctor", "recurrence": "none",
+                                  REMINDER_FIELD: {"days_before": 0, "time": "23:00",
+                                                   "daily": True}}, False)
+    assert row.lead_label.text() == "همان روز"
+    assert row._reminder_chip._tooltip_text == (
+        "یادآوری: همان روز، ساعت\u00a0۲۳:۰۰")
+
+
+def test_the_reminder_line_is_spelled_out_for_a_screen_reader():
+    """The glyph is a private-use character and the chip reads as one
+    fact: every segment label's accessible name and the chip's own
+    accessible description carry the whole sentence, so hover or focus
+    on any part says it whole."""
+    row = _row_with_reminder({"text": "Doctor", "recurrence": "none",
+                              "remove_after_finish": False})
+    sentence = "یادآوری: ۲ روز قبل از رویداد، ساعت\u00a0۰۹:۳۰"
+    assert row.date_label.accessibleName() == "۱۴۰۵/۰۸/۲۵"
+    assert row.bell_label.accessibleName() == sentence
+    assert row.clock_label.accessibleName() == sentence
+    assert row.lead_label.accessibleName() == sentence
+    assert row._reminder_chip.accessibleDescription() == sentence
+
+
+# --- the manager rows' spent verdict reads the ack store -----------------------------
+
+def test_the_manager_rows_spent_verdict_reads_the_ack_store(manager, monkeypatch):
+    """The grey verdict is the controller's occurrence_acked answer, not a
+    row-local guess: an acknowledged current occurrence renders the bell
+    and the clock spent, and the verdict rides refresh_list."""
+    today = jdatetime.date.today()
+    tray = manager.controller
+    # 01:00 keeps the 09:00 fire time ahead of the clock: the add must not
+    # born-ack its own reminder, or the row starts spent.
+    early = datetime.datetime.combine(today.togregorian(), datetime.time(1, 0))
+    monkeypatch.setattr(tray, "_reminder_now", lambda: early)
+    tray.add_user_event(today, "یادآوری‌دار", RECURRENCE_NONE, False,
+                        {"days_before": 0, "time": "09:00"})
+    key = make_event_key(today, RECURRENCE_NONE)
+    manager.refresh_list()
+    row = next(r for r in manager._rows if r.key == key)
+    assert _label_color(row.bell_label) == APP_CONFIG.current_palette["ACCENT_COLOR"]
+    tray.settings.setValue(APP_CONFIG.REMINDERS_ACKED_SETTING_KEY,
+                           [ack_id(key, today, {"days_before": 0, "time": "09:00"})])
+    manager.refresh_list()
+    row = next(r for r in manager._rows if r.key == key)
+    palette = APP_CONFIG.current_palette
+    fill = _spent_chip_ground(palette)
+    assert _label_color(row.bell_label) == muted_ink(palette, fill, minimum=3.0)
+    assert _label_color(row.clock_label) == muted_ink(palette, fill)
+
+
+def test_a_reopened_manager_rebuilds_when_the_ack_store_moved(manager, monkeypatch):
+    """A minimized manager must not reopen showing yesterday's acks: the
+    store can move while it is hidden, and the freshness check covers the
+    ack list beside the event store."""
+    today = jdatetime.date.today()
+    tray = manager.controller
+    # 01:00 keeps the 09:00 fire time ahead of the clock: the add must not
+    # born-ack its own reminder, or the row starts spent.
+    early = datetime.datetime.combine(today.togregorian(), datetime.time(1, 0))
+    monkeypatch.setattr(tray, "_reminder_now", lambda: early)
+    # The manager is open: the store-change hook is what refreshes it.
+    tray.event_manager_window = manager
+    tray.add_user_event(today, "یادآوری‌دار", RECURRENCE_NONE, False,
+                        {"days_before": 0, "time": "09:00"})
+    key = make_event_key(today, RECURRENCE_NONE)
+    row = next(r for r in manager._rows if r.key == key)
+    assert _label_color(row.bell_label) == APP_CONFIG.current_palette["ACCENT_COLOR"]
+    manager.hide()
+    tray.settings.setValue(APP_CONFIG.REMINDERS_ACKED_SETTING_KEY,
+                           [ack_id(key, today, {"days_before": 0, "time": "09:00"})])
+    manager.show()
+    row = next(r for r in manager._rows if r.key == key)
+    palette = APP_CONFIG.current_palette
+    assert _label_color(row.bell_label) == muted_ink(
+        palette, _spent_chip_ground(palette), minimum=3.0)
+
+
+# --- the manager save path carries the reminder --------------------------------------
+
+def test_saving_a_reminder_from_the_manager_reaches_store_and_prefill(manager):
+    today = jdatetime.date.today()
+    manager._on_add_requested()
+    manager._on_edit_saved("یادآوری‌دار", RECURRENCE_NONE, False,
+                           {"days_before": 1, "time": "09:00"})
+    entry = manager.controller.user_events[make_event_key(today, RECURRENCE_NONE)]
+    assert entry[REMINDER_FIELD] == {"days_before": 1, "time": "09:00"}
+    assert manager.controller.reminder_prefill() == {"days_before": 1, "time": "09:00"}
+
+
+def test_an_unchecked_editor_saves_no_reminder_field_at_all(manager):
+    """Absent means ABSENT: the stored entry omits the field entirely, never
+    a null placeholder."""
+    today = jdatetime.date.today()
+    manager._on_add_requested()
+    manager._on_edit_saved("ساده", RECURRENCE_NONE, False, None)
+    entry = manager.controller.user_events[make_event_key(today, RECURRENCE_NONE)]
+    assert REMINDER_FIELD not in entry
+
+
+def test_a_junk_reminder_is_dropped_at_the_save_guard(manager):
+    """The editor already saves a canonical dict; the store-side normalizer
+    still guards the direct path, so junk never reaches the store."""
+    today = jdatetime.date.today()
+    manager._on_add_requested()
+    manager._on_edit_saved("کلید خراب", RECURRENCE_NONE, False,
+                           {"days_before": True, "time": "9:70"})
+    entry = manager.controller.user_events[make_event_key(today, RECURRENCE_NONE)]
+    assert REMINDER_FIELD not in entry
+
+
+def test_the_manager_editor_blocks_only_a_changed_late_reminder(
+        manager, monkeypatch, qtbot):
+    """G1 through the host window: opening an event whose own reminder is
+    already late keeps «ذخیره» live - its stored state is the baseline, and
+    the text may be the whole edit. Retiming it is a new intent and greys the
+    save, and a forced click emits nothing."""
+    from tests.test_event_input import _freeze_editor_clock, _type_clock
+
+    _freeze_editor_clock(monkeypatch, datetime.datetime(2025, 10, 10, 14, 3),
+                         today=jdatetime.date(1404, 7, 18))
+    today = jdatetime.date(1404, 7, 18)
+    key = make_event_key(today, RECURRENCE_NONE)
+    manager.controller.user_events[key] = {
+        "text": "متن", "recurrence": RECURRENCE_NONE,
+        "remove_after_finish": False,
+        "reminder": {"days_before": 0, "time": "14:00"}}
+    manager.refresh_list()
+    manager._on_edit_requested(key)
+    editor = manager.event_input_widget
+    assert editor.reminder_hint_label.text() == REMINDER_PAST_HINT
+    assert editor.save_button.isEnabled()
+    with qtbot.waitSignal(manager.events_changed, timeout=2000):
+        QTest.mouseClick(editor.save_button, Qt.MouseButton.LeftButton)
+    assert manager.controller.user_events[key]["text"] == "متن"
+
+    manager._on_edit_requested(key)
+    editor = manager.event_input_widget
+    _type_clock(editor, "13:00")
+    assert editor.reminder_hint_label.text() == REMINDER_PAST_HINT
+    assert not editor.save_button.isEnabled()
+    editor.text_edit.setPlainText("متن تغییر‌یافته")
+    editor.save_button.setEnabled(True)
+    QTest.mouseClick(editor.save_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert manager.controller.user_events[key]["text"] == "متن"
+
+
+def test_the_add_editor_inherits_the_pair_unticked(manager, monkeypatch):
+    """E1: the manager's add flow reads the provider fresh at each open, and
+    the inherited pair opens living - but unticked. On today with a fire
+    time already behind the clock, the first tick starts from the advanced
+    pair instead of arming a reminder nothing will fire for."""
+    from tests.test_event_input import _freeze_editor_clock
+
+    _freeze_editor_clock(monkeypatch, datetime.datetime(2025, 10, 10, 14, 3),
+                         today=jdatetime.date(1404, 7, 18))
+    manager.controller.note_reminder_prefill({"days_before": 1, "time": "09:00"})
+    manager._on_add_requested()
+    editor = manager.event_input_widget
+    assert not editor.reminder_checkbox.isChecked()
+    assert not editor.daily_checkbox.isChecked()
+    assert editor.reminder() is None
+    QTest.mouseClick(editor.reminder_checkbox, Qt.MouseButton.LeftButton)
+    assert editor.reminder() == {"days_before": 0, "time": "14:04"}
+
+
+def test_e1_sequence_one_manager_edit_daily_then_cancel_then_add(manager, monkeypatch):
+    """E1 sequence 1: the edit shows the event's daily reminder; cancelling it
+    and opening Add leaves both boxes unticked, the pair kept on the pickers."""
+    from tests.test_event_input import _freeze_editor_clock
+
+    _freeze_editor_clock(monkeypatch, datetime.datetime(2025, 10, 10, 14, 3),
+                         today=jdatetime.date(1404, 7, 18))
+    future = jdatetime.date(1404, 7, 28)
+    daily = {"days_before": 2, "time": "23:59", REMINDER_DAILY_FIELD: True}
+    manager.controller.add_user_event(future, "Daily thing", RECURRENCE_NONE,
+                                      False, daily)
+    manager.controller.note_reminder_prefill({"days_before": 0, "time": "23:59"})
+    manager.refresh_list()
+    manager._on_edit_requested(make_event_key(future, RECURRENCE_NONE))
+    editor = manager.event_input_widget
+    assert editor.reminder_checkbox.isChecked()
+    assert editor.daily_checkbox.isChecked()
+    assert editor.reminder() == daily
+    QTest.mouseClick(editor.cancel_button, Qt.MouseButton.LeftButton)
+    manager._on_add_requested()
+    editor = manager.event_input_widget
+    assert not editor.reminder_checkbox.isChecked()
+    assert not editor.daily_checkbox.isChecked()
+    assert editor.reminder() is None
+    editor.date_row.set_date(future)
+    assert editor.lead_picker.value() == 0
+    assert editor.time_field.time() == "23:59"
+    QTest.mouseClick(editor.reminder_checkbox, Qt.MouseButton.LeftButton)
+    assert editor.reminder() == {"days_before": 0, "time": "23:59"}
+    assert not editor.daily_checkbox.isChecked()
+
+
+def test_e1_sequence_two_manager_saved_reminder_comes_back_unticked(manager, monkeypatch):
+    """E1 sequence 2: add, tick, save; the next Add opens unticked with the
+    saved pair on the pickers, and ticking starts from it."""
+    from tests.test_event_input import _freeze_editor_clock
+
+    _freeze_editor_clock(monkeypatch, datetime.datetime(2025, 10, 10, 14, 3),
+                         today=jdatetime.date(1404, 7, 18))
+    future = jdatetime.date(1404, 7, 28)
+    pair = {"days_before": 0, "time": "23:59"}
+    manager.controller.note_reminder_prefill(pair)
+    manager._on_add_requested()
+    editor = manager.event_input_widget
+    editor.date_row.set_date(future)
+    QTest.mouseClick(editor.text_edit, Qt.MouseButton.LeftButton)
+    QTest.keyClicks(editor.text_edit, "Wide saved")
+    QApplication.processEvents()
+    QTest.mouseClick(editor.reminder_checkbox, Qt.MouseButton.LeftButton)
+    assert editor.reminder() == pair
+    QTest.mouseClick(editor.save_button, Qt.MouseButton.LeftButton)
+    assert manager.controller.reminder_prefill() == pair
+    manager._on_add_requested()
+    editor = manager.event_input_widget
+    assert not editor.reminder_checkbox.isChecked()
+    assert not editor.daily_checkbox.isChecked()
+    assert editor.reminder() is None
+    editor.date_row.set_date(future + datetime.timedelta(days=1))
+    assert editor.lead_picker.value() == 0
+    assert editor.time_field.time() == "23:59"
+    QTest.mouseClick(editor.reminder_checkbox, Qt.MouseButton.LeftButton)
+    assert editor.reminder() == pair
+
+
+def test_e1_sequence_three_manager_past_gate_crossings_then_add(manager, monkeypatch):
+    """E1 sequence 3: with the reminder ticked, the past-date gate switches it
+    off and back on; cancelling and opening Add still starts unticked."""
+    from tests.test_event_input import _freeze_editor_clock
+
+    _freeze_editor_clock(monkeypatch, datetime.datetime(2025, 10, 10, 14, 3),
+                         today=jdatetime.date(1404, 7, 18))
+    future = jdatetime.date(1404, 7, 28)
+    yesterday = jdatetime.date(1404, 7, 17)
+    pair = {"days_before": 0, "time": "23:59"}
+    manager.controller.note_reminder_prefill(pair)
+    manager._on_add_requested()
+    editor = manager.event_input_widget
+    editor.date_row.set_date(future)
+    QTest.mouseClick(editor.reminder_checkbox, Qt.MouseButton.LeftButton)
+    assert editor.reminder() == pair
+    editor.date_row.set_date(yesterday)
+    assert not editor.reminder_checkbox.isChecked()
+    assert not editor.reminder_checkbox.isEnabled()
+    editor.date_row.set_date(future)
+    assert editor.reminder_checkbox.isChecked()
+    assert editor.reminder() == pair
+    editor.date_row.set_date(yesterday)
+    assert not editor.reminder_checkbox.isChecked()
+    QTest.mouseClick(editor.cancel_button, Qt.MouseButton.LeftButton)
+    manager._on_add_requested()
+    editor = manager.event_input_widget
+    assert not editor.reminder_checkbox.isChecked()
+    assert not editor.daily_checkbox.isChecked()
+    editor.date_row.set_date(future)
+    assert editor.lead_picker.value() == 0
+    assert editor.time_field.time() == "23:59"
+    QTest.mouseClick(editor.reminder_checkbox, Qt.MouseButton.LeftButton)
+    assert editor.reminder() == pair
+
+
+def test_e1_sequence_four_manager_daily_tick_then_cancel_then_add(manager, monkeypatch):
+    """E1 sequence 4: tick, turn «هر روز» on, cancel, then Add - both boxes
+    unticked again, and the tick after it is a plain reminder."""
+    from tests.test_event_input import _freeze_editor_clock
+
+    _freeze_editor_clock(monkeypatch, datetime.datetime(2025, 10, 10, 14, 3),
+                         today=jdatetime.date(1404, 7, 18))
+    future = jdatetime.date(1404, 7, 28)
+    pair = {"days_before": 0, "time": "23:59"}
+    manager.controller.note_reminder_prefill(pair)
+    manager._on_add_requested()
+    editor = manager.event_input_widget
+    editor.date_row.set_date(future)
+    QTest.mouseClick(editor.reminder_checkbox, Qt.MouseButton.LeftButton)
+    QTest.mouseClick(editor.lead_picker._chips[1], Qt.MouseButton.LeftButton)
+    QTest.mouseClick(editor.daily_checkbox, Qt.MouseButton.LeftButton)
+    assert editor.reminder() == {"days_before": 1, "time": "23:59",
+                                 REMINDER_DAILY_FIELD: True}
+    QTest.mouseClick(editor.cancel_button, Qt.MouseButton.LeftButton)
+    manager._on_add_requested()
+    editor = manager.event_input_widget
+    assert not editor.reminder_checkbox.isChecked()
+    assert not editor.daily_checkbox.isChecked()
+    editor.date_row.set_date(future)
+    QTest.mouseClick(editor.reminder_checkbox, Qt.MouseButton.LeftButton)
+    assert editor.reminder() == pair
+    assert not editor.daily_checkbox.isChecked()
 
 
 def test_the_delete_tooltip_is_the_warning_colour(manager):

@@ -20,6 +20,7 @@ from core.app_controller import (AUTO_CHECK_MAX_RETRIES, AUTO_CHECK_RETRY_DELAY_
 from ui.widgets.checkbox import IconCheckboxActionWidget
 from ui.widgets.menu_widgets import MenuActionWidget
 from ui.windows.event_manager_window import EventManagerWindow
+from utils.event_io import REMINDER_DAILY_FIELD, REMINDER_FIELD
 
 
 # --- helpers ---------------------------------------------------------------------
@@ -1355,6 +1356,15 @@ def test_midnight_trigger_refreshes_everything(tray):
     assert tray._midnight_timer.isActive()  # next midnight scheduled
 
 
+def test_midnight_trigger_refreshes_the_manager(tray):
+    """R2: the manager's expired/spent verdicts were decided against the
+    previous day, so midnight asks an open manager to rebuild its rows even
+    when the cleanup above found nothing to remove."""
+    calls, _ = _spy(tray, "_refresh_event_manager")
+    tray._on_midnight_timer_triggered()
+    assert len(calls) == 1
+
+
 def test_system_time_change_refreshes_and_reschedules(tray):
     go_calls, _ = _spy(tray.calendar_widget, "go_to_today")
     icon_calls, _ = _spy(tray, "update_tray_icon")
@@ -1365,8 +1375,12 @@ def test_system_time_change_refreshes_and_reschedules(tray):
 
 
 def test_minute_timer_exists(tray):
+    """A single shot aimed at the next wall-clock minute, not a 60 s interval:
+    the interval counted from launch and left a reminder up to a minute late
+    (the alignment itself is pinned in test_clock)."""
     assert tray.minute_timer.isActive()
-    assert tray.minute_timer.interval() == 60 * 1000
+    assert tray.minute_timer.isSingleShot()
+    assert tray.minute_timer.remainingTime() <= 60 * 1000 + 250
 
 
 # --- theme & startup settings -----------------------------------------------------------
@@ -2402,6 +2416,7 @@ def test_tray_menu_rows_read_actions_before_settings(tray):
         "تم‌ها",
         *autostart_row,
         "تقویم همیشه در بالا",
+        "صدای یادآوری",
         "بررسی خودکار بروزرسانی",
         "بررسی بروزرسانی",
         "خروج",
@@ -2511,6 +2526,47 @@ def test_auto_check_timer_is_recurring_and_hourly(tray):
     assert timer.interval() == 60 * 60 * 1000
 
 
+# --- reminder-sound toggle -------------------------------------------------------------------
+
+def test_reminder_sound_defaults_on(tray):
+    """A reminder the user never saw is the failure the feature guards
+    against, so sound is the start state and muting is the deliberate act."""
+    assert tray._reminder_sound_enabled() is True
+
+
+def test_reminder_sound_toggle_persists(tray):
+    tray._toggle_reminder_sound(False)
+    assert tray._reminder_sound_enabled() is False
+    assert tray.settings.value(APP_CONFIG.REMINDERS_SOUND_ENABLED_SETTING_KEY,
+                               None, type=bool) is False
+    tray._toggle_reminder_sound(True)
+    assert tray._reminder_sound_enabled() is True
+
+
+def test_menu_has_the_reminder_sound_toggle_row(tray):
+    widgets = [w for w in tray.contextMenu().findChildren(IconCheckboxActionWidget)
+               if w.text_label.text() == "صدای یادآوری"]
+    assert len(widgets) == 1
+    assert widgets[0].isChecked() is True  # default when never set
+
+
+def test_menu_reminder_sound_row_reflects_disabled_preference(tray):
+    tray.settings.setValue(APP_CONFIG.REMINDERS_SOUND_ENABLED_SETTING_KEY, False)
+    tray._setup_context_menu()
+    widget = next(w for w in tray.contextMenu().findChildren(IconCheckboxActionWidget)
+                  if w.text_label.text() == "صدای یادآوری")
+    assert widget.isChecked() is False
+
+
+def test_clicking_the_menu_row_mutes_the_reminder_sound(tray):
+    tray._setup_context_menu()
+    widget = next(w for w in tray.contextMenu().findChildren(IconCheckboxActionWidget)
+                  if w.text_label.text() == "صدای یادآوری")
+    QTest.mouseClick(widget, Qt.MouseButton.LeftButton)
+    assert tray.settings.value(APP_CONFIG.REMINDERS_SOUND_ENABLED_SETTING_KEY,
+                               True, type=bool) is False
+
+
 # --- tray activation ------------------------------------------------------------------------
 
 
@@ -2530,6 +2586,39 @@ def test_tray_click_hides_visible_calendar(tray, monkeypatch):
 
     tray.on_tray_icon_activated(QSystemTrayIcon.ActivationReason.Trigger)
     assert not tray.calendar_widget.isVisible()
+
+
+def test_tray_click_brings_a_covered_popup_forward_instead_of_closing_it(
+        tray, monkeypatch):
+    """F1a: a popup behind another program is not an idle flyout. The click asks
+    for it back - closing it there is what threw away the editor's input."""
+    from PySide6.QtWidgets import QSystemTrayIcon
+
+    cal = tray.calendar_widget
+    cal.show()
+    monkeypatch.setattr(cal, "is_covered_by_another_program", lambda: True)
+    raised = []
+    monkeypatch.setattr(cal, "bring_to_front", lambda: raised.append(1))
+
+    tray.on_tray_icon_activated(QSystemTrayIcon.ActivationReason.Trigger)
+
+    assert raised == [1]
+    assert cal.isVisible()
+
+
+def test_tray_click_still_closes_an_uncovered_popup(tray, monkeypatch):
+    from PySide6.QtWidgets import QSystemTrayIcon
+
+    cal = tray.calendar_widget
+    cal.show()
+    monkeypatch.setattr(cal, "is_covered_by_another_program", lambda: False)
+    raised = []
+    monkeypatch.setattr(cal, "bring_to_front", lambda: raised.append(1))
+
+    tray.on_tray_icon_activated(QSystemTrayIcon.ActivationReason.Trigger)
+
+    assert raised == []
+    assert not cal.isVisible()
 
 
 def test_tray_click_completes_a_just_dismissed_popup(tray, monkeypatch):
@@ -2816,7 +2905,7 @@ def test_editing_one_of_two_events_leaves_the_other_alone(tray):
     today, one_time_key, monthly_key = _two_events_today(tray)
 
     tray.calendar_widget.event_updated_by_key.emit(monthly_key, today, "Pay bills later",
-                                                   "monthly", False, "")
+                                                   "monthly", False, "", None)
 
     assert tray.user_events[monthly_key]["text"] == "Pay bills later"
     assert tray.user_events[one_time_key]["text"] == "Doctor"
@@ -2830,7 +2919,7 @@ def test_editing_the_one_time_event_leaves_the_monthly_one_alone(tray):
     monthly_before = dict(tray.user_events[monthly_key])
 
     tray.calendar_widget.event_updated_by_key.emit(one_time_key, today, "Doctor checkup",
-                                                   "none", False, "")
+                                                   "none", False, "", None)
 
     assert tray.user_events[one_time_key]["text"] == "Doctor checkup"
     assert tray.user_events[one_time_key]["recurrence"] == "none"
@@ -2846,7 +2935,7 @@ def test_an_unconfirmed_merge_leaves_both_events_alone(tray):
     before = {key: dict(entry) for key, entry in tray.user_events.items()}
 
     tray.calendar_widget.event_updated_by_key.emit(one_time_key, today, "Doctor",
-                                                   "monthly", False, "")
+                                                   "monthly", False, "", None)
 
     assert tray.user_events == before
     assert set(tray.user_events) == {one_time_key, monthly_key}
@@ -2866,7 +2955,7 @@ def test_a_confirmed_merge_lands_as_one_entry(tray):
     today, one_time_key, monthly_key = _two_events_today(tray)
 
     tray.calendar_widget.event_updated_by_key.emit(one_time_key, today, "Doctor",
-                                                   "monthly", False, monthly_key)
+                                                   "monthly", False, monthly_key, None)
 
     assert set(tray.user_events) == {monthly_key}
     assert tray.user_events[monthly_key]["text"] == "Pay bills\nDoctor"
@@ -2880,7 +2969,7 @@ def test_a_merge_of_identical_text_never_repeats_the_line(tray):
     tray.user_events[one_time_key]["text"] = "Pay bills"
 
     tray.calendar_widget.event_updated_by_key.emit(one_time_key, today, "Pay bills",
-                                                   "monthly", False, monthly_key)
+                                                   "monthly", False, monthly_key, None)
 
     assert set(tray.user_events) == {monthly_key}
     assert tray.user_events[monthly_key]["text"] == "Pay bills"
@@ -2896,7 +2985,7 @@ def test_a_merge_onto_a_yearly_event_keeps_the_yearly_one(tray):
     yearly_key = f"0000-{today.month:02d}-{today.day:02d}"
 
     tray.calendar_widget.event_updated_by_key.emit(monthly_key, today, "Pay bills + pharmacy",
-                                                   "yearly", False, yearly_key)
+                                                   "yearly", False, yearly_key, None)
 
     assert set(tray.user_events) == {one_time_key, yearly_key}
     assert tray.user_events[yearly_key]["text"] == "Dentist\nPay bills + pharmacy"
@@ -2933,9 +3022,107 @@ def test_update_user_event_by_key_rolls_back_on_save_failure(tray, monkeypatch):
     snapshot = dict(tray.user_events)
 
     tray.calendar_widget.event_updated_by_key.emit(monthly_key, today, "will fail",
-                                                   "monthly", False, "")
+                                                   "monthly", False, "", None)
 
     assert tray.user_events == snapshot
+
+
+# --- reminder editor prefill (the settings-backed reader/writer pair) -----------------
+
+def test_reminder_prefill_reads_only_a_complete_valid_pair(tray):
+    """Half a pair answers None, and a junk pair answers None - never a half
+    reminder for the editor to pre-check."""
+    assert tray.reminder_prefill() is None
+    tray.settings.setValue(APP_CONFIG.REMINDERS_LAST_TIME_SETTING_KEY, "09:00")
+    assert tray.reminder_prefill() is None          # the lead is missing
+    tray.settings.setValue(APP_CONFIG.REMINDERS_LAST_LEAD_SETTING_KEY, 1)
+    assert tray.reminder_prefill() == {"days_before": 1, "time": "09:00"}
+    tray.settings.setValue(APP_CONFIG.REMINDERS_LAST_TIME_SETTING_KEY, "9:70")
+    assert tray.reminder_prefill() is None          # the clock is unusable
+
+
+def test_note_reminder_prefill_ignores_a_junk_shape(tray):
+    tray.note_reminder_prefill({"days_before": "1", "time": "09:00"})
+    assert tray.reminder_prefill() is None
+    tray.note_reminder_prefill({"days_before": 1, "time": 900})
+    assert tray.reminder_prefill() is None
+
+
+def test_note_reminder_prefill_roundtrips_through_the_settings(tray):
+    tray.note_reminder_prefill({"days_before": 3, "time": "07:15"})
+    assert tray.settings.value(APP_CONFIG.REMINDERS_LAST_TIME_SETTING_KEY) == "07:15"
+    assert tray.settings.value(APP_CONFIG.REMINDERS_LAST_LEAD_SETTING_KEY) == 3
+
+
+def test_note_reminder_prefill_carries_the_daily_flag(tray):
+    """A chain habit survives into the next add's prefill: the flag rides
+    beside the pair, and a plain save after a chain one clears it."""
+    tray.note_reminder_prefill({"days_before": 14, "time": "09:00",
+                                REMINDER_DAILY_FIELD: True})
+    assert tray.reminder_prefill() == {"days_before": 14, "time": "09:00",
+                                       REMINDER_DAILY_FIELD: True}
+    tray.note_reminder_prefill({"days_before": 2, "time": "08:00"})
+    assert tray.reminder_prefill() == {"days_before": 2, "time": "08:00"}
+
+
+def test_reminder_prefill_tolerates_the_old_format_and_a_junk_flag(tray):
+    """Settings written before the daily key existed (or by hand with junk in
+    it) read as a plain pair - the prefill degrades, it never dies."""
+    tray.settings.setValue(APP_CONFIG.REMINDERS_LAST_TIME_SETTING_KEY, "09:00")
+    tray.settings.setValue(APP_CONFIG.REMINDERS_LAST_LEAD_SETTING_KEY, 14)
+    assert tray.reminder_prefill() == {"days_before": 14, "time": "09:00"}
+    tray.settings.setValue(APP_CONFIG.REMINDERS_LAST_DAILY_SETTING_KEY, "yes")
+    assert tray.reminder_prefill() == {"days_before": 14, "time": "09:00"}
+
+
+def test_a_saved_reminder_rides_into_the_store_and_the_prefill(tray):
+    today = jdatetime.date.today()
+    key = f"{today.year:04d}-{today.month:02d}-{today.day:02d}"
+    tray.add_user_event(today, "با یادآوری", "none", False,
+                        reminder={"days_before": 1, "time": "09:00"})
+    assert tray.user_events[key][REMINDER_FIELD] == {"days_before": 1, "time": "09:00"}
+    assert tray.reminder_prefill() == {"days_before": 1, "time": "09:00"}
+
+
+def test_a_keyed_edit_with_a_reminder_notes_the_prefill(tray):
+    today = jdatetime.date.today()
+    key = f"{today.year:04d}-{today.month:02d}-{today.day:02d}"
+    tray.add_user_event(today, "Doctor", "none", False)
+    tray.update_user_event_by_key(key, today, "Doctor", "none", False,
+                                  reminder={"days_before": 0, "time": "08:30"})
+    assert tray.reminder_prefill() == {"days_before": 0, "time": "08:30"}
+
+
+def test_a_reminderless_save_leaves_the_last_prefill_alone(tray):
+    """The prefill remembers the last reminder USED, not the last save: adding
+    a plain event must not wipe what the previous reminder seeded."""
+    today = jdatetime.date.today()
+    tray.add_user_event(today, "با یادآوری", "none", False,
+                        reminder={"days_before": 1, "time": "09:00"})
+    tray.add_user_event(today - datetime.timedelta(days=1), "ساده", "none", False)
+    assert tray.reminder_prefill() == {"days_before": 1, "time": "09:00"}
+
+
+def test_a_merge_lands_with_the_edited_reminder_and_notes_it(tray):
+    """The merge folds the edited entry into the target: the EDITED event's
+    reminder wins, like remove_after_finish, and the prefill follows it."""
+    today, one_time_key, monthly_key = _two_events_today(tray)
+    tray.calendar_widget.event_updated_by_key.emit(one_time_key, today, "Doctor",
+                                                   "monthly", False, monthly_key,
+                                                   {"days_before": 2, "time": "07:45"})
+    assert tray.user_events[monthly_key][REMINDER_FIELD] == \
+        {"days_before": 2, "time": "07:45"}
+    assert tray.reminder_prefill() == {"days_before": 2, "time": "07:45"}
+
+
+def test_a_merge_without_a_reminder_drops_the_target_one(tray):
+    """The merged entry is rebuilt from the edit: a target that carried a
+    reminder of its own loses it when the edit has none."""
+    today, one_time_key, monthly_key = _two_events_today(tray)
+    tray.user_events[monthly_key][REMINDER_FIELD] = {"days_before": 1, "time": "09:00"}
+    tray.calendar_widget.event_updated_by_key.emit(one_time_key, today, "Doctor",
+                                                   "monthly", False, monthly_key, None)
+    assert REMINDER_FIELD not in tray.user_events[monthly_key]
 
 
 # --- import collision confirmation (EVT-5 / #1) -----------------------------------------

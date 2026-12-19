@@ -202,12 +202,129 @@ def test_ordinary_window_stays_open_when_it_loses_activation(qtbot, monkeypatch)
     assert window.isVisible()
 
 
+def test_a_hidden_window_is_never_covered(qtbot, monkeypatch):
+    """The covered verdict is about what the user can see: a hidden window has
+    nothing behind it, and the tray click that follows must still close it."""
+    window = _visible_window(qtbot)
+    window.hide()
+    monkeypatch.setattr(base_window_module, "win32_covered_by_foreign",
+                        lambda hwnd: True)
+    assert window.is_covered_by_another_program() is False
+
+
+def test_a_visible_window_asks_win32_about_its_own_handle(qtbot, monkeypatch):
+    window = _visible_window(qtbot)
+    asked = []
+
+    def _covered(hwnd):
+        asked.append(hwnd)
+        return True
+
+    monkeypatch.setattr(base_window_module, "win32_covered_by_foreign", _covered)
+    assert window.is_covered_by_another_program() is True
+    assert asked == [int(window.winId())]
+
+
+def test_bring_to_front_raises_and_activates_without_moving(qtbot, monkeypatch):
+    """The tray click's answer to a covered popup: the same window, forward -
+    no geometry change, no rebuild (a rebuild would drop the editor's input)."""
+    window = _visible_window(qtbot)
+    before = window.geometry()
+    calls = []
+    monkeypatch.setattr(window, "raise_", lambda: calls.append("raise"))
+    monkeypatch.setattr(window, "activateWindow",
+                        lambda: calls.append("activate"))
+
+    window.bring_to_front()
+
+    assert calls == ["raise", "activate"]
+    assert window.geometry() == before
+    assert window.isVisible()
+
+
 def test_popup_stays_open_when_its_own_dialog_takes_focus(qtbot, monkeypatch):
     """A confirm dialog this popup opened is not an outside click."""
     window = _visible_window(qtbot, pinned=False)
     dialog = QWidget(window)
     _lose_activation(window, monkeypatch, active=dialog)
     assert window.isVisible()
+
+
+class _PopupWithWork(_Popup):
+    """A popup that hosts its own editing surface (the calendar's shape)."""
+    has_work = False
+
+    def has_open_sub_window(self) -> bool:
+        return self.has_work
+
+
+def test_a_popup_with_an_open_sub_window_ignores_an_outside_click(qtbot, monkeypatch):
+    """Losing focus to another app must not close a popup the user is still
+    editing inside - the click away is not a dismissal while work is open."""
+    window = _visible_window(qtbot, pinned=False, window=_PopupWithWork())
+    window.has_work = True
+
+    _lose_activation(window, monkeypatch)
+
+    assert window.isVisible()
+    # Nothing was dismissed, so a later tray click must still open the popup.
+    assert window.consume_outside_click_dismissal() is False
+
+
+def test_the_outside_click_dismisses_again_once_the_sub_window_is_gone(
+        qtbot, monkeypatch):
+    """The protection lasts exactly as long as the sub-window does."""
+    window = _visible_window(qtbot, pinned=False, window=_PopupWithWork())
+    window.has_work = True
+    _lose_activation(window, monkeypatch)
+    assert window.isVisible()
+
+    window.has_work = False
+    _lose_activation(window, monkeypatch)
+
+    assert not window.isVisible()
+
+
+def test_a_sub_window_closing_takes_the_popup_back_into_charge(qtbot, monkeypatch):
+    """An ignored outside click leaves the popup visible and inactive, and an
+    inactive popup never sees the activation change a later click produces.
+    Closing the sub-window re-activates it, so the next click-away lands."""
+    window = _visible_window(qtbot, pinned=False)
+    monkeypatch.setattr(window, "isActiveWindow", lambda: False)
+    calls = []
+    monkeypatch.setattr(window, "raise_", lambda: calls.append("raise"))
+    monkeypatch.setattr(window, "activateWindow", lambda: calls.append("activate"))
+
+    window._restore_popup_activation()
+
+    assert calls == ["raise", "activate"]
+
+
+def test_an_active_or_pinned_popup_never_re_takes_activation(qtbot, monkeypatch):
+    """The restore is only for the state it repairs: an active popup, a pinned
+    one and a hidden one are left alone."""
+    calls = []
+    active = _visible_window(qtbot, pinned=False)
+    monkeypatch.setattr(active, "raise_", lambda: calls.append("raise"))
+    monkeypatch.setattr(active, "activateWindow", lambda: calls.append("activate"))
+    monkeypatch.setattr(active, "isActiveWindow", lambda: True)
+    active._restore_popup_activation()
+    assert calls == []
+
+    pinned = _visible_window(qtbot)
+    monkeypatch.setattr(pinned, "raise_", lambda: calls.append("raise"))
+    monkeypatch.setattr(pinned, "activateWindow", lambda: calls.append("activate"))
+    monkeypatch.setattr(pinned, "isActiveWindow", lambda: False)
+    pinned._restore_popup_activation()
+    assert calls == []
+
+    hidden = _Popup()
+    qtbot.addWidget(hidden)
+    monkeypatch.setattr(hidden, "raise_", lambda: calls.append("raise"))
+    monkeypatch.setattr(hidden, "activateWindow", lambda: calls.append("activate"))
+    monkeypatch.setattr(hidden, "isActiveWindow", lambda: False)
+    hidden._restore_popup_activation()
+    assert calls == []
 
 
 def test_outside_dismissal_marker_is_consumed_once(qtbot, monkeypatch):
