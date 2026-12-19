@@ -255,14 +255,16 @@ def autostart_lock_path(value_name: str) -> Path:
 
 
 @contextmanager
-def autostart_run_lock(value_name: str):
+def autostart_run_lock(value_name: str, wait_s: Optional[float] = None):
     """Serialize autostart Run-value mutations across every copy on the host.
 
     A bounded wait absorbs a copy that is just finishing its own operation; a
     holder that outlives the wait raises `AutostartBusyError` so the caller
-    refuses the operation instead of interleaving with it. A lock file that
-    cannot be opened is the same refusal, never a startup crash; exceptions
-    raised by the guarded registry operation itself are not caught here.
+    refuses the operation instead of interleaving with it. `wait_s=0` makes
+    one non-blocking attempt (updater-launched boot reconciliation must not
+    outlast the updater's readiness window). A lock file that cannot be opened
+    is the same refusal, never a startup crash; exceptions raised by the
+    guarded registry operation itself are not caught here.
     """
     try:
         path = autostart_lock_path(value_name)
@@ -272,7 +274,8 @@ def autostart_run_lock(value_name: str):
             f"could not open the autostart lock: {e}") from e
     locked = False
     try:
-        deadline = time.monotonic() + AUTOSTART_LOCK_WAIT_S
+        wait = AUTOSTART_LOCK_WAIT_S if wait_s is None else max(0.0, float(wait_s))
+        deadline = time.monotonic() + wait
         while not _try_os_lock(fd):
             if time.monotonic() >= deadline:
                 raise AutostartBusyError(

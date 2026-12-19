@@ -178,9 +178,13 @@ class SystemTrayIcon(QSystemTrayIcon):
 
     def __init__(self, settings: Optional[JsonSettings] = None,
                  startup_registry: Optional[StartupRegistry] = None,
-                 theme_backend: Optional[WindowsThemeBackend] = None):
+                 theme_backend: Optional[WindowsThemeBackend] = None,
+                 launched_by_updater: bool = False):
         super().__init__()
         self.settings = settings if settings is not None else JsonSettings()
+        # An updater-launched successor has a bounded readiness deadline; its
+        # boot reconciliation must not wait on another copy's autostart lock.
+        self._launched_by_updater = launched_by_updater
         # Every autostart registry operation goes through this seam, so the
         # policy below can be driven against an in-memory backend in tests
         # without touching the real HKCU hive.
@@ -1329,7 +1333,8 @@ class SystemTrayIcon(QSystemTrayIcon):
         QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
         self.calendar_widget.hide()
 
-    def _set_startup_registry(self, enable: bool) -> bool:
+    def _set_startup_registry(self, enable: bool,
+                              wait_s: Optional[float] = None) -> bool:
         """Write/remove the autostart Run key; True only when the registry now
         matches ``enable`` (the UI setting is only updated after this succeeds).
 
@@ -1344,7 +1349,8 @@ class SystemTrayIcon(QSystemTrayIcon):
             logger.warning("Auto-start is only supported on Windows.")
             return False
         try:
-            with autostart_run_lock(APP_CONFIG.AUTOSTART_RUN_VALUE_NAME):
+            with autostart_run_lock(APP_CONFIG.AUTOSTART_RUN_VALUE_NAME,
+                                    wait_s=wait_s):
                 return self._apply_startup_registry(enable)
         except AutostartBusyError as e:
             logger.warning("Autostart Run-entry operation refused (%s); "
@@ -1411,6 +1417,11 @@ class SystemTrayIcon(QSystemTrayIcon):
         """
         if not sys.platform.startswith('win'):
             return
+        # An updater-launched successor must reach its readiness signal before
+        # the updater's launch-confirm window closes, so its reconciliation
+        # never waits on another copy's autostart lock; a busy lock defers the
+        # reconcile to the next launch.
+        wait_s = 0.0 if self._launched_by_updater else None
         if not self._autostart_pref_exists:
             # The first-run default is flavor-scoped: an installed copy opens
             # the Run entry ON, a portable copy stays OFF (see config). The
@@ -1421,7 +1432,7 @@ class SystemTrayIcon(QSystemTrayIcon):
             default = APP_CONFIG.AUTOSTART_FIRST_RUN_DEFAULT
             logger.info(f"No autostart preference saved yet; applying the "
                         f"first-run default ({'enabled' if default else 'disabled'}).")
-            if self._set_startup_registry(default):
+            if self._set_startup_registry(default, wait_s=wait_s):
                 self.is_open_at_login = default
                 self.settings.setValue(APP_CONFIG.AUTO_START_SETTING_KEY, default)
             else:
@@ -1441,7 +1452,7 @@ class SystemTrayIcon(QSystemTrayIcon):
                     or _same_startup_executable(
                         current_value, _startup_executable_value())):
                 logger.warning("Startup Run entry exists despite a disabled preference; removing it.")
-                self._set_startup_registry(False)
+                self._set_startup_registry(False, wait_s=wait_s)
             return
         logger.info("Validating startup registry key...")
         expected_value = _startup_executable_value()
@@ -1454,7 +1465,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         else:
             logger.warning(f"Startup registry key is incorrect. Found: '{current_value}', Expected: '{expected_value}'")
         logger.info("Re-applying startup registry key.")
-        self._set_startup_registry(True)
+        self._set_startup_registry(True, wait_s=wait_s)
 
     def _run_menu_deferral(self):
         """Run the callback the tray menu's close-then-open deferral parked

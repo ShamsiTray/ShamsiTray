@@ -55,8 +55,9 @@ class FakeApp:
 class FakeTray:
     instances = []
 
-    def __init__(self, settings=None):
+    def __init__(self, settings=None, launched_by_updater=False):
         self.settings = settings
+        self.launched_by_updater = launched_by_updater
         self.shown = False
         self.tutorial_window = None
         FakeTray.instances.append(self)
@@ -141,6 +142,7 @@ def test_main_happy_path_wires_everything(stubbed):
     assert len(stubbed.trays) == 1
     assert isinstance(stubbed.trays[0].settings, JsonSettings)
     assert stubbed.trays[0].shown
+    assert stubbed.trays[0].launched_by_updater is False
     # Tutorial already shown before? Not: fresh settings -> no tutorial here is
     # wrong; first run SHOWS it. Checked in the dedicated test below.
 
@@ -594,6 +596,7 @@ def test_main_updater_launch_defers_notices_until_after_readiness_signal(
 
     assert exit_info.value.code == 0
     assert heal_calls == [(app_dir, APP_CONFIG.APP_VERSION, True)]
+    assert stubbed.trays[0].launched_by_updater is True
     assert signal_at["token"] == token
     assert signal_at["tray_shown"] is True
     assert signal_at["notices"] == []           # modal notice deferred

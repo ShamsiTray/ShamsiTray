@@ -437,6 +437,21 @@ def test_autostart_run_lock_serializes_on_the_shared_value_name(
         pass
 
 
+def test_autostart_run_lock_zero_wait_refuses_without_waiting(
+        tmp_path, monkeypatch):
+    """A non-blocking attempt is used by updater-launched boot reconciliation
+    so a held lock cannot outlast the updater's readiness window."""
+    monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(pc, "AUTOSTART_LOCK_WAIT_S", 5.0)
+    value_name = "ShamsiTray Portable"
+    with pc.autostart_run_lock(value_name):
+        started = time.monotonic()
+        with pytest.raises(pc.AutostartBusyError):
+            with pc.autostart_run_lock(value_name, wait_s=0.0):
+                pass
+        assert time.monotonic() - started < 1.0
+
+
 def test_autostart_run_lock_setup_failure_is_a_refusal(
         tmp_path, monkeypatch):
     """A lock file that cannot be opened is the same refusal as a busy lock,

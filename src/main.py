@@ -395,7 +395,8 @@ def main():
                    f"بعد از بررسی می توانید حذفش کنید.",
             glyph=APP_CONFIG.FAS.FA_CIRCLE_INFO)
 
-    tray_icon = SystemTrayIcon(settings=settings)
+    tray_icon = SystemTrayIcon(settings=settings,
+                              launched_by_updater=launched_by_updater)
     tray_icon.show()
     logger.info("System tray icon initialized")
     if ready_token is not None:
