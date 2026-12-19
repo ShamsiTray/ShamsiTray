@@ -11,10 +11,10 @@ from pathlib import Path
 import hashlib
 import os
 import sys
-import tempfile
 
 from themes import THEME_NAMES, THEMES
-from portable_common import PORTABLE_DATA_DIR_NAME, PORTABLE_MARKER_FILE
+from portable_common import (PORTABLE_DATA_DIR_NAME, PORTABLE_MARKER_FILE,
+                             shared_temp_dir)
 
 # Display-name fixups for the single words that title-casing gets wrong.
 _THEME_NAME_OVERRIDES = {
@@ -137,20 +137,21 @@ class Config:
         """The single-instance lock file for this copy.
 
         An installed copy locks inside the user-data dir, as it always has.
-        A portable copy locks per-app-folder in the machine's temp dir
-        instead: QLockFile proves a dead owner by pid only on the same
-        host, and the lock is held with stale-expiry disabled - a stick
-        carried between machines would otherwise find every later host
-        reading its leftover lock as "already running". Hashing the
-        machine-local name keeps one folder to one lock; the identity is
-        realpath-then-normcase normalized first, so 8.3-spelled and
-        case-different spellings of one folder hash the same.
+        A portable copy locks per-app-folder in the shared temp dir instead:
+        QLockFile proves a dead owner by pid only on the same host, and the
+        lock is held with stale-expiry disabled - a stick carried between
+        machines would otherwise find every later host reading its leftover
+        lock as "already running". Hashing the machine-local name keeps one
+        folder to one lock; the identity is realpath-then-normcase normalized
+        first, so 8.3-spelled and case-different spellings of one folder hash
+        the same. The shared known-folder temp (not a process TEMP override)
+        keeps the updater, its child and a manual boot on one lock.
         """
         if not self.IS_PORTABLE_BUILD:
             return self.USER_DATA_DIR / "app.lock"
         identity = os.path.normcase(os.path.realpath(str(self.APP_DIR)))
         digest = hashlib.sha1(identity.encode('utf-8', 'surrogatepass')).hexdigest()[:16]
-        return Path(tempfile.gettempdir()) / f"{self.APP_NAME}-{digest}.lock"
+        return shared_temp_dir() / f"{self.APP_NAME}-{digest}.lock"
 
     # --- Settings Keys (for QSettings / JsonSettings) ---
     AUTO_START_SETTING_KEY = "General/OpenAtLogin"

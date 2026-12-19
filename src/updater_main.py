@@ -44,7 +44,6 @@ import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -116,7 +115,7 @@ class _SwapState:
 
 def _log_path() -> Path:
     """The one log file this run appends to (tests redirect this seam)."""
-    return Path(tempfile.gettempdir()) / _UPDATER_LOG_NAME
+    return pc.shared_temp_dir() / _UPDATER_LOG_NAME
 
 
 def _log(message: str) -> None:

@@ -197,12 +197,21 @@ def _release_os_lock(fd: int) -> None:
         pass
 
 
-def updater_lock_path(app_dir) -> Path:
-    """The per-app-folder updater serialization lock (inside the temp dir)."""
+def app_identity_digest(app_dir) -> str:
+    """A stable 16-hex identity for one app folder path.
+
+    realpath-then-normcase normalization folds case, separator and 8.3
+    spelling variants of the same folder onto one digest.
+    """
     canonical = os.path.normcase(
         os.path.realpath(os.fspath(Path(app_dir))))
-    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
-    return Path(tempfile.gettempdir()) / f"ShamsiTray-updater-{digest}.lock"
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def updater_lock_path(app_dir) -> Path:
+    """The per-app-folder updater serialization lock (inside the shared temp)."""
+    digest = app_identity_digest(app_dir)
+    return shared_temp_dir() / f"ShamsiTray-updater-{digest}.lock"
 
 
 @contextmanager
@@ -248,23 +257,41 @@ AUTOSTART_LOCK_WAIT_S = 2.0
 _AUTOSTART_LOCK_POLL_S = 0.02
 
 
-def _autostart_lock_dir() -> Path:
-    """The per-user lock directory shared by every copy on the host.
+def _local_appdata_temp() -> Path:
+    """The per-user LocalAppData Temp known folder; raises OSError."""
+    if os.name != "nt":
+        return Path(tempfile.gettempdir())
+    buf = ctypes.create_unicode_buffer(32768)
+    hr = ctypes.windll.shell32.SHGetFolderPathW(
+        None, 0x001C, None, 0, buf)
+    if hr != 0 or not buf.value:
+        code = hr & 0xFFFFFFFF
+        raise OSError(
+            f"could not resolve LocalAppData (0x{code:08x})")
+    return Path(buf.value) / "Temp"
 
-    Per-process temp environment overrides could hand two processes different
-    directories; the LocalAppData known folder is the same for every process
-    of the user whose HKCU Run value they share.
+
+def shared_temp_dir() -> Path:
+    """The temp folder every process of this user resolves identically.
+
+    Process TMP/TEMP/TMPDIR overrides are per-launch: a boot, the updater
+    and a second copy could otherwise look in different folders for the same
+    instance lock, updater lock, record-named copy or readiness file. The
+    LocalAppData known folder is the same for every process of the user; a
+    host where it cannot be resolved falls back to the process temp dir.
     """
-    if os.name == "nt":
-        buf = ctypes.create_unicode_buffer(32768)
-        hr = ctypes.windll.shell32.SHGetFolderPathW(
-            None, 0x001C, None, 0, buf)
-        if hr != 0 or not buf.value:
-            code = hr & 0xFFFFFFFF
-            raise OSError(
-                f"could not resolve LocalAppData (0x{code:08x})")
-        return Path(buf.value) / "Temp"
+    try:
+        known = _local_appdata_temp()
+    except (OSError, AttributeError):
+        known = None
+    if known is not None and known.is_dir():
+        return known
     return Path(tempfile.gettempdir())
+
+
+def _autostart_lock_dir() -> Path:
+    """The per-user lock directory shared by every copy on the host."""
+    return _local_appdata_temp()
 
 
 def autostart_lock_path(value_name: str) -> Path:
@@ -344,11 +371,11 @@ def valid_update_token(value: object) -> Optional[str]:
 
 
 def update_ready_path(token: str) -> Path:
-    """The ready-file path for a validated launch token (inside TEMP)."""
+    """The ready-file path for a validated launch token (inside the shared temp)."""
     valid = valid_update_token(token)
     if valid is None:
         raise ValueError("invalid update readiness token")
-    return Path(tempfile.gettempdir()) / f"{_UPDATE_READY_PREFIX}{valid}.flag"
+    return shared_temp_dir() / f"{_UPDATE_READY_PREFIX}{valid}.flag"
 
 
 def signal_update_ready(token: str) -> bool:
@@ -699,7 +726,7 @@ BOOT_LOG_NAME = "ShamsiTrayBoot.log"
 
 def boot_log_path() -> Path:
     """The temp-side diagnostics file for a boot that could not restore Data."""
-    return Path(tempfile.gettempdir()) / BOOT_LOG_NAME
+    return shared_temp_dir() / BOOT_LOG_NAME
 
 
 def record_boot_failure(text: str) -> Optional[Path]:
@@ -755,22 +782,24 @@ _LIVE_RECORD_STATES = ("staged", "applying")
 
 
 def contained_temp_path(value: object) -> Optional[Path]:
-    """`value` as a path inside the machine's temp dir, or None.
+    """`value` as a path inside the shared temp dir, or None.
 
     Both writers put the updater's temp copy there, so containment is the
     rule a record's path is judged against before it may be probed or
-    deleted: a record naming anything else is corrupt. The comparison runs
-    on resolved paths - TEMP env vars can carry an 8.3 spelling
-    (..\\RAYLAP~1\\..\\Temp), so one process's gettempdir() string is
-    another's different spelling of the same dir and a string comparison
-    would refuse a legitimate copy (a frozen E2E observed exactly that).
+    deleted: a record naming anything else is corrupt. The shared dir is the
+    known-folder temp, never a process TMP/TEMP override - a boot launched
+    with a different override must still accept the updater's copy as ours.
+    The comparison runs on resolved paths - TEMP env vars can carry an 8.3
+    spelling (..\\RAYLAP~1\\..\\Temp), so one process's spelling is another's
+    different spelling of the same dir and a string comparison would refuse a
+    legitimate copy (a frozen E2E observed exactly that).
     """
     if not (isinstance(value, str) and value.strip()):
         return None
     candidate = Path(value)
     try:
         resolved = candidate.resolve()
-        temp_root = Path(tempfile.gettempdir()).resolve()
+        temp_root = shared_temp_dir().resolve()
     except OSError:
         return None
     if not resolved.is_relative_to(temp_root):

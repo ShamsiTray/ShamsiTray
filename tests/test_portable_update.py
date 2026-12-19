@@ -30,9 +30,9 @@ def tree(tmp_path, monkeypatch):
 
     The zip mirrors the packager's layout (entries + self-listing manifest)
     so the app-staged situation also passes the updater's own zip checks.
-    ``tempfile.gettempdir`` is pointed at the tree's private folder so a
+    ``shared_temp_dir`` is pointed at the tree's private folder so a
     staged copy can never collide with another test's (or crash across a
-    retargeted %TEMP%).
+    retargeted TEMP).
     """
     app_dir = tmp_path / "ShamsiTray"
     (app_dir / pc.PORTABLE_DATA_DIR_NAME).mkdir(parents=True)
@@ -57,10 +57,9 @@ def tree(tmp_path, monkeypatch):
 
     temp_dir = tmp_path / "Temp"
     temp_dir.mkdir()
-    monkeypatch.setattr(portable_update.tempfile, "gettempdir",
-                        lambda: str(temp_dir))
+    monkeypatch.setattr(pc, "shared_temp_dir", lambda: temp_dir)
 
-    temp_copy = temp_dir / portable_update.TEMP_COPY_NAME
+    temp_copy = portable_update.temp_copy_path(app_dir)
     return app_dir, zip_path, temp_copy
 
 
@@ -383,8 +382,7 @@ def test_a_temp_folder_inside_the_app_tree_refuses(tree, monkeypatch):
 
     for temp_dir in (app_dir, app_dir / "Temp"):
         temp_dir.mkdir(exist_ok=True)
-        monkeypatch.setattr(portable_update.tempfile, "gettempdir",
-                            lambda t=temp_dir: str(t))
+        monkeypatch.setattr(pc, "shared_temp_dir", lambda t=temp_dir: t)
         with pytest.raises(portable_update.PortableApplyError,
                            match="inside the app folder"):
             portable_update.stage_and_launch(
@@ -403,3 +401,32 @@ def test_a_temp_folder_beside_the_app_tree_is_allowed(tree, monkeypatch):
                                      pc.sha256_file(zip_path))
 
     assert launched == [[str(temp_copy), str(app_dir)]]
+
+
+def test_two_portable_copies_stage_distinct_updater_copies(
+        tree, monkeypatch):
+    """Separate portable folders sharing the temp dir never stage over each
+    other's updater; a stale record for one consumes only its own copy."""
+    app_dir, zip_path, temp_copy = tree
+    other_app = app_dir.parent / "SecondCopy" / "ShamsiTray"
+    (other_app / pc.PORTABLE_DATA_DIR_NAME).mkdir(parents=True)
+    (other_app / pc.PORTABLE_MARKER_FILE).write_bytes(b"")
+    (other_app / pc.APP_EXE_NAME).write_bytes(OLD_EXE)
+    (other_app / pc.UPDATER_EXE_NAME).write_bytes(UPDATER_BYTES)
+    monkeypatch.setattr(portable_update, "_launch", lambda argv: None)
+
+    portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1",
+                                     pc.sha256_file(zip_path))
+    portable_update.stage_and_launch(other_app, zip_path, "2.0.0.1",
+                                     pc.sha256_file(zip_path))
+
+    other_copy = portable_update.temp_copy_path(other_app)
+    assert other_copy != temp_copy
+    assert temp_copy.read_bytes() == UPDATER_BYTES
+    assert other_copy.read_bytes() == UPDATER_BYTES
+
+    # Consuming this copy's stale record removes only this copy's image.
+    consumed, temp_cleared = pc._consume_pending_record(app_dir)
+    assert consumed is True and temp_cleared is True
+    assert not temp_copy.exists()
+    assert other_copy.read_bytes() == UPDATER_BYTES
