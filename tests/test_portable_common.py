@@ -309,7 +309,8 @@ def test_await_update_ready_waits_while_the_marker_names_a_live_updater(
         tmp_path, monkeypatch):
     """A manual boot yields before the lock while an updater owns the
     folder, wakes when the updater removes its marker, treats a cap hit as
-    busy, and clears a stale marker whose copy is dead."""
+    busy, and leaves a stale marker in place for the post-lock heal (the
+    wait is read-only)."""
     temp_dir = tmp_path / "Temp"
     temp_dir.mkdir()
     monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(temp_dir))
@@ -334,14 +335,61 @@ def test_await_update_ready_waits_while_the_marker_names_a_live_updater(
         releaser.join()
     assert not pc.update_owner_path(app).exists()
 
-    # A stale marker whose copy no longer runs never blocks a boot.
+    # A stale marker whose copy no longer runs never blocks a boot; the
+    # read-only wait leaves it for the post-lock heal to clear.
     pc.write_update_owner(app, copy, "2.0.0.1")
     monkeypatch.setattr(pc, "_updater_process_alive", lambda path: False)
     assert pc.await_update_ready(app) is False
-    assert not pc.update_owner_path(app).exists()
+    assert pc.update_owner_path(app).is_file()
 
 
-def test_updater_run_lock_serializes_runs_and_releases_on_exit(tmp_path):
+def test_heal_keeps_a_live_marker_published_after_the_wait(
+        tmp_path, monkeypatch):
+    """A new run's marker published between the settle and the cleanup is
+    kept: liveness is rechecked under the run lock before removal."""
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(temp_dir))
+    app = _portable_tree(tmp_path)
+    (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
+    copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    copy.write_bytes(b"MZ")
+    pc.write_update_owner(app, copy, "2.0.0.1")
+    monkeypatch.setattr(pc, "_wait_for_settle", lambda *a, **k: (0.4, "settled"))
+    monkeypatch.setattr(pc, "_updater_process_alive", lambda path: True)
+
+    result = pc.heal_interrupted_update(app)
+
+    assert result.apply_settle_reason == "settled"
+    assert pc.update_owner_path(app).is_file()
+
+
+def test_heal_leaves_the_marker_when_another_run_holds_the_lock(
+        tmp_path, monkeypatch):
+    """A busy run lock means a live updater owns the folder (it takes the
+    lock before publishing its marker): stale-marker cleanup must not race
+    that run, so the marker is left for it or a later boot."""
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(temp_dir))
+    app = _portable_tree(tmp_path)
+    (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
+    copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    copy.write_bytes(b"MZ")
+    pc.write_update_owner(app, copy, "2.0.0.1")
+    monkeypatch.setattr(pc, "_wait_for_settle", lambda *a, **k: (0.0, "settled"))
+    monkeypatch.setattr(pc, "_updater_process_alive", lambda path: False)
+
+    with pc.updater_run_lock(app):
+        pc.heal_interrupted_update(app)
+        assert pc.update_owner_path(app).is_file()
+
+    assert pc.update_owner_path(app).is_file()
+
+
+def test_updater_run_lock_serializes_runs_and_releases_on_exit(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(tmp_path))
     app = _portable_tree(tmp_path)
     other_root = tmp_path / "other"
     other_root.mkdir()
@@ -1200,8 +1248,16 @@ def test_a_full_successful_swap_lands_before_the_boot_repairs(
     order = []
     go_renames = threading.Event()
     swap_done = threading.Event()
+    record_absent = threading.Event()
+    resume_after_absence = threading.Event()
+    repair_started = threading.Event()
     alive = threading.Event()
     alive.set()
+    # The production updater publishes its ownership marker before it starts
+    # renaming and keeps it until the apply's cleanup finishes; the marker
+    # is what keeps the boot yielding while the record rides the tree
+    # renames away mid-swap.
+    pc.write_update_owner(app, temp_copy, "2.0.0.1")
 
     def updater():
         go_renames.wait(_GO_RENAMES_TIMEOUT_S)
@@ -1210,6 +1266,11 @@ def test_a_full_successful_swap_lands_before_the_boot_repairs(
         order.append("swap:app->old")
         os.rename(staging, app)
         order.append("swap:staging->app")
+        # Mid-swap the record rode app -> .old: hold the record-absent gap
+        # across more than one settle hold. The live ownership marker must
+        # keep the boot waiting, so no repair may start during the gap.
+        record_absent.set()
+        resume_after_absence.wait(_GO_RENAMES_TIMEOUT_S)
         os.rename(backup / pc.PORTABLE_DATA_DIR_NAME,
                   app / pc.PORTABLE_DATA_DIR_NAME)
         order.append("swap:old-data->app")
@@ -1230,6 +1291,7 @@ def test_a_full_successful_swap_lands_before_the_boot_repairs(
         order.append("swap:record-consumed")
         temp_copy.unlink()
         alive.clear()
+        pc.remove_update_owner(app)
         order.append("swap:done")
         swap_done.set()
 
@@ -1241,10 +1303,12 @@ def test_a_full_successful_swap_lands_before_the_boot_repairs(
     real_consume = pc._consume_pending_record
 
     def watched_restore(app_dir):
+        repair_started.set()
         order.append("heal:restore")
         return real_restore(app_dir)
 
     def watched_consume(app_dir):
+        repair_started.set()
         order.append("heal:consume")
         return real_consume(app_dir)
 
@@ -1252,12 +1316,26 @@ def test_a_full_successful_swap_lands_before_the_boot_repairs(
     monkeypatch.setattr(pc, "_consume_pending_record", watched_consume)
     monkeypatch.setattr(pc, "APPLY_LIVENESS_CAP_S", 30.0)
     monkeypatch.setattr(pc, "APPLY_SETTLE_POLL_S", 0.02)
-    monkeypatch.setattr(pc, "APPLY_SETTLE_HOLD_S", 0.5)
+    monkeypatch.setattr(pc, "APPLY_SETTLE_HOLD_S", 0.15)
 
     thread = threading.Thread(target=updater, daemon=True)
     thread.start()
-    result = pc.heal_interrupted_update(app, running_version="1.4.0")
+    heal_result = {}
+
+    def boot():
+        heal_result["result"] = pc.heal_interrupted_update(
+            app, running_version="1.4.0")
+
+    boot_thread = threading.Thread(target=boot, daemon=True)
+    boot_thread.start()
+    assert record_absent.wait(_GO_RENAMES_TIMEOUT_S)
+    # Hold the record-absent state past the settle hold: the live marker
+    # keeps the boot yielding, so its repair must not have started.
+    assert not repair_started.wait(0.35)
+    resume_after_absence.set()
+    boot_thread.join(timeout=_GO_RENAMES_TIMEOUT_S)
     thread.join(timeout=_GO_RENAMES_TIMEOUT_S)
+    result = heal_result["result"]
 
     # B finished its whole apply (never obstructed), and every B move
     # preceded A's first repair move.
