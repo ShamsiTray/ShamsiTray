@@ -19,9 +19,9 @@ from config import APP_CONFIG
 from portable_common import (ALREADY_RUNNING_EXIT, HANDOFF_FAILED_EXIT,
                              PORTABLE_DATA_DIR_NAME, UPDATE_READY_TOKEN_ENV,
                              await_update_ready, heal_interrupted_update,
-                             live_update_owner, relaunch_app,
-                             signal_update_ready, update_scratch_dirs,
-                             valid_update_token)
+                             live_update_owner, record_boot_failure,
+                             relaunch_app, signal_update_ready,
+                             update_scratch_dirs, valid_update_token)
 from utils.asset_loader import verify_assets, load_fonts
 from utils.json_settings import JsonSettings
 from utils.logger import install_qt_message_handler, setup_logging
@@ -165,7 +165,12 @@ def main():
                     # The danger notice names the actual backup sibling and the
                     # manual move; raw OSError text stays out of the dialog, and
                     # an updater-launched copy shows nothing so no modal blocks
-                    # its launch-confirm window.
+                    # its launch-confirm window. The rotating log lives inside
+                    # Data, so the temp-side sink keeps the failure diagnosable
+                    # without pre-creating the absent folder.
+                    record_boot_failure(
+                        f"portable boot heal: Data restore failed: "
+                        f"{heal.data_error}")
                     if ready_token is None:
                         app = _ensure_qapp(app)
                         _manual_recovery_notice(APP_CONFIG.APP_DIR)
@@ -273,7 +278,11 @@ def main():
         # retry the restore. A manual launch reports the manual recovery
         # path (its wording is built before any replacement folder exists);
         # an updater-launched boot exits without signaling readiness so the
-        # updater rolls the apply back and the notice stays unshown.
+        # updater rolls the apply back and the notice stays unshown. The
+        # rotating log lives inside Data, so the temp-side sink is the only
+        # place the OSError text can be recorded without creating it.
+        record_boot_failure(
+            f"portable boot heal: Data restore failed: {heal.data_error}")
         if not launched_by_updater:
             app = _ensure_qapp(app)
             _manual_recovery_notice(APP_CONFIG.APP_DIR)

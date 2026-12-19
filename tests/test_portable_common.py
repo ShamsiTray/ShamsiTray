@@ -437,6 +437,27 @@ def test_autostart_run_lock_serializes_on_the_shared_value_name(
         pass
 
 
+def test_boot_failure_log_lands_beside_temp_without_creating_data(
+        tmp_path, monkeypatch):
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(pc, "boot_log_path",
+                        lambda: temp_dir / pc.BOOT_LOG_NAME)
+    app_dir = tmp_path / "ShamsiTray"
+
+    path = pc.record_boot_failure("Data restore failed: access denied")
+
+    assert path == temp_dir / pc.BOOT_LOG_NAME
+    assert "access denied" in path.read_text(encoding="utf-8")
+    assert not app_dir.exists()
+
+
+def test_boot_failure_log_never_raises(tmp_path, monkeypatch):
+    monkeypatch.setattr(pc, "boot_log_path",
+                        lambda: tmp_path / "missing" / pc.BOOT_LOG_NAME)
+    assert pc.record_boot_failure("boom") is None
+
+
 def test_readiness_token_round_trip_and_validation(tmp_path, monkeypatch):
     temp_dir = tmp_path / "Temp"
     temp_dir.mkdir()

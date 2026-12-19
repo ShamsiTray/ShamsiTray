@@ -661,6 +661,33 @@ class HealResult:
     version_read_failed: bool = field(default=False, compare=False)
 
 
+# A failed Data restore must be diagnosable, but the rotating log lives INSIDE
+# Data - the folder that is absent precisely because the restore failed.
+# Writing a log record there would create the directory a later boot needs to
+# observe missing, so the failure goes to a temp-side line instead.
+BOOT_LOG_NAME = "ShamsiTrayBoot.log"
+
+
+def boot_log_path() -> Path:
+    """The temp-side diagnostics file for a boot that could not restore Data."""
+    return Path(tempfile.gettempdir()) / BOOT_LOG_NAME
+
+
+def record_boot_failure(text: str) -> Optional[Path]:
+    """Append one best-effort diagnostics line outside the user's Data dir.
+
+    Never raises: a diagnostics sink must not break the exit it describes.
+    """
+    try:
+        path = boot_log_path()
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(f"{stamp} {text}\n")
+        return path
+    except OSError:
+        return None
+
+
 # A boot that arrives while an updater may still be acting on the pending
 # record must not repair under it: the heal's restore rename is exactly the
 # move a mid-swap updater makes itself (Data back from the backup), so a
