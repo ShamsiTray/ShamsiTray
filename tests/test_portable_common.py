@@ -183,6 +183,14 @@ def test_normalize_version_values_are_json_scalars():
     assert json.dumps(normalize_version("1.4.0")) == '"1.4.0.0"'
 
 
+def test_version_fits_file_resource_limits_each_component_to_16_bits():
+    assert pc.version_fits_file_resource(normalize_version("1.4.2")) is True
+    assert pc.version_fits_file_resource(normalize_version("65535.0.0.0")) is True
+    assert pc.version_fits_file_resource(normalize_version("1.65536.0")) is False
+    assert pc.version_fits_file_resource(normalize_version("1.4.0.65536")) is False
+    assert pc.version_fits_file_resource(None) is False
+
+
 # --- ctypes version resource reader ------------------------------------------
 
 @pytest.mark.skipif(pc._VERSION_DLL is None, reason="version.dll unavailable on this OS")

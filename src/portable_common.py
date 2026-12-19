@@ -399,6 +399,11 @@ def bundle_manifest_text(root: os.PathLike) -> str:
 
 # --- version resources -------------------------------------------------------
 
+# Every component of a Windows VERSIONINFO resource is a 16-bit word; a
+# normalized version with a larger component can never match an exe's resource.
+MAX_VERSION_COMPONENT = 0xFFFF
+
+
 def normalize_version(value: object) -> Optional[str]:
     """A four-part dotted numeric version string, or None.
 
@@ -422,6 +427,22 @@ def normalize_version(value: object) -> Optional[str]:
         numbers.append(int(part))
     numbers.extend([0] * (4 - len(numbers)))
     return ".".join(str(n) for n in numbers)
+
+
+def version_fits_file_resource(normalized: Optional[str]) -> bool:
+    """True when a normalize_version() result can be a VERSIONINFO resource.
+
+    Each of the four dotted components must be <= 65535: a release tag like
+    `1.65536.0` normalizes to `1.65536.0.0` but no bundle executable can carry
+    that version resource, so the portable apply must refuse it before staging.
+    """
+    if normalized is None:
+        return False
+    try:
+        return all(int(part) <= MAX_VERSION_COMPONENT
+                   for part in normalized.split("."))
+    except (AttributeError, ValueError):
+        return False
 
 
 _VERSION_DLL: Optional[ctypes.WinDLL] = None
