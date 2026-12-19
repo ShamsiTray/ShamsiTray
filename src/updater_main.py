@@ -96,6 +96,13 @@ class Refusal(Exception):
     exactly as the run found it."""
 
 
+class _UnconfirmedContention(Exception):
+    """The launched copy exited on instance-lock contention, so it never ran
+    its startup checks. Another instance holds the lock; startup was not
+    confirmed, so the update is left applied (never rolled back under a boot
+    that may be using the tree) and reported as a refusal."""
+
+
 class _SwapState:
     """Which forward-swap steps completed, for the reverse walk."""
 
@@ -685,17 +692,18 @@ def _confirm_seconds() -> str:
 def _launch_confirmed(proc: subprocess.Popen, token: str) -> Optional[str]:
     """None = a boot that stands; else the failure reason.
 
-    The two verdicts that stand: the launched boot wrote its readiness
-    file after its startup checks (assets, fonts, settings, tray show), or
-    the single-instance contention exit. Process survival alone is NOT
-    success - a tray boot stuck waiting or about to fail its checks would
-    otherwise let the updater commit an update that never started. A tray
-    copy that reports "another instance already runs" is only ever the
-    updated tree's successor, so the update itself holds and no rollback
-    is due - that is pc.ALREADY_RUNNING_EXIT, and rc 0 deliberately does
-    NOT share its luck: a tray app has no business quitting seconds after
-    boot. A readiness failure terminates the launched process best-effort
-    before the caller rolls the swap back.
+    The one verdict that stands: the launched boot wrote the readiness file
+    after its startup checks (assets, fonts, settings, tray show). Process
+    survival alone is NOT success - a tray boot stuck waiting or about to
+    fail its checks would otherwise let the updater commit an update that
+    never started. ``ALREADY_RUNNING_EXIT`` is NOT readiness either: the
+    child never ran its startup checks because another instance holds the
+    lock. A manual boot arriving once the updater owns the folder yields
+    before taking that lock (``await_update_ready``), so contention here is
+    reported as unconfirmed - the caller leaves the tree applied and never
+    rolls back under a live instance. A readiness failure with no contender
+    terminates the launched process best-effort before the caller rolls the
+    swap back.
     """
     deadline = time.monotonic() + LAUNCH_CONFIRM_MS / 1000
     try:
@@ -703,9 +711,11 @@ def _launch_confirmed(proc: subprocess.Popen, token: str) -> Optional[str]:
             rc = proc.poll()
             if rc is not None:
                 if rc == pc.ALREADY_RUNNING_EXIT:
-                    _log("launched copy reported the contention exit: another "
-                         "instance already runs the updated tree")
-                    return None
+                    raise _UnconfirmedContention(
+                        "another ShamsiTray instance already holds the "
+                        "instance lock, so the updated startup was not "
+                        "confirmed - the update was left applied; close the "
+                        "running instance and start ShamsiTray again")
                 # Including rc 0: a tray app has no business quitting seconds
                 # after boot, so an instant clean exit is an instant crash.
                 return (f"the updated app exited within the first "
@@ -736,6 +746,14 @@ def _finish_success(app_dir: Path, record: dict) -> Tuple[int, str]:
 
 def _update(app_dir: Path) -> Tuple[int, str]:
     """The whole run against one app folder; raises Refusal pre-swap."""
+    try:
+        with pc.updater_run_lock(app_dir):
+            return _update_under_lock(app_dir)
+    except pc.UpdaterBusyError as e:
+        raise Refusal(str(e)) from None
+
+
+def _update_under_lock(app_dir: Path) -> Tuple[int, str]:
     _check_tree(app_dir)
     record, record_path = _read_record(app_dir)
     staging, backup = _paths_for(app_dir)
@@ -813,7 +831,15 @@ def _apply_update(app_dir: Path, record: dict, record_path: Path,
                                  launch_failure)
         _write_record(record_path, record, "failed")
         return code, reason
-    boot_failure = _launch_confirmed(proc, token)
+    try:
+        boot_failure = _launch_confirmed(proc, token)
+    except _UnconfirmedContention as e:
+        # Another boot may own the tree; never roll back under it. Mark the
+        # record dead so no later boot waits on this updater, and leave the
+        # applied tree for the next boot's heal to consume.
+        _log(str(e))
+        _write_record(record_path, record, "failed")
+        return REFUSED_EXIT, str(e)
     if boot_failure is not None:
         _log(boot_failure)
         code, reason = _rollback(swapping, backup, app_dir,

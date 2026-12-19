@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -302,6 +303,59 @@ def test_ownership_marker_rejects_a_foreign_protocol(tmp_path, monkeypatch):
     owner["protocol"] = pc.UPDATER_PROTOCOL_VERSION + 1
     owner_path.write_text(json.dumps(owner), encoding="utf-8")
     assert pc._read_update_owner(app) is None
+
+
+def test_await_update_ready_waits_while_the_marker_names_a_live_updater(
+        tmp_path, monkeypatch):
+    """A manual boot yields before the lock while an updater owns the
+    folder, wakes when the updater removes its marker, treats a cap hit as
+    busy, and clears a stale marker whose copy is dead."""
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(temp_dir))
+    app = _portable_tree(tmp_path)
+    copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    copy.write_bytes(b"MZ")
+    monkeypatch.setattr(pc, "APPLY_SETTLE_POLL_S", 0.01)
+
+    assert pc.await_update_ready(app) is False  # no marker
+
+    pc.write_update_owner(app, copy, "2.0.0.1")
+    monkeypatch.setattr(pc, "_updater_process_alive", lambda path: True)
+    assert pc.await_update_ready(app, timeout_s=0.05) is True
+    assert pc._read_update_owner(app) is not None
+
+    # The updater finishing removes the marker and releases the waiting boot.
+    releaser = threading.Timer(0.05, pc.remove_update_owner, (app,))
+    releaser.start()
+    try:
+        assert pc.await_update_ready(app, timeout_s=2.0) is False
+    finally:
+        releaser.join()
+    assert not pc.update_owner_path(app).exists()
+
+    # A stale marker whose copy no longer runs never blocks a boot.
+    pc.write_update_owner(app, copy, "2.0.0.1")
+    monkeypatch.setattr(pc, "_updater_process_alive", lambda path: False)
+    assert pc.await_update_ready(app) is False
+    assert not pc.update_owner_path(app).exists()
+
+
+def test_updater_run_lock_serializes_runs_and_releases_on_exit(tmp_path):
+    app = _portable_tree(tmp_path)
+    other_root = tmp_path / "other"
+    other_root.mkdir()
+    other_app = _portable_tree(other_root, name="ShamsiTray")
+    with pc.updater_run_lock(app):
+        with pytest.raises(pc.UpdaterBusyError):
+            with pc.updater_run_lock(app):
+                pass
+        # Runs on a different app folder never serialize against each other.
+        with pc.updater_run_lock(other_app):
+            pass
+    # Released cleanly: a later run acquires it again.
+    with pc.updater_run_lock(app):
+        pass
 
 
 def test_readiness_token_round_trip_and_validation(tmp_path, monkeypatch):
@@ -1160,7 +1214,19 @@ def test_a_full_successful_swap_lands_before_the_boot_repairs(
                   app / pc.PORTABLE_DATA_DIR_NAME)
         order.append("swap:old-data->app")
         (app / pc.PORTABLE_MARKER_FILE).write_bytes(b"")
-        (app / pc.PORTABLE_DATA_DIR_NAME / pc.PENDING_UPDATE_FILE).unlink()
+        record_to_consume = (app / pc.PORTABLE_DATA_DIR_NAME
+                             / pc.PENDING_UPDATE_FILE)
+        # The healing thread may be reading the record at this instant; on
+        # Windows that sharing violation is transient, like the updater's
+        # best-effort unlink retried.
+        for _ in range(50):
+            try:
+                record_to_consume.unlink()
+                break
+            except PermissionError:
+                time.sleep(0.005)
+        else:
+            raise AssertionError("could not consume the staged record")
         order.append("swap:record-consumed")
         temp_copy.unlink()
         alive.clear()
