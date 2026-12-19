@@ -1058,7 +1058,7 @@ def test_main_hands_off_after_a_real_heal_of_a_swapped_tree(
                         lambda: temp_dir)
     live_data = app_dir / portable_common.PORTABLE_DATA_DIR_NAME
     live_data.mkdir()
-    temp_copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    temp_copy = portable_common.updater_copy_path(app_dir)
     temp_copy.write_bytes(b"MZ-copy")
     record = {"state": "applying", "target_version": "2.0.0.1",
               "updater_temp_path": str(temp_copy)}

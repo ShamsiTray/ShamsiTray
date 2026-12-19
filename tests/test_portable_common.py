@@ -279,7 +279,7 @@ def test_ownership_marker_round_trip_and_containment(tmp_path, monkeypatch):
     temp_dir.mkdir()
     monkeypatch.setattr(pc, "shared_temp_dir", lambda: temp_dir)
     app = _portable_tree(tmp_path)
-    copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    copy = pc.updater_copy_path(app)
     copy.write_bytes(b"MZ")
 
     owner_path = pc.write_update_owner(app, copy, "2.0.0.1")
@@ -297,13 +297,20 @@ def test_ownership_marker_round_trip_and_containment(tmp_path, monkeypatch):
     pc.write_update_owner(app, tmp_path / "outside.exe", "2.0.0.1")
     assert pc._read_update_owner(app) is None
 
+    # A temp-contained path under another name belongs to a different copy
+    # (or a tampered marker, not this copy's updater copy) and is ignored.
+    foreign = temp_dir / "ShamsiTrayPendingUpdater-0000000000000000.exe"
+    foreign.write_bytes(b"MZ")
+    pc.write_update_owner(app, foreign, "2.0.0.1")
+    assert pc._read_update_owner(app) is None
+
 
 def test_ownership_marker_rejects_a_foreign_protocol(tmp_path, monkeypatch):
     temp_dir = tmp_path / "Temp"
     temp_dir.mkdir()
     monkeypatch.setattr(pc, "shared_temp_dir", lambda: temp_dir)
     app = _portable_tree(tmp_path)
-    copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    copy = pc.updater_copy_path(app)
     copy.write_bytes(b"MZ")
     owner_path = pc.write_update_owner(app, copy, "2.0.0.1")
     assert pc._read_update_owner(app) is not None
@@ -323,7 +330,7 @@ def test_await_update_ready_waits_while_the_marker_names_a_live_updater(
     temp_dir.mkdir()
     monkeypatch.setattr(pc, "shared_temp_dir", lambda: temp_dir)
     app = _portable_tree(tmp_path)
-    copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    copy = pc.updater_copy_path(app)
     copy.write_bytes(b"MZ")
     monkeypatch.setattr(pc, "APPLY_SETTLE_POLL_S", 0.01)
 
@@ -360,7 +367,7 @@ def test_heal_keeps_a_live_marker_published_after_the_wait(
     monkeypatch.setattr(pc, "shared_temp_dir", lambda: temp_dir)
     app = _portable_tree(tmp_path)
     (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
-    copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    copy = pc.updater_copy_path(app)
     copy.write_bytes(b"MZ")
     pc.write_update_owner(app, copy, "2.0.0.1")
     monkeypatch.setattr(pc, "_wait_for_settle", lambda *a, **k: (0.4, "settled"))
@@ -382,7 +389,7 @@ def test_heal_leaves_the_marker_when_another_run_holds_the_lock(
     monkeypatch.setattr(pc, "shared_temp_dir", lambda: temp_dir)
     app = _portable_tree(tmp_path)
     (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
-    copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    copy = pc.updater_copy_path(app)
     copy.write_bytes(b"MZ")
     pc.write_update_owner(app, copy, "2.0.0.1")
     monkeypatch.setattr(pc, "_wait_for_settle", lambda *a, **k: (0.0, "settled"))
@@ -508,8 +515,44 @@ def test_shared_temp_dir_ignores_process_temp_overrides(tmp_path, monkeypatch):
     monkeypatch.setenv("TEMP", str(other))
     monkeypatch.setenv("TMPDIR", str(other))
     monkeypatch.setattr(pc.tempfile, "tempdir", None)
+    known = pc._local_appdata_temp()
+    if not known.is_dir():
+        pytest.skip("the known-folder Temp directory is unavailable on this host")
+    assert pc.shared_temp_dir() == known
     assert pc.shared_temp_dir() != other
     assert pc.shared_temp_dir().is_dir()
+
+
+@pytest.mark.parametrize("failure", ["lookup", "missing"])
+def test_shared_temp_dir_fallback_is_per_user_not_process_temp(
+        tmp_path, monkeypatch, failure):
+    """When the known-folder lookup fails or its Temp directory is absent, the
+    fallback is still a deterministic per-user location, never the process
+    TMP/TEMP override that could split launches into different namespaces."""
+    if os.name != "nt":
+        pytest.skip("the known-folder temp is Windows-specific")
+    other = tmp_path / "other-temp"
+    other.mkdir()
+    monkeypatch.setenv("TMP", str(other))
+    monkeypatch.setenv("TEMP", str(other))
+    monkeypatch.setenv("TMPDIR", str(other))
+    local = tmp_path / "LocalAppData"
+    local.mkdir()
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.setattr(pc.tempfile, "tempdir", None)
+    if failure == "lookup":
+        def failed():
+            raise OSError("shell lookup failed")
+        monkeypatch.setattr(pc, "_local_appdata_temp", failed)
+    else:
+        missing = local / "Absent" / "Temp"
+        monkeypatch.setattr(pc, "_local_appdata_temp", lambda: missing)
+
+    resolved = pc.shared_temp_dir()
+
+    assert resolved == local / "Temp"
+    assert resolved != other
+    assert pc.shared_temp_dir() == resolved
 
 
 def test_portable_temp_namespace_ignores_a_foreign_process_temp(
@@ -525,12 +568,13 @@ def test_portable_temp_namespace_ignores_a_foreign_process_temp(
     monkeypatch.setattr(pc.tempfile, "tempdir", str(other))
     monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(other))
 
-    copy = shared / "ShamsiTrayPendingUpdater.exe"
-    copy.write_bytes(b"MZ")
     app = _portable_tree(tmp_path)
+    copy = pc.updater_copy_path(app)
+    copy.write_bytes(b"MZ")
     record = {"updater_temp_path": str(copy)}
     assert pc.contained_temp_path(str(copy)) == copy
-    assert pc._contained_temp_copy(record) == copy
+    assert pc.contained_temp_path(str(copy), app) == copy
+    assert pc._contained_temp_copy(record, app) == copy
     assert pc.update_ready_path(pc.new_update_token()).parent == shared
     assert pc.updater_lock_path(app).parent == shared
     assert um._log_path().parent == shared
@@ -636,7 +680,7 @@ def test_heal_moves_a_lost_data_dir_back_and_consumes_what_rode_along(
     backup_data.mkdir(parents=True)
     (backup_data / "settings.json").write_text('{"k":1}', encoding="utf-8")
     (backup_data / "user_events.json").write_text("{}", encoding="utf-8")
-    temp_copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    temp_copy = pc.updater_copy_path(app)
     temp_copy.write_bytes(b"MZ-copy")
     record = {
         "protocol": pc.UPDATER_PROTOCOL_VERSION, "state": "staged",
@@ -672,7 +716,7 @@ def test_heal_consumes_a_leftover_record_in_a_healthy_tree(
     live_data = app / pc.PORTABLE_DATA_DIR_NAME
     live_data.mkdir()
     (live_data / "settings.json").write_text('{"k":2}', encoding="utf-8")
-    temp_copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    temp_copy = pc.updater_copy_path(app)
     temp_copy.write_bytes(b"MZ-copy")
     record = {"state": "failed", "updater_temp_path": str(temp_copy)}
     (live_data / pc.PENDING_UPDATE_FILE).write_text(
@@ -767,6 +811,30 @@ def test_heal_temp_seatbelt_ignores_paths_outside_the_tempdir(
     assert outside.is_file()
 
 
+def test_heal_never_deletes_a_temp_file_under_another_name(
+        tmp_path, monkeypatch):
+    """A record carried over from another copy or edited on the portable
+    drive can name any contained path, so the heal only removes the temp file
+    when it carries THIS copy's deterministic updater name; an unrelated temp
+    file stays untouched while the record is still consumed."""
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(pc, "shared_temp_dir", lambda: temp_dir)
+    app = _portable_tree(tmp_path)
+    (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
+    victim = temp_dir / "unrelated-file.txt"
+    victim.write_text("keep", encoding="utf-8")
+    record = {"state": "staged", "updater_temp_path": str(victim)}
+    (app / pc.PORTABLE_DATA_DIR_NAME / pc.PENDING_UPDATE_FILE).write_text(
+        json.dumps(record), encoding="utf-8")
+
+    result = pc.heal_interrupted_update(app)
+
+    assert result.record_consumed is True
+    assert result.temp_cleared is False
+    assert victim.read_text(encoding="utf-8") == "keep"
+
+
 def _short_name_alias(path: Path):
     """An 8.3-alias spelling of an existing Windows path, or None."""
     if not sys.platform.startswith("win"):
@@ -791,15 +859,15 @@ def test_heal_temp_seatbelt_deletes_across_temp_spellings(
     record instead of waiting for the day-old sweep."""
     private_temp = tmp_path / "Temp"
     private_temp.mkdir()
-    temp_copy = private_temp / "ShamsiTrayPendingUpdater.exe"
+    monkeypatch.setattr(pc, "shared_temp_dir", lambda: private_temp)
+    monkeypatch.setattr(pc, "_updater_process_alive", lambda path: False)
+    app = _portable_tree(tmp_path)
+    temp_copy = pc.updater_copy_path(app)
     temp_copy.write_bytes(b"MZ-copy")
     alias = _short_name_alias(temp_copy)
     if alias is None:
         pytest.skip("this volume offers no alternate spelling to test with")
 
-    monkeypatch.setattr(pc, "shared_temp_dir", lambda: private_temp)
-    monkeypatch.setattr(pc, "_updater_process_alive", lambda path: False)
-    app = _portable_tree(tmp_path)
     (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
     record = {"state": "staged", "updater_temp_path": alias}
     (app / pc.PORTABLE_DATA_DIR_NAME / pc.PENDING_UPDATE_FILE).write_text(
@@ -824,7 +892,7 @@ def _live_record_tree(tmp_path, monkeypatch, state="applying", target=None):
     live_data = app / pc.PORTABLE_DATA_DIR_NAME
     live_data.mkdir()
     (live_data / "settings.json").write_text('{"k":1}', encoding="utf-8")
-    temp_copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    temp_copy = pc.updater_copy_path(app)
     temp_copy.write_bytes(b"MZ-copy")
     record = {"state": state, "updater_temp_path": str(temp_copy)}
     if target is not None:
@@ -954,7 +1022,7 @@ def test_an_ownership_marker_keeps_the_boot_waiting_while_the_record_is_absent(
     monkeypatch.setattr(pc, "shared_temp_dir", lambda: temp_dir)
     app = _portable_tree(tmp_path)
     (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
-    temp_copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    temp_copy = pc.updater_copy_path(app)
     temp_copy.write_bytes(b"MZ-copy")
     pc.write_update_owner(app, temp_copy, "2.0.0.1")
     monkeypatch.setattr(pc, "APPLY_LIVENESS_CAP_S", 5.0)
@@ -992,7 +1060,7 @@ def test_an_ownership_marker_with_a_dead_copy_ends_the_wait_as_died(
     monkeypatch.setattr(pc, "shared_temp_dir", lambda: temp_dir)
     app = _portable_tree(tmp_path)
     (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
-    temp_copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    temp_copy = pc.updater_copy_path(app)
     temp_copy.write_bytes(b"MZ-copy")
     pc.write_update_owner(app, temp_copy, "2.0.0.1")
     monkeypatch.setattr(pc, "_updater_process_alive", lambda path: False)
@@ -1035,7 +1103,7 @@ def test_record_target_version_falls_back_to_the_ownership_marker(
     temp_dir.mkdir()
     monkeypatch.setattr(pc, "shared_temp_dir", lambda: temp_dir)
     app = _portable_tree(tmp_path)
-    temp_copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    temp_copy = pc.updater_copy_path(app)
     temp_copy.write_bytes(b"MZ-copy")
     pc.write_update_owner(app, temp_copy, "2.0.0.1")
     record_path = app / pc.PORTABLE_DATA_DIR_NAME / pc.PENDING_UPDATE_FILE
@@ -1386,7 +1454,7 @@ def test_a_full_successful_swap_lands_before_the_boot_repairs(
     live_data = app / pc.PORTABLE_DATA_DIR_NAME
     live_data.mkdir()
     (live_data / "settings.json").write_text('{"k":1}', encoding="utf-8")
-    temp_copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    temp_copy = pc.updater_copy_path(app)
     temp_copy.write_bytes(b"MZ-copy")
     record = {"state": "applying", "target_version": "2.0.0.1",
               "updater_temp_path": str(temp_copy)}
@@ -1533,7 +1601,7 @@ def test_a_rolled_back_apply_leaves_the_boot_a_plain_consumption(
     live_data = app / pc.PORTABLE_DATA_DIR_NAME
     live_data.mkdir()
     (live_data / "settings.json").write_text('{"k":1}', encoding="utf-8")
-    temp_copy = temp_dir / "ShamsiTrayPendingUpdater.exe"
+    temp_copy = pc.updater_copy_path(app)
     temp_copy.write_bytes(b"MZ-copy")
     record = {"protocol": pc.UPDATER_PROTOCOL_VERSION, "state": "applying",
               "target_version": "2.0.0.1", "zip_sha256": "0" * 64,
