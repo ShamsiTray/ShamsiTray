@@ -25,7 +25,8 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 from config import APP_CONFIG
 from core.event_service import EventService
 from core import portable_update
-from portable_common import normalize_version, version_fits_file_resource
+from portable_common import (AutostartBusyError, autostart_run_lock,
+                             normalize_version, version_fits_file_resource)
 from ui.windows.calendar_window import PersianCalendarWidget
 from ui.windows.converter_window import DateConverterWindow
 from ui.windows.date_distance_window import DateDistanceWindow
@@ -131,20 +132,41 @@ def _startup_executable_value() -> str:
 def _same_startup_executable(entry: object, expected: str) -> bool:
     """Whether two Run values name the same executable path.
 
-    Quoting, case and separator spelling are irrelevant on Windows; the
-    portable Run value name is shared by every portable copy, so an entry
-    naming a different path belongs to another copy.
+    Quoting, case, separator and 8.3-vs-long spelling are irrelevant on
+    Windows; the portable Run value name is shared by every portable copy, so
+    an entry naming a different path belongs to another copy. A path whose
+    identity cannot be established compares as different (conservative: an
+    unknown entry is never deleted as "ours").
     """
     if not isinstance(entry, str):
         return False
 
-    def _normalize(value: str) -> str:
+    def _strip(value: str) -> str:
         text = value.strip()
         if len(text) >= 2 and text[0] == text[-1] == '"':
             text = text[1:-1]
-        return os.path.normcase(os.path.normpath(text))
+        return text
 
-    return _normalize(entry) == _normalize(expected)
+    left, right = _strip(entry), _strip(expected)
+    if not left or not right:
+        return False
+    if os.path.normcase(os.path.normpath(left)) == \
+            os.path.normcase(os.path.normpath(right)):
+        return True
+    # Resolving realpath turns a 16-bit 8.3 spelling into its long form when
+    # the file exists; it never raises, so a missing path just stays unequal.
+    try:
+        if os.path.normcase(os.path.realpath(left)) == \
+                os.path.normcase(os.path.realpath(right)):
+            return True
+    except OSError:
+        pass
+    # Same file identity (case/8.3 aliases, links to one image) when both
+    # exist; lacks the file or identity to compare means "not ours".
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return False
 
 # Test hook for the holiday updater: pretend the local store has this data
 # version instead of the real one. Set to 0 to force the updater to see the
@@ -1309,10 +1331,26 @@ class SystemTrayIcon(QSystemTrayIcon):
 
     def _set_startup_registry(self, enable: bool) -> bool:
         """Write/remove the autostart Run key; True only when the registry now
-        matches ``enable`` (the UI setting is only updated after this succeeds)."""
+        matches ``enable`` (the UI setting is only updated after this succeeds).
+
+        Every portable copy on the host shares one Run value name, so the
+        read-check-write/delete sequence runs under a host-wide lock keyed by
+        that name: two copies must never interleave an ownership read with
+        each other's write or delete. A holder that outlives the bounded wait
+        refuses the operation honestly (False) instead of racing it.
+        """
         if not sys.platform.startswith('win'):
             logger.warning("Auto-start is only supported on Windows.")
             return False
+        try:
+            with autostart_run_lock(APP_CONFIG.AUTOSTART_RUN_VALUE_NAME):
+                return self._apply_startup_registry(enable)
+        except AutostartBusyError:
+            logger.warning("Another copy is updating the autostart Run entry; "
+                           "leaving the registry unchanged.")
+            return False
+
+    def _apply_startup_registry(self, enable: bool) -> bool:
         if enable:
             # The path must be quoted to support spaces when the app is frozen
             # or installed in Program Files.
