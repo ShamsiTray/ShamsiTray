@@ -1912,6 +1912,27 @@ def test_same_startup_executable_rejects_a_different_existing_copy(tmp_path):
         f'"{one}"', f'"{two}"')
 
 
+def test_same_startup_executable_rejects_a_hard_link_in_another_folder(
+        tmp_path):
+    """Same file identity in a different folder is still another copy's path;
+    identity alone must not authorize deleting its Run entry."""
+    import os
+
+    one = tmp_path / "One" / "ShamsiTray.exe"
+    two = tmp_path / "Two" / "ShamsiTray.exe"
+    one.parent.mkdir()
+    two.parent.mkdir()
+    one.write_bytes(b"MZ")
+    try:
+        os.link(one, two)
+    except OSError as exc:
+        pytest.skip(f"hard links unavailable: {exc}")
+    assert os.path.samefile(one, two)
+
+    assert not controller_module._same_startup_executable(
+        f'"{two}"', f'"{one}"')
+
+
 def test_same_startup_executable_is_conservative_for_missing_paths(tmp_path):
     """An entry whose identity cannot be established is never treated as ours
     (the portable OFF must not delete another copy's unknown entry)."""
