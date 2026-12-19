@@ -1822,6 +1822,64 @@ def test_existing_enabled_preference_with_drifted_entry_is_repaired(user_data, q
     assert fake_startup_registry.read() == _executable_value()
 
 
+def test_portable_explicit_toggle_reassigns_another_copys_entry(
+        user_data, qtbot, monkeypatch, fake_startup_registry, tmp_path):
+    """The explicit toggle is the user's reassignment choice: it overwrites
+    another portable copy's live Run entry."""
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    other = tmp_path / "OtherCopy" / "ShamsiTray.exe"
+    other.parent.mkdir()
+    other.write_bytes(b"MZ")
+    fake_startup_registry.value = f'"{other}"'
+
+    tray = _boot_tray(user_data, {APP_CONFIG.AUTO_START_SETTING_KEY: False},
+                      registry=fake_startup_registry)
+    fake_startup_registry.reset()
+    tray._toggle_open_at_boot(True)
+
+    assert fake_startup_registry.writes == [_executable_value()]
+    assert fake_startup_registry.read() == _executable_value()
+    assert tray.is_open_at_login is True
+
+
+def test_portable_enabled_preference_leaves_another_live_copys_entry(
+        user_data, qtbot, monkeypatch, fake_startup_registry, tmp_path):
+    """Automatic ON reconciliation must not steal the shared Run entry from
+    another portable copy whose executable still exists."""
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    other = tmp_path / "OtherCopy" / "ShamsiTray.exe"
+    other.parent.mkdir()
+    other.write_bytes(b"MZ")
+    foreign = f'"{other}"'
+    fake_startup_registry.value = foreign
+
+    tray = _boot_tray(user_data, {APP_CONFIG.AUTO_START_SETTING_KEY: True},
+                      registry=fake_startup_registry)
+
+    assert tray.is_open_at_login is True
+    assert fake_startup_registry.writes == []
+    assert fake_startup_registry.value == foreign
+
+
+def test_portable_enabled_preference_repairs_a_stale_entry(
+        user_data, qtbot, monkeypatch, fake_startup_registry, tmp_path):
+    """A moved stick left the entry pointing at a missing path: automatic ON
+    reconciliation repairs that stale entry to this copy."""
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    gone = tmp_path / "Gone" / "ShamsiTray.exe"
+    fake_startup_registry.value = f'"{gone}"'
+
+    tray = _boot_tray(user_data, {APP_CONFIG.AUTO_START_SETTING_KEY: True},
+                      registry=fake_startup_registry)
+
+    assert tray.is_open_at_login is True
+    assert fake_startup_registry.writes == [_executable_value()]
+    assert fake_startup_registry.read() == _executable_value()
+
+
 def test_toggle_then_restart_keeps_disabled_state(user_data, qtbot, monkeypatch, fake_startup_registry):
     """Test B/C — disable via the toggle, then reboot: the preference must
     persist and the boot path must keep it OFF (never re-default it)."""
@@ -2022,7 +2080,7 @@ def test_updater_launched_boot_reconciles_with_a_nonblocking_lock(
     _patch_windows(monkeypatch)
     _patch_portable_flavor(monkeypatch)
     monkeypatch.setattr(pc, "AUTOSTART_LOCK_WAIT_S", 0.05)
-    monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(user_data))
+    monkeypatch.setattr(pc, "_autostart_lock_dir", lambda: user_data)
     wait_calls = []
     real_lock = pc.autostart_run_lock
 
