@@ -1945,6 +1945,48 @@ def test_portable_autostart_op_refuses_while_the_shared_lock_is_held(
     assert fake_startup_registry.reads == 0
 
 
+def test_portable_autostart_op_refuses_when_the_lock_cannot_be_opened(
+        tray, fake_startup_registry, monkeypatch, tmp_path):
+    """A lock-setup OSError is a refused op (False), never a startup crash;
+    the registry is left untouched."""
+    import portable_common as pc
+
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    monkeypatch.setattr(
+        pc, "autostart_lock_path",
+        lambda value_name: tmp_path / "missing" / "autostart.lock")
+    fake_startup_registry.value = _executable_value()
+    fake_startup_registry.reset()
+
+    assert tray._set_startup_registry(True) is False
+    assert tray._set_startup_registry(False) is False
+
+    assert fake_startup_registry.value == _executable_value()
+    assert fake_startup_registry.reads == 0
+    assert fake_startup_registry.deletes == 0
+    assert fake_startup_registry.writes == []
+
+
+def test_autostart_registry_oserror_is_not_swallowed(
+        tray, fake_startup_registry, monkeypatch):
+    """Only lock setup/acquisition is refused; an OSError from the registry
+    operation itself propagates and the lock is released on the way out."""
+    import portable_common as pc
+
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+
+    def fail_write(value):
+        raise OSError("registry exploded")
+
+    monkeypatch.setattr(fake_startup_registry, "write", fail_write)
+    with pytest.raises(OSError, match="registry exploded"):
+        tray._set_startup_registry(True)
+    with pc.autostart_run_lock(APP_CONFIG.AUTOSTART_RUN_VALUE_NAME):
+        pass
+
+
 # --- windows lifecycle --------------------------------------------------------------------
 
 
