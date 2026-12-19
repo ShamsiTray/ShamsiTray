@@ -814,15 +814,16 @@ class SystemTrayIcon(QSystemTrayIcon):
 
         The ask names the version so a declined apply is an informed no; the
         zip stays where the download left it and a later offer re-verifies it
-        by digest. The release label may carry a pre-release suffix; the
-        bundle target recorded for the updater must be the numeric version
-        resource, so a label with no numeric target is refused before the ask.
+        by digest. The release label may carry a suffix; the bundle target
+        recorded for the updater must be the numeric version resource, so the
+        numeric base is derived and validated before the ask.
         Staging failures (missing updater exe, locked temp copy, record write,
         launch refusal) surface here and the app STAYS running: quitting is
         step four, after the OS accepted the launch - from then on the updater
         owns the swap and this process only dies.
         """
-        target_version = normalize_version(version)
+        numeric_base = str(version).strip().lstrip("vV ").split("-", 1)[0]
+        target_version = normalize_version(numeric_base)
         if target_version is None:
             detail = f"نسخه بسته قابل تشخیص نیست: {version}"
         elif not version_fits_file_resource(target_version):
