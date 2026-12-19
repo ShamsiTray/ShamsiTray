@@ -1380,13 +1380,19 @@ def test_a_full_successful_swap_lands_before_the_boot_repairs(
 
     boot_thread = threading.Thread(target=boot, daemon=True)
     boot_thread.start()
-    assert record_absent.wait(_GO_RENAMES_TIMEOUT_S)
-    # Hold the record-absent state past the settle hold: the live marker
-    # keeps the boot yielding, so its repair must not have started.
-    assert not repair_started.wait(0.35)
-    resume_after_absence.set()
-    boot_thread.join(timeout=_GO_RENAMES_TIMEOUT_S)
-    thread.join(timeout=_GO_RENAMES_TIMEOUT_S)
+    try:
+        assert record_absent.wait(_GO_RENAMES_TIMEOUT_S)
+        # Hold the record-absent state past the settle hold: the live marker
+        # keeps the boot yielding, so its repair must not have started.
+        assert not repair_started.wait(0.35)
+    finally:
+        # Release the updater and join both workers even when an assertion
+        # above failed, so no thread is left running into teardown.
+        resume_after_absence.set()
+        boot_thread.join(timeout=_GO_RENAMES_TIMEOUT_S)
+        thread.join(timeout=_GO_RENAMES_TIMEOUT_S)
+    assert not boot_thread.is_alive()
+    assert not thread.is_alive()
     result = heal_result["result"]
 
     # B finished its whole apply (never obstructed), and every B move
