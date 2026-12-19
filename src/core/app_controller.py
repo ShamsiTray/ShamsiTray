@@ -25,7 +25,7 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 from config import APP_CONFIG
 from core.event_service import EventService
 from core import portable_update
-from portable_common import normalize_version
+from portable_common import normalize_version, version_fits_file_resource
 from ui.windows.calendar_window import PersianCalendarWidget
 from ui.windows.converter_window import DateConverterWindow
 from ui.windows.date_distance_window import DateDistanceWindow
@@ -753,12 +753,21 @@ class SystemTrayIcon(QSystemTrayIcon):
         """
         target_version = normalize_version(version)
         if target_version is None:
+            detail = f"نسخه بسته قابل تشخیص نیست: {version}"
+        elif not version_fits_file_resource(target_version):
+            # Every component of a Windows version resource is a 16-bit
+            # word; a target with a larger part can never match the staged
+            # exe's resource, so refuse before asking/staging/quit.
+            detail = f"نسخه بسته قابل پشتیبانی نیست: {version}"
+        else:
+            detail = None
+        if detail is not None:
             logger.error(
-                "Portable update refused: release label %r has no numeric "
-                "bundle version.", version)
+                "Portable update refused: release label %r has no usable "
+                "numeric bundle version (%s).", version, target_version)
             ConfirmDialog.notify(
                 None, "بروزرسانی", "بروزرسانی اعمال نشد.",
-                detail=f"نسخه بسته قابل تشخیص نیست: {version}",
+                detail=detail,
                 danger=True, glyph=APP_CONFIG.FAS.FA_CIRCLE_EXCLAMATION,
                 screen=self._tray_screen())
             return

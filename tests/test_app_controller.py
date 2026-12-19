@@ -682,6 +682,37 @@ def test_update_downloaded_portable_refuses_a_non_numeric_target(
     assert quits == []
 
 
+def test_update_downloaded_portable_refuses_components_above_16_bits(
+        tray, monkeypatch):
+    """A target with any component above 65535 can never match a Windows
+    VERSIONINFO resource; refuse before asking/staging/quit."""
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", r"D:\ShamsiTrayPortable")
+    monkeypatch.setattr(
+        controller_module.ConfirmDialog, "ask",
+        staticmethod(lambda *a, **k: pytest.fail("must not ask")))
+    monkeypatch.setattr(
+        controller_module.portable_update, "stage_and_launch",
+        lambda *a, **k: pytest.fail("must not stage"))
+    notices = []
+    monkeypatch.setattr(
+        controller_module.ConfirmDialog, "notify",
+        staticmethod(lambda parent, title, msg, detail='', **k:
+                     notices.append((msg, detail, k))))
+    quits = []
+    monkeypatch.setattr(controller_module.QApplication, "quit",
+                        staticmethod(lambda: quits.append(True)))
+
+    tray._on_update_downloaded(r"C:\Downloads\bundle.zip", "1.65536.0")
+
+    assert len(notices) == 1
+    msg, detail, kwargs = notices[0]
+    assert msg == "بروزرسانی اعمال نشد."
+    assert "1.65536.0" in detail
+    assert kwargs.get("danger") is True
+    assert quits == []
+
+
 def test_update_downloaded_portable_decline_never_stages(tray, monkeypatch):
     monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
     monkeypatch.setattr(APP_CONFIG, "APP_DIR", r"D:\ShamsiTrayPortable")
