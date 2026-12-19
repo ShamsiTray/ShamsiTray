@@ -74,6 +74,15 @@ def no_stray_network_checks(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def redirect_boot_failure_log(tmp_path, monkeypatch):
+    """Boot-failure diagnostics stay in the test's temp dir, never the host's."""
+    import portable_common as pc
+
+    monkeypatch.setattr(pc, "boot_log_path",
+                        lambda: tmp_path / pc.BOOT_LOG_NAME)
+
+
+@pytest.fixture(autouse=True)
 def redirect_shared_log_handlers(tmp_path, monkeypatch):
     """The suite's own log writes land in a per-test file, never the real one.
 

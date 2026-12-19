@@ -488,6 +488,10 @@ def test_main_reports_a_failed_data_restore(stubbed, monkeypatch, tmp_path):
     assert (app_dir / portable_common.PORTABLE_DATA_DIR_NAME).is_file()
     assert (app_dir.parent / "ShamsiTray.old" / portable_common.PORTABLE_DATA_DIR_NAME
             / "settings.json").is_file()    # the backup kept everything
+    # The failure is still diagnosable outside Data (the rotating log can't
+    # be written without creating the absent folder); dialog text stays clean.
+    boot_log = tmp_path / portable_common.BOOT_LOG_NAME
+    assert "Data restore failed" in boot_log.read_text(encoding="utf-8")
 
 
 def test_main_failed_restore_notice_stops_before_a_replacement_data_dir(
@@ -554,6 +558,8 @@ def test_main_updater_launch_failed_restore_exits_without_signal_or_notice(
     assert stubbed.trays == []
     assert ensure_calls == []
     assert not (app_dir / portable_common.PORTABLE_DATA_DIR_NAME).exists()
+    assert "denied" in (tmp_path / portable_common.BOOT_LOG_NAME).read_text(
+        encoding="utf-8")
 
 
 def test_main_updater_launch_defers_notices_until_after_readiness_signal(
