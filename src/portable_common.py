@@ -242,16 +242,36 @@ def updater_run_lock(app_dir):
 # read-check-write/delete sequence around it must be serialized ACROSS
 # processes: copy A's OFF must never read its own value and then delete a
 # value copy B just wrote. The lock is keyed by the value name (not the app
-# folder) and lives in the machine's temp dir, like the updater's.
+# folder) and lives in the per-user LocalAppData temp folder resolved through
+# the shell API, never a process-specific TMP/TEMP/TMP override.
 AUTOSTART_LOCK_WAIT_S = 2.0
 _AUTOSTART_LOCK_POLL_S = 0.02
+
+
+def _autostart_lock_dir() -> Path:
+    """The per-user lock directory shared by every copy on the host.
+
+    Per-process temp environment overrides could hand two processes different
+    directories; the LocalAppData known folder is the same for every process
+    of the user whose HKCU Run value they share.
+    """
+    if os.name == "nt":
+        buf = ctypes.create_unicode_buffer(32768)
+        hr = ctypes.windll.shell32.SHGetFolderPathW(
+            None, 0x001C, None, 0, buf)
+        if hr != 0 or not buf.value:
+            code = hr & 0xFFFFFFFF
+            raise OSError(
+                f"could not resolve LocalAppData (0x{code:08x})")
+        return Path(buf.value) / "Temp"
+    return Path(tempfile.gettempdir())
 
 
 def autostart_lock_path(value_name: str) -> Path:
     """The host-wide lock for one shared autostart Run value name."""
     canonical = os.path.normcase(os.path.normpath(str(value_name).strip()))
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
-    return Path(tempfile.gettempdir()) / f"ShamsiTray-autostart-{digest}.lock"
+    return _autostart_lock_dir() / f"ShamsiTray-autostart-{digest}.lock"
 
 
 @contextmanager

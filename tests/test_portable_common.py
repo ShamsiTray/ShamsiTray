@@ -419,7 +419,7 @@ def test_autostart_run_lock_serializes_on_the_shared_value_name(
     """Every portable copy shares one Run value name, so the lock is keyed by
     that name (not by any app folder): a second holder waits out the bound and
     reports busy, while another value name never serializes."""
-    monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(pc, "_autostart_lock_dir", lambda: tmp_path)
     monkeypatch.setattr(pc, "AUTOSTART_LOCK_WAIT_S", 0.05)
     value_name = "ShamsiTray Portable"
     if os.name == "nt":
@@ -435,6 +435,39 @@ def test_autostart_run_lock_serializes_on_the_shared_value_name(
             pass
     with pc.autostart_run_lock(value_name):
         pass
+
+
+def test_autostart_run_lock_is_shared_across_process_temp_dirs(tmp_path):
+    """Two copies with different TMP/TEMP/TMPDIR settings still serialize:
+    the lock location never follows a process-specific temp override."""
+    if os.name != "nt":
+        pytest.skip("shared known-folder lock directory is Windows-specific")
+    other_temp = tmp_path / "other-temp"
+    other_temp.mkdir()
+    value_name = f"ShamsiTray Portable lock test {os.getpid()}"
+    probe = (
+        "import os, sys, tempfile\n"
+        f"sys.path.insert(0, {str(SRC_DIR)!r})\n"
+        "import portable_common as pc\n"
+        f"assert os.path.normcase(os.path.realpath(tempfile.gettempdir())) == "
+        f"os.path.normcase(os.path.realpath({str(other_temp)!r})), "
+        "tempfile.gettempdir()\n"
+        "try:\n"
+        f"    with pc.autostart_run_lock({value_name!r}, wait_s=0.0):\n"
+        "        print('ACQUIRED')\n"
+        "except pc.AutostartBusyError:\n"
+        "    print('BUSY')\n"
+    )
+    env = os.environ.copy()
+    env["TMPDIR"] = str(other_temp)
+    env["TEMP"] = str(other_temp)
+    env["TMP"] = str(other_temp)
+    with pc.autostart_run_lock(value_name):
+        result = subprocess.run(
+            [sys.executable, "-c", probe], env=env,
+            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "BUSY"
 
 
 def test_autostart_run_lock_zero_wait_refuses_without_waiting(

@@ -161,9 +161,12 @@ def _same_startup_executable(entry: object, expected: str) -> bool:
             return True
     except OSError:
         pass
-    # Same file identity (case/8.3 aliases, links to one image) when both
-    # exist; lacks the file or identity to compare means "not ours".
+    # Same file identity when both exist IN THE SAME FOLDER (case/8.3
+    # aliases); a hard link in another folder names that copy's path, not ours.
     try:
+        if os.path.normcase(os.path.realpath(os.path.dirname(left))) != \
+                os.path.normcase(os.path.realpath(os.path.dirname(right))):
+            return False
         return os.path.samefile(left, right)
     except OSError:
         return False
