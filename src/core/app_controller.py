@@ -127,6 +127,25 @@ def _startup_executable_value() -> str:
         return f'"{sys.executable}"'
     return f'"{Path(sys.argv[0]).resolve()}"'
 
+
+def _same_startup_executable(entry: object, expected: str) -> bool:
+    """Whether two Run values name the same executable path.
+
+    Quoting, case and separator spelling are irrelevant on Windows; the
+    portable Run value name is shared by every portable copy, so an entry
+    naming a different path belongs to another copy.
+    """
+    if not isinstance(entry, str):
+        return False
+
+    def _normalize(value: str) -> str:
+        text = value.strip()
+        if len(text) >= 2 and text[0] == text[-1] == '"':
+            text = text[1:-1]
+        return os.path.normcase(os.path.normpath(text))
+
+    return _normalize(entry) == _normalize(expected)
+
 # Test hook for the holiday updater: pretend the local store has this data
 # version instead of the real one. Set to 0 to force the updater to see the
 # remote file (currently version 140500) as newer and apply it.
@@ -1303,6 +1322,17 @@ class SystemTrayIcon(QSystemTrayIcon):
                 return False
             logger.info(f"Set startup registry key to: {executable_path}")
             return True
+        if APP_CONFIG.IS_PORTABLE_BUILD:
+            current_value = self.startup_registry.read()
+            if (current_value is not None
+                    and not _same_startup_executable(
+                        current_value, _startup_executable_value())):
+                # The portable Run value name is shared by every portable
+                # copy; an entry pointing at another copy belongs to it, so
+                # this copy's OFF must leave the entry alone. The registry
+                # already agrees for this copy.
+                logger.info("Startup Run entry belongs to another portable copy; leaving it in place.")
+                return True
         if not self.startup_registry.delete():
             logger.warning("Could not remove startup key (it may not exist).")
             return False
@@ -1310,17 +1340,6 @@ class SystemTrayIcon(QSystemTrayIcon):
         # says both: a stale entry left by a failed delete is still healable.
         logger.info("Startup registry key removed (or already absent).")
         return True
-
-    def _startup_entry_exists(self) -> bool:
-        """True when the HKCU Run key currently holds a ShamsiTray value.
-
-        Read-only probe used to reconcile a disabled preference with a stale
-        entry; unknown states (unreadable registry) conservatively report False
-        so healing never fights a registry it cannot read.
-        """
-        if not sys.platform.startswith('win'):
-            return False
-        return self.startup_registry.read() is not None
 
     def _toggle_open_at_boot(self, checked: bool):
         # The application setting and the menu checkbox may only claim the new
@@ -1374,8 +1393,14 @@ class SystemTrayIcon(QSystemTrayIcon):
                 logger.error("Autostart registry update failed; preference left unset and shown as disabled.")
             return
         if not self.is_open_at_login:
-            # Existing explicit OFF: remain OFF. Only heal a stale Run entry.
-            if self._startup_entry_exists():
+            # Existing explicit OFF: remain OFF. Only heal a stale Run entry;
+            # for a portable copy the shared value name means another copy's
+            # entry is not ours to delete - only an entry naming this copy.
+            current_value = self.startup_registry.read()
+            if current_value is not None and (
+                    not APP_CONFIG.IS_PORTABLE_BUILD
+                    or _same_startup_executable(
+                        current_value, _startup_executable_value())):
                 logger.warning("Startup Run entry exists despite a disabled preference; removing it.")
                 self._set_startup_registry(False)
             return
