@@ -50,7 +50,17 @@ _LAUNCH_CREATIONFLAGS = (subprocess.DETACHED_PROCESS
 
 
 class PortableApplyError(Exception):
-    """A refusal to stage the portable update; the user hears why."""
+    """A refusal to stage the portable update.
+
+    ``user_message`` is the Persian sentence the user is shown and never
+    carries a path or an English diagnostic; the exception's own text stays the
+    technical fact (paths, errno text) so the log can say what actually failed.
+    """
+
+    def __init__(self, user_message: str, technical: str = ""):
+        super().__init__(technical or user_message)
+        self.user_message = user_message
+        self.technical = technical or user_message
 
 
 def _launch(argv: list) -> subprocess.Popen:
@@ -97,9 +107,11 @@ def stage_and_launch(app_dir, zip_path, target_version: str,
         temp_root = pc.shared_temp_dir().resolve()
     except OSError as e:
         raise PortableApplyError(
+            "پوشه موقت سیستم پیدا نشد. بروزرسانی آغاز نشد.",
             f"the machine's temp folder could not be resolved: {e}") from e
     if temp_root.is_relative_to(app_root):
         raise PortableApplyError(
+            "پوشه موقت سیستم داخل پوشه برنامه است؛ بروزرسانی ممکن نیست.",
             f"the machine's temp folder ({temp_root}) is inside the app "
             f"folder ({app_root}); the updater would run from inside the "
             "tree it has to rename, so the update cannot be applied")
@@ -110,23 +122,29 @@ def stage_and_launch(app_dir, zip_path, target_version: str,
     try:
         pc.check_update_tree(app_dir)
     except pc.UpdateTreeError as e:
-        raise PortableApplyError(str(e)) from None
+        raise PortableApplyError(e.user_message, str(e)) from None
     expected = str(expected_sha256 or "").strip().lower()
     if not expected:
         raise PortableApplyError(
+            "اطلاعات بررسی بروزرسانی ناقص است. لطفاً دوباره بروزرسانی را "
+            "بررسی کنید.",
             "the release sha256 digest is missing; the update cannot be "
             "verified")
     digest = pc.sha256_file(zip_path)
     if digest is None:
         raise PortableApplyError(
+            "فایل بروزرسانی خوانده نشد. لطفاً دوباره دانلود کنید.",
             f"the downloaded update zip is unreadable: {zip_path}")
     if digest != expected:
         raise PortableApplyError(
+            "فایل بروزرسانی با نسخه منتشر شده مطابقت ندارد. لطفاً دوباره "
+            "دانلود کنید.",
             f"the downloaded update zip does not match the release digest "
             f"(expected {expected[:12]}..., got {digest[:12]}...): {zip_path}")
     updater_src = app_dir / pc.UPDATER_EXE_NAME
     if not updater_src.is_file():
         raise PortableApplyError(
+            "این نسخه قابلیت بروزرسانی ندارد. نسخه پرتابل را دوباره دریافت کنید.",
             f"{pc.UPDATER_EXE_NAME} is missing from this copy's folder; the "
             "update cannot be applied from a tree that is not a portable "
             "bundle")
@@ -147,6 +165,7 @@ def stage_and_launch(app_dir, zip_path, target_version: str,
         else:
             _clean_staged_copy(temp_path, before)
         raise PortableApplyError(
+            "بروزرسانی آغاز نشد. ممکن است نسخه دیگری از برنامه در حال اجرا باشد.",
             f"could not stage the updater copy at {temp_path} (is another "
             f"copy still running?): {e}")
     record = {
@@ -166,6 +185,7 @@ def stage_and_launch(app_dir, zip_path, target_version: str,
     except OSError as e:
         _unlink_quiet(temp_path)
         raise PortableApplyError(
+            "بروزرسانی آغاز نشد. لطفاً دوباره تلاش کنید.",
             f"could not write the pending-update record at {record_path}: "
             f"{e}")
     try:
@@ -173,7 +193,9 @@ def stage_and_launch(app_dir, zip_path, target_version: str,
     except OSError as e:
         _unlink_quiet(record_path)
         _unlink_quiet(temp_path)
-        raise PortableApplyError(f"could not launch the updater: {e}")
+        raise PortableApplyError(
+            "اجرای بروزرسان ممکن نشد. لطفاً دوباره تلاش کنید.",
+            f"could not launch the updater: {e}")
     logger.info(
         "Portable update to %s staged: %s -> %s (updater copy %s)",
         target_version, zip_path, record_path, temp_path)

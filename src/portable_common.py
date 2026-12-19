@@ -79,7 +79,16 @@ def staging_dir_is_owned(staging) -> bool:
 
 
 class UpdateTreeError(RuntimeError):
-    """The app folder cannot accept a portable update."""
+    """The app folder cannot accept a portable update.
+
+    The exception text is the technical fact the log and updater keep; the
+    optional ``user_message`` is the Persian sentence the app-side stager can
+    show without leaking paths or English diagnostics.
+    """
+
+    def __init__(self, message: str, user_message: str = ""):
+        super().__init__(message)
+        self.user_message = user_message or message
 
 
 def check_update_tree(app_dir) -> None:
@@ -91,18 +100,25 @@ def check_update_tree(app_dir) -> None:
     """
     app_dir = Path(app_dir)
     if not app_dir.is_dir():
-        raise UpdateTreeError(f"the app folder was not found: {app_dir}")
+        raise UpdateTreeError(
+            f"the app folder was not found: {app_dir}",
+            "پوشه برنامه پیدا نشد؛ بروزرسانی ممکن نیست.")
     if not (app_dir / PORTABLE_MARKER_FILE).is_file():
         raise UpdateTreeError(
             f"{PORTABLE_MARKER_FILE} is missing next to the exe - this copy "
-            "is not marked as portable, so the update refuses to touch it")
+            "is not marked as portable, so the update refuses to touch it",
+            "نشانه نسخه پرتابل کنار برنامه پیدا نشد؛ این نسخه قابلیت بروزرسانی ندارد.")
     if not (app_dir / APP_EXE_NAME).is_file():
-        raise UpdateTreeError(f"the app executable ({APP_EXE_NAME}) is missing")
+        raise UpdateTreeError(
+            f"the app executable ({APP_EXE_NAME}) is missing",
+            "فایل اجرایی برنامه پیدا نشد؛ بروزرسانی ممکن نیست.")
     staging, backup = update_scratch_dirs(app_dir)
     if staging.exists() and not staging_dir_is_owned(staging):
         raise UpdateTreeError(
             f"an unrelated folder already occupies the update staging path "
-            f"{staging} - move it out of the way, then try the update again")
+            f"{staging} - move it out of the way, then try the update again",
+            "پوشه ای ناشناس جای پوشه موقت بروزرسانی را گرفته است. آن را جابه جا "
+            "کنید و دوباره تلاش کنید.")
     if backup.exists():
         live_data = app_dir / PORTABLE_DATA_DIR_NAME
         backup_data = backup / PORTABLE_DATA_DIR_NAME
@@ -115,7 +131,10 @@ def check_update_tree(app_dir) -> None:
                 f"the app folder - your {PORTABLE_DATA_DIR_NAME} folder is "
                 f"inside it; restore the previous version before updating: "
                 f"close the app, move {app_dir.name} aside without deleting "
-                f"it, rename {backup} to {app_dir}, and start the app")
+                f"it, rename {backup} to {app_dir}, and start the app",
+                "بروزرسانی قبلی نیمه کاره مانده و داده های شما در پوشه پشتیبان "
+                "است. برنامه را ببندید، پوشه برنامه را کنار بگذارید و پوشه "
+                "پشتیبان را به جای آن برگردانید.")
         # A completed update leaves the previous version in the backup as the
         # manual rollback copy; the live tree holds the current store, so the
         # backup only has to be kept or moved out of the way.
@@ -124,7 +143,9 @@ def check_update_tree(app_dir) -> None:
             f"folder - keep it as a manual rollback copy or move it out of "
             f"the way, then try the update again; the current "
             f"{PORTABLE_DATA_DIR_NAME} folder inside {app_dir.name} is "
-            f"left untouched")
+            f"left untouched",
+            "از بروزرسانی قبلی یک پوشه پشتیبان کنار برنامه مانده است. آن را "
+            "نگه دارید یا جابه جا کنید و دوباره تلاش کنید.")
 
 
 # The updater's per-copy ownership marker: a sibling of the app folder (so
@@ -165,15 +186,29 @@ def write_update_owner(app_dir, updater_temp_path, target_version) -> Path:
     return owner_path
 
 
+OWNER_REMOVE_ATTEMPTS = 5
+OWNER_REMOVE_RETRY_S = 0.02
+
+
 def remove_update_owner(app_dir) -> bool:
-    """Remove the updater ownership marker best-effort."""
-    try:
-        update_owner_path(app_dir).unlink()
-        return True
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
+    """Remove the updater ownership marker best-effort.
+
+    A waiting boot polls this marker while the updater finishes; on Windows
+    its open read handle can make the unlink fail with a sharing violation.
+    A short retry lets the next sample pass before reporting the failure.
+    """
+    path = update_owner_path(app_dir)
+    for attempt in range(OWNER_REMOVE_ATTEMPTS):
+        try:
+            path.unlink()
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            if attempt + 1 == OWNER_REMOVE_ATTEMPTS:
+                return False
+            time.sleep(OWNER_REMOVE_RETRY_S)
+    return False
 
 
 class UpdaterBusyError(RuntimeError):
