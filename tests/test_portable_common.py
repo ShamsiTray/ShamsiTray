@@ -474,7 +474,7 @@ def test_autostart_run_lock_zero_wait_refuses_without_waiting(
         tmp_path, monkeypatch):
     """A non-blocking attempt is used by updater-launched boot reconciliation
     so a held lock cannot outlast the updater's readiness window."""
-    monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(pc, "_autostart_lock_dir", lambda: tmp_path)
     monkeypatch.setattr(pc, "AUTOSTART_LOCK_WAIT_S", 5.0)
     value_name = "ShamsiTray Portable"
     with pc.autostart_run_lock(value_name):

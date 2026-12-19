@@ -129,6 +129,16 @@ def _startup_executable_value() -> str:
     return f'"{Path(sys.argv[0]).resolve()}"'
 
 
+def _unquote_run_value(value: object) -> str:
+    """A Run value with its surrounding quotes removed (or '' if not a string)."""
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if len(text) >= 2 and text[0] == text[-1] == '"':
+        text = text[1:-1]
+    return text
+
+
 def _same_startup_executable(entry: object, expected: str) -> bool:
     """Whether two Run values name the same executable path.
 
@@ -141,13 +151,7 @@ def _same_startup_executable(entry: object, expected: str) -> bool:
     if not isinstance(entry, str):
         return False
 
-    def _strip(value: str) -> str:
-        text = value.strip()
-        if len(text) >= 2 and text[0] == text[-1] == '"':
-            text = text[1:-1]
-        return text
-
-    left, right = _strip(entry), _strip(expected)
+    left, right = _unquote_run_value(entry), _unquote_run_value(expected)
     if not left or not right:
         return False
     if os.path.normcase(os.path.normpath(left)) == \
@@ -168,6 +172,25 @@ def _same_startup_executable(entry: object, expected: str) -> bool:
                 os.path.normcase(os.path.realpath(os.path.dirname(right))):
             return False
         return os.path.samefile(left, right)
+    except OSError:
+        return False
+
+
+def _startup_entry_names_a_live_copy(entry: object, expected: str) -> bool:
+    """Whether a shared portable Run entry points at another existing copy.
+
+    Automatic ON reconciliation may repair this copy's own entry (spelling
+    drift) or a stale path (a moved stick), but must not reassign an entry
+    that names a live executable of a different copy - only the user's
+    explicit toggle does that. A missing path is stale, not another owner.
+    """
+    if _same_startup_executable(entry, expected):
+        return False
+    target = _unquote_run_value(entry)
+    if not target:
+        return False
+    try:
+        return os.path.isfile(target)
     except OSError:
         return False
 
@@ -1416,7 +1439,10 @@ class SystemTrayIcon(QSystemTrayIcon):
           entry (e.g. left behind by a failed delete once) is healed away so
           Windows and the app agree.
         - Existing preference ON: the Run value is validated to point at this
-          executable and re-applied when it drifted.
+          executable and re-applied when it drifted. On a portable copy an
+          entry naming another copy's LIVE executable is left in place (only
+          the user's explicit toggle reassigns the shared value name); a
+          missing entry or a stale path of a moved copy is repaired.
         """
         if not sys.platform.startswith('win'):
             return
@@ -1465,6 +1491,13 @@ class SystemTrayIcon(QSystemTrayIcon):
             return
         if current_value is None:
             logger.warning("Startup registry key not found.")
+        elif (APP_CONFIG.IS_PORTABLE_BUILD
+              and _startup_entry_names_a_live_copy(current_value,
+                                                   expected_value)):
+            logger.warning("Startup Run entry belongs to another portable "
+                           "copy; leaving it in place (toggle this copy's "
+                           "autostart to reassign it).")
+            return
         else:
             logger.warning(f"Startup registry key is incorrect. Found: '{current_value}', Expected: '{expected_value}'")
         logger.info("Re-applying startup registry key.")
