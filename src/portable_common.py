@@ -135,7 +135,9 @@ def updater_run_lock(app_dir):
     An OS byte-range lock (released by the OS if the process dies) is held
     from before `write_update_owner` through the whole swap and marker
     cleanup. A second run refuses instead of overwriting the first run's
-    marker, consuming its staging tree or clearing its owner in `finally`.
+    marker, consuming its staging tree or clearing its owner in `finally`;
+    the boot heal takes it too so stale-marker removal cannot race marker
+    publication.
     Existence of a marker file alone is never the lock, so a crash leaves
     nothing that blocks a later run.
     """
@@ -662,6 +664,22 @@ def _read_update_owner(app_dir: Path) -> Optional[dict]:
     return owner
 
 
+def live_update_owner(app_dir) -> bool:
+    """True when the ownership marker names a temp copy that is still alive.
+
+    A missing marker, an unreadable or foreign-protocol one, a copy outside
+    the machine's tempdir, or a copy that opens for write all read as not
+    live. The probe creates and removes nothing: stale-marker cleanup belongs
+    to the post-lock heal.
+    """
+    app_dir = Path(app_dir)
+    owner = _read_update_owner(app_dir)
+    if owner is None:
+        return False
+    copy = _contained_temp_copy(owner)
+    return copy is not None and _updater_process_alive(copy)
+
+
 def await_update_ready(app_dir, timeout_s: Optional[float] = None) -> bool:
     """Wait before taking the instance lock while an updater owns this folder.
 
@@ -676,20 +694,17 @@ def await_update_ready(app_dir, timeout_s: Optional[float] = None) -> bool:
 
     Returns True when the liveness cap expired with the updater still alive
     (busy); False when no live updater owns the folder - no marker, or a
-    stale marker whose temp copy is missing or dead (removed here). No files
-    are created and nothing is logged (logging could pre-create Data before
-    the boot heal observes it absent).
+    marker whose temp copy is missing or dead. The wait is read-only: it
+    creates, modifies and removes no files - a stale marker is left for the
+    post-lock heal to clear while no updater can be publishing a new one.
+    Nothing is logged (logging could pre-create Data before the boot heal
+    observes it absent).
     """
     app_dir = Path(app_dir)
     cap = APPLY_LIVENESS_CAP_S if timeout_s is None else timeout_s
     deadline = None
     while True:
-        owner = _read_update_owner(app_dir)
-        if owner is None:
-            return False
-        copy = _contained_temp_copy(owner)
-        if copy is None or not _updater_process_alive(copy):
-            remove_update_owner(app_dir)
+        if not live_update_owner(app_dir):
             return False
         if deadline is None:
             deadline = time.monotonic() + cap
@@ -723,10 +738,12 @@ def _poll_update_state(app_dir: Path, record_path: Path) -> Tuple[str, Optional[
 
 
 def _log_live_yield(state: object) -> None:
-    # Best-effort and premise-guarded: the caller only reaches this after
-    # _live_offer has just read the record file, which lives inside Data -
-    # so Data exists, and no logging path here can pre-create a dir the
-    # heal needs absent. A diagnostics line must never break the boot.
+    # Best-effort and premise-guarded. Liveness may come from the ownership
+    # marker alone while the pending record is absent and the live Data
+    # directory does not exist yet (mid-swap the record rode the tree rename
+    # away), so this log can run without a readable record or existing Data.
+    # The shared file handler is delayed and never creates missing
+    # directories, and a diagnostics line must never break the boot.
     try:
         _log.info(
             "portable boot heal: an updater may still be applying the "
@@ -945,8 +962,19 @@ def heal_interrupted_update(app_dir,
         # disk is the updater's failed rollback, not a completed update.
         apply_settle_reason = "settled"
     # The updater settled (or is gone): a surviving ownership marker is
-    # stale and would make every later boot wait again.
-    remove_update_owner(app_dir)
+    # stale and would make every later boot wait again. Coordinate the
+    # removal with marker publication (the updater holds the run lock from
+    # before publishing its marker through its own cleanup) and recheck
+    # liveness while holding that protection, so a new updater's marker is
+    # never removed on a stale observation. A busy lock means a live run
+    # owns the folder and its marker is left for that run / a later boot.
+    if update_owner_path(app_dir).is_file():
+        try:
+            with updater_run_lock(app_dir):
+                if not live_update_owner(app_dir):
+                    remove_update_owner(app_dir)
+        except (UpdaterBusyError, OSError):
+            pass
     data_restored, data_error = _restore_data_dir(app_dir)
     record_consumed, temp_cleared = _consume_pending_record(app_dir)
     handoff_required, version_read_failed = _handoff_verdict(

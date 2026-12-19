@@ -446,9 +446,10 @@ def test_main_heals_a_lost_data_dir_before_the_data_dir_is_ensured(
 
     monkeypatch.setattr(APP_CONFIG, "ensure_user_data_dirs", recording_ensure)
 
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as exit_info:
         main_module.main()
 
+    assert exit_info.value.code == 0
     # The restore happened before EVERY ensure call (main pre-creates the
     # Data dir at least once during a boot).
     assert seen_at_ensure and all(seen_at_ensure)
@@ -474,9 +475,10 @@ def test_main_reports_a_failed_data_restore(stubbed, monkeypatch, tmp_path):
     (app_dir.parent / "ShamsiTray.old" / portable_common.PORTABLE_DATA_DIR_NAME
      / "settings.json").write_text('{"k":2}', encoding="utf-8")
 
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as exit_info:
         main_module.main()
 
+    assert exit_info.value.code == 1
     failures = [(args, kwargs) for args, kwargs in stubbed.notifies
                 if len(args) > 2 and "ShamsiTray.old" in args[2]]
     assert len(failures) == 1
@@ -488,11 +490,12 @@ def test_main_reports_a_failed_data_restore(stubbed, monkeypatch, tmp_path):
             / "settings.json").is_file()    # the backup kept everything
 
 
-def test_main_failed_restore_notice_precedes_a_replacement_data_dir(
+def test_main_failed_restore_notice_stops_before_a_replacement_data_dir(
         stubbed, monkeypatch, tmp_path):
     """The manual-recovery wording is fixed before ensure_user_data_dirs
-    can create an empty replacement Data folder, and it names this copy's
-    actual backup sibling rather than assuming ShamsiTray.old."""
+    could create an empty replacement Data folder; the failed restore exits
+    before ensure so the next boot can retry, and names this copy's actual
+    backup sibling rather than assuming ShamsiTray.old."""
     app_dir = _portable_app_dir(tmp_path)
     custom_app = app_dir.with_name("OtherApp")
     app_dir.rename(custom_app)
@@ -503,27 +506,54 @@ def test_main_failed_restore_notice_precedes_a_replacement_data_dir(
         lambda *args, **kwargs: portable_common.HealResult(data_error="denied"))
 
     ensure_calls = []
-    real_ensure = APP_CONFIG.ensure_user_data_dirs
-
-    def recording_ensure():
-        ensure_calls.append((list(stubbed.notifies),
-                             (app_dir / portable_common.PORTABLE_DATA_DIR_NAME)
-                             .exists()))
-        return real_ensure()
-
-    monkeypatch.setattr(APP_CONFIG, "ensure_user_data_dirs", recording_ensure)
+    monkeypatch.setattr(
+        APP_CONFIG, "ensure_user_data_dirs",
+        lambda: ensure_calls.append(True) is None)
     monkeypatch.setattr(main_module, "QLockFile", lambda path: _AcceptingLock())
 
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as exit_info:
         main_module.main()
 
+    assert exit_info.value.code == 1
     backup = custom_app.parent / f"{custom_app.name}.old"
     failures = [(args, kwargs) for args, kwargs in stubbed.notifies
                 if len(args) > 2 and str(backup) in args[2]]
     assert len(failures) == 1
     assert str(backup) in failures[0][1]["detail"]
-    assert ensure_calls and ensure_calls[0][1] is False
-    assert ensure_calls[0][0]  # the notice was already shown before ensure
+    assert ensure_calls == []
+    assert not (app_dir / portable_common.PORTABLE_DATA_DIR_NAME).exists()
+
+
+def test_main_updater_launch_failed_restore_exits_without_signal_or_notice(
+        stubbed, monkeypatch, tmp_path):
+    """An updater-launched boot whose restore failed must not signal
+    readiness or show a modal (the updater rolls the apply back) and must
+    leave Data absent for the next boot."""
+    app_dir = _portable_app_dir(tmp_path)
+    _stub_portable_flavor(monkeypatch, app_dir)
+    token = "0123456789abcdef" * 2
+    monkeypatch.setenv(portable_common.UPDATE_READY_TOKEN_ENV, token)
+    monkeypatch.setattr(
+        main_module, "heal_interrupted_update",
+        lambda *args, **kwargs: portable_common.HealResult(data_error="denied"))
+    monkeypatch.setattr(main_module, "QLockFile", lambda path: _AcceptingLock())
+    signals = []
+    monkeypatch.setattr(main_module, "signal_update_ready",
+                        lambda ready_token: signals.append(ready_token))
+    ensure_calls = []
+    monkeypatch.setattr(
+        APP_CONFIG, "ensure_user_data_dirs",
+        lambda: ensure_calls.append(True) is None)
+
+    with pytest.raises(SystemExit) as exit_info:
+        main_module.main()
+
+    assert exit_info.value.code == 1
+    assert signals == []
+    assert stubbed.notifies == []
+    assert stubbed.trays == []
+    assert ensure_calls == []
+    assert not (app_dir / portable_common.PORTABLE_DATA_DIR_NAME).exists()
 
 
 def test_main_updater_launch_defers_notices_until_after_readiness_signal(
@@ -796,13 +826,94 @@ def test_main_busy_updater_exits_without_repairing_or_creating_data(
                         lambda: ensure_calls.append(True) or False)
     monkeypatch.setattr(main_module, "QLockFile", lambda path: _AcceptingLock())
 
-    rc = main_module.main()
+    with pytest.raises(SystemExit) as exit_info:
+        main_module.main()
 
-    assert rc == 0
+    assert exit_info.value.code == 1
     assert ensure_calls == []
     assert not (app_dir / portable_common.PORTABLE_DATA_DIR_NAME).exists()
     assert stubbed.notifies == []
     assert stubbed.trays == []
+
+
+def test_main_rechecks_the_owner_after_taking_the_lock(
+        stubbed, monkeypatch, tmp_path):
+    """A marker published between the pre-lock wait and taking the lock
+    makes the boot release the lock and yield again before booting the
+    tray (so it never starves the updater's own launch-confirm child)."""
+    app_dir = _portable_app_dir(tmp_path)
+    _stub_portable_flavor(monkeypatch, app_dir)
+    order = []
+    ready_calls = []
+
+    def fake_ready(ready_dir):
+        ready_calls.append(ready_dir)
+        return False
+
+    owner_answers = iter([True, False])
+    monkeypatch.setattr(main_module, "await_update_ready", fake_ready)
+    monkeypatch.setattr(main_module, "live_update_owner",
+                        lambda ready_dir: next(owner_answers))
+
+    class RecordingLock(_AcceptingLock):
+        def tryLock(self, timeout):
+            order.append("lock")
+            return True
+
+        def unlock(self):
+            order.append("unlock")
+
+    lock = RecordingLock()
+    monkeypatch.setattr(main_module, "QLockFile", lambda path: lock)
+    booted = []
+
+    def fake_heal(healed_dir, running_version=None):
+        booted.append(True)
+        return portable_common.HealResult()
+
+    monkeypatch.setattr(main_module, "heal_interrupted_update", fake_heal)
+
+    with pytest.raises(SystemExit) as exit_info:
+        main_module.main()
+
+    assert exit_info.value.code == 0
+    assert order == ["lock", "unlock", "lock"]
+    assert ready_calls == [app_dir, app_dir]
+    assert booted == [True]
+    assert stubbed.trays
+
+
+def test_main_owner_busy_after_lock_unlock_exits_without_booting(
+        stubbed, monkeypatch, tmp_path):
+    """If the second wait hits the liveness cap, the boot exits nonzero
+    without starting the tray or creating Data."""
+    app_dir = _portable_app_dir(tmp_path)
+    _stub_portable_flavor(monkeypatch, app_dir)
+    ready_answers = iter([False, True])
+    monkeypatch.setattr(main_module, "await_update_ready",
+                        lambda ready_dir: next(ready_answers))
+    monkeypatch.setattr(main_module, "live_update_owner", lambda ready_dir: True)
+    unlock_calls = []
+
+    class RecordingLock(_AcceptingLock):
+        def unlock(self):
+            unlock_calls.append(True)
+
+    monkeypatch.setattr(main_module, "QLockFile", lambda path: RecordingLock())
+    ensure_calls = []
+    monkeypatch.setattr(
+        APP_CONFIG, "ensure_user_data_dirs",
+        lambda: ensure_calls.append(True) is None)
+
+    with pytest.raises(SystemExit) as exit_info:
+        main_module.main()
+
+    assert exit_info.value.code == 1
+    assert unlock_calls == [True]
+    assert ensure_calls == []
+    assert stubbed.trays == []
+    assert stubbed.notifies == []
+    assert not (app_dir / portable_common.PORTABLE_DATA_DIR_NAME).exists()
 
 
 def test_main_lock_error_busy_updater_exits_without_creating_data(
