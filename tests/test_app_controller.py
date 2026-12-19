@@ -651,10 +651,32 @@ def test_update_downloaded_portable_keeps_release_label_for_ask(
     assert staged == ["1.4.2.0"]
 
 
+def test_update_downloaded_portable_derives_numeric_target_from_suffixed_label(
+        tray, monkeypatch):
+    """A stable release with a suffix still applies: the prompt shows the
+    release label and staging receives its numeric base's version resource."""
+    asked, staged = [], []
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", r"D:\ShamsiTrayPortable")
+    monkeypatch.setattr(
+        controller_module.ConfirmDialog, "ask",
+        staticmethod(lambda *a, **k: asked.append(a) or True))
+    monkeypatch.setattr(
+        controller_module.portable_update, "stage_and_launch",
+        lambda app_dir, zip_path, version, sha256: staged.append(version))
+    monkeypatch.setattr(controller_module.QApplication, "quit",
+                        staticmethod(lambda: None))
+
+    tray._on_update_downloaded(r"C:\Downloads\bundle.zip", "v1.4.2-hotfix")
+
+    assert "v1.4.2-hotfix" in asked[0][2]
+    assert staged == ["1.4.2.0"]
+
+
 def test_update_downloaded_portable_refuses_a_non_numeric_target(
         tray, monkeypatch):
-    """A stable tag with a suffix has no numeric version resource target:
-    staging would make the updater refuse after the tray quit, so refuse here."""
+    """A label with no numeric base has no version resource target: staging
+    would make the updater refuse after the tray quit, so refuse here."""
     monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
     monkeypatch.setattr(APP_CONFIG, "APP_DIR", r"D:\ShamsiTrayPortable")
     monkeypatch.setattr(
@@ -672,12 +694,12 @@ def test_update_downloaded_portable_refuses_a_non_numeric_target(
     monkeypatch.setattr(controller_module.QApplication, "quit",
                         staticmethod(lambda: quits.append(True)))
 
-    tray._on_update_downloaded(r"C:\Downloads\bundle.zip", "1.4.2-hotfix")
+    tray._on_update_downloaded(r"C:\Downloads\bundle.zip", "nightly")
 
     assert len(notices) == 1
     msg, detail, kwargs = notices[0]
     assert msg == "بروزرسانی اعمال نشد."
-    assert "1.4.2-hotfix" in detail
+    assert "nightly" in detail
     assert kwargs.get("danger") is True
     assert quits == []
 
