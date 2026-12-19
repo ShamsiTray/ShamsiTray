@@ -114,7 +114,8 @@ def test_month_names_are_nonempty_and_unique():
 def test_fas_icon_glyphs_are_distinct():
     glyphs = [APP_CONFIG.FAS.FA_SQUARE_REGULAR, APP_CONFIG.FAS.FA_SQUARE_CHECK_SOLID,
               APP_CONFIG.FAS.FA_XMARK, APP_CONFIG.FAS.FA_MINUS,
-              APP_CONFIG.FAS.FA_TRASH, APP_CONFIG.FAS.FA_ARROWS_ROTATE,
+              APP_CONFIG.FAS.FA_PLUS, APP_CONFIG.FAS.FA_TRASH,
+              APP_CONFIG.FAS.FA_ARROWS_ROTATE,
               APP_CONFIG.FAS.FA_CIRCLE_EXCLAMATION, APP_CONFIG.FAS.FA_CIRCLE_INFO,
               APP_CONFIG.FAS.FA_SAVE, APP_CONFIG.FAS.FA_COPY,
               APP_CONFIG.FAS.FA_CLOCK, APP_CONFIG.FAS.FA_WIFI]
@@ -276,7 +277,7 @@ def test_font_awesome_free_covers_every_used_glyph(qtbot):
     font = QFont(APP_CONFIG.FONT_AWESOME_FAMILY)
     metrics = QFontMetrics(font)
     for name in ("FA_SQUARE_REGULAR", "FA_SQUARE_CHECK_SOLID",
-                 "FA_XMARK", "FA_MINUS", "FA_TRASH",
+                 "FA_XMARK", "FA_MINUS", "FA_PLUS", "FA_TRASH",
                  "FA_PEN", "FA_ARROWS_ROTATE", "FA_DOWNLOAD", "FA_UPLOAD",
                  "FA_CIRCLE_EXCLAMATION", "FA_CIRCLE_INFO", "FA_WIFI",
                  "FA_SAVE", "FA_COPY", "FA_CLOCK", "FA_PALETTE"):

@@ -53,7 +53,8 @@ def test_load_v1_store_auto_migrates_yearly_flag(store_path):
 
 
 def test_recurring_events_never_auto_delete():
-    entry = event_io.normalize_event_entry({"text": "anniversary", "yearly": True, "remove_after_finish": True})
+    entry, _dropped = event_io.normalize_event_entry(
+        {"text": "anniversary", "yearly": True, "remove_after_finish": True})
     assert entry["recurrence"] == "yearly"
     assert entry["remove_after_finish"] is False
 
@@ -159,24 +160,24 @@ def test_next_occurrence_and_matching_agree_on_clamped_days():
 
 
 def test_normalize_rejects_empty_text():
-    assert event_io.normalize_event_entry({"text": "   "}) is None
-    assert event_io.normalize_event_entry(42) is None
-    assert event_io.normalize_event_entry("ok") is not None
+    assert event_io.normalize_event_entry({"text": "   "})[0] is None
+    assert event_io.normalize_event_entry(42)[0] is None
+    assert event_io.normalize_event_entry("ok")[0] is not None
 
 
 @pytest.mark.parametrize("value", ["", "   ", "\n\t"])
 def test_normalize_rejects_a_blank_legacy_string(value):
     """The oldest store form is a bare string; a blank one is not an event and
     used to load as an unnamed event with an empty title."""
-    assert event_io.normalize_event_entry(value) is None
+    assert event_io.normalize_event_entry(value)[0] is None
 
 
 def test_normalize_trims_a_legacy_string():
-    assert event_io.normalize_event_entry("  یادداشت  ")["text"] == "یادداشت"
+    assert event_io.normalize_event_entry("  یادداشت  ")[0]["text"] == "یادداشت"
 
 
 def test_normalize_coerces_unknown_recurrence_to_none():
-    entry = event_io.normalize_event_entry({"text": "x", "recurrence": "weekly"})
+    entry, _dropped = event_io.normalize_event_entry({"text": "x", "recurrence": "weekly"})
     assert entry["recurrence"] == "none"
 
 
@@ -187,7 +188,7 @@ def test_normalize_rekeys_yearly_key_on_monthly_entry():
     because only the specific-key direction was reconciled; matching (key)
     and expiry (entry) could therefore disagree forever.
     """
-    events, skipped = event_io.normalize_events_mapping({
+    events, skipped, _dropped = event_io.normalize_events_mapping({
         "0000-01-01": {"text": "rent day", "recurrence": "monthly",
                        "remove_after_finish": False},
     })
@@ -201,7 +202,7 @@ def test_normalize_rekeys_yearly_key_on_monthly_entry():
 def test_normalize_reflags_yearly_entry_on_monthly_key():
     """A monthly key carries no month, so a yearly entry cannot be re-keyed
     from it - the entry is re-flagged to the key's recurrence instead."""
-    events, skipped = event_io.normalize_events_mapping({
+    events, skipped, _dropped = event_io.normalize_events_mapping({
         "0000-00-05": {"text": "anniversary", "recurrence": "yearly",
                        "remove_after_finish": False},
     })
@@ -216,7 +217,7 @@ def test_normalize_reflags_recurring_key_on_one_time_entry():
     """A wildcard key can never become a one-time key (no year to anchor to),
     so the ENTRY is re-flagged to the key's recurrence instead - key and
     entry must agree in whichever direction is encodable."""
-    events, skipped = event_io.normalize_events_mapping({
+    events, skipped, _dropped = event_io.normalize_events_mapping({
         "0000-07-07": {"text": "legacy", "recurrence": "none",
                        "remove_after_finish": True},
     })
@@ -228,7 +229,7 @@ def test_normalize_reflags_recurring_key_on_one_time_entry():
 
 
 def test_normalize_agreeing_key_and_entry_stay_untouched():
-    events, skipped = event_io.normalize_events_mapping({
+    events, skipped, _dropped = event_io.normalize_events_mapping({
         "1405-03-01": {"text": "one-shot", "recurrence": "none",
                        "remove_after_finish": True},
         "0000-01-01": {"text": "nowruz", "recurrence": "yearly",
@@ -254,7 +255,7 @@ def test_export_import_roundtrip(tmp_path):
     events = {"1403-05-05": {"text": "meeting", "recurrence": "none", "remove_after_finish": True}}
     out = tmp_path / "export.json"
     assert event_io.export_events_to_file(events, out)
-    imported, skipped = event_io.import_events_from_file(out)
+    imported, skipped, _dropped = event_io.import_events_from_file(out)
     assert imported == events
     assert skipped == 0
 
@@ -268,7 +269,7 @@ def test_import_counts_malformed_entries(tmp_path):
     }), encoding="utf-8")
     result = event_io.import_events_from_file(p)
     assert result is not None
-    imported, skipped = result
+    imported, skipped, _dropped = result
     assert imported == {}
     assert skipped == 3
 
@@ -605,7 +606,7 @@ def test_normalize_counts_slash_vs_dash_duplicate_keys():
         "1405/01/01": {"text": "Event A"},
         "1405-01-01": {"text": "Event B"},
     }
-    events, skipped = event_io.normalize_events_mapping(raw)
+    events, skipped, _dropped = event_io.normalize_events_mapping(raw)
     assert set(events) == {"1405-01-01"}
     assert events["1405-01-01"]["text"] == "Event B"  # deterministic last write wins
     assert skipped == 1
@@ -617,7 +618,7 @@ def test_normalize_counts_recurrence_rekey_collision():
         "0000-01-01": {"text": "existing yearly"},
         "1400-01-01": {"text": "v1 birthday", "yearly": True},  # re-keys to 0000-01-01
     }
-    events, skipped = event_io.normalize_events_mapping(raw)
+    events, skipped, _dropped = event_io.normalize_events_mapping(raw)
     assert set(events) == {"0000-01-01"}
     assert events["0000-01-01"]["text"] == "v1 birthday"
     assert skipped == 1
@@ -688,3 +689,200 @@ def test_free_recurrences_on_date_shrinks_as_modes_are_taken():
     # One event per mode per date: with all three there is nothing left to add,
     # which is what the day's add row reports by being absent.
     assert event_io.free_recurrences_on_date(events, jdate) == set()
+
+
+# --- the optional reminder field ---------------------------------------------------
+
+def test_normalize_reminder_accepts_valid_shapes():
+    assert event_io.normalize_reminder({"days_before": 0, "time": "09:00"}) == \
+        {"days_before": 0, "time": "09:00"}
+    assert event_io.normalize_reminder({"days_before": 30, "time": "23:59"}) == \
+        {"days_before": 30, "time": "23:59"}
+
+
+def test_normalize_reminder_canonicalizes_persian_digits():
+    """int() reads Persian digits, so a stored ``۰۹:۰۰`` and a hand-edited one
+    normalize onto the same ASCII form - one time cannot exist twice."""
+    assert event_io.normalize_reminder({"days_before": 0, "time": "۰۹:۰۰"}) == \
+        {"days_before": 0, "time": "09:00"}
+
+
+@pytest.mark.parametrize("value", [
+    None,
+    "09:00",                      # a string is not a reminder dict
+    {"days_before": "soon", "time": "09:00"},
+    {"days_before": True, "time": "09:00"},   # bool is not an int here
+    {"days_before": -1, "time": "09:00"},
+    {"days_before": 31, "time": "09:00"},
+    {"days_before": 0, "time": "24:00"},
+    {"days_before": 0, "time": "09:60"},
+    {"days_before": 0, "time": "0900"},
+    {"days_before": 0, "time": None},
+    {"time": "09:00"},            # missing lead
+    {"days_before": 0},           # missing clock
+])
+def test_normalize_reminder_rejects_malformed(value):
+    assert event_io.normalize_reminder(value) is None
+
+
+def test_reminder_absent_is_omitted_not_null():
+    """The field is omitted entirely when the event carries none - a null
+    would change the entry shape the store's tests pin - and an absent
+    reminder is no drop: only a rejected one signals."""
+    entry, dropped = event_io.normalize_event_entry({"text": "plain"})
+    assert entry == {"text": "plain", "recurrence": "none", "remove_after_finish": False}
+    assert "reminder" not in entry
+    assert dropped is False
+
+
+def test_a_valid_reminder_is_no_drop():
+    """A well-formed reminder normalizes into the entry and answers no
+    drop - the flag exists for the accounting, not for every read."""
+    entry, dropped = event_io.normalize_event_entry(
+        {"text": "kept", "recurrence": "none", "remove_after_finish": False,
+         "reminder": {"days_before": 2, "time": "09:00"}})
+    assert entry["reminder"] == {"days_before": 2, "time": "09:00"}
+    assert dropped is False
+
+
+def test_an_explicit_null_reminder_is_no_drop():
+    """«reminder»: null reads as "no reminder" the same way an absent one
+    does - the field is omitted and nothing is counted."""
+    entry, dropped = event_io.normalize_event_entry(
+        {"text": "plain", "reminder": None})
+    assert entry == {"text": "plain", "recurrence": "none", "remove_after_finish": False}
+    assert "reminder" not in entry
+    assert dropped is False
+
+
+def test_malformed_reminder_dropped_event_survives():
+    entry, dropped = event_io.normalize_event_entry(
+        {"text": "kept", "recurrence": "none", "remove_after_finish": False,
+         "reminder": {"days_before": "soon"}})
+    assert entry == {"text": "kept", "recurrence": "none", "remove_after_finish": False}
+    assert dropped is True
+
+
+def test_an_unusable_entry_answers_no_drop():
+    """An entry the store refuses is already counted as skipped - its
+    whole loss is that line, and its reminder was never evaluated. The
+    drop signal exists for SURVIVING entries only, so the two accountings
+    never double-report one event."""
+    _entry, dropped = event_io.normalize_event_entry(
+        {"text": "   ", "reminder": {"days_before": "soon"}})
+    assert dropped is False
+
+
+def test_normalize_counts_dropped_reminders_across_entries():
+    """Every malformed reminder a file carries counts once, whatever
+    happens to its own entry: two dropped reminders on two surviving
+    entries, and an explicit null beside them counts nothing."""
+    events, skipped, dropped = event_io.normalize_events_mapping({
+        "1405-08-01": {"text": "a", "reminder": {"days_before": "soon"}},
+        "1405-08-02": {"text": "b", "reminder": {"time": "09:00"}},
+        "1405-08-03": {"text": "c", "reminder": None},
+        "1405-08-04": {"text": "d", "reminder": {"days_before": 1, "time": "09:00"}},
+    })
+    assert skipped == 0
+    assert dropped == 2
+    assert set(events) == {"1405-08-01", "1405-08-02", "1405-08-03", "1405-08-04"}
+    # Only the well-formed one survives into an entry.
+    assert events["1405-08-04"]["reminder"] == {"days_before": 1, "time": "09:00"}
+    assert "reminder" not in events["1405-08-01"]
+
+
+def test_import_counts_dropped_reminders(tmp_path):
+    """The count travels the whole parse chain: the file's malformed
+    reminders answer from ``import_events_from_file`` beside the skipped
+    entries."""
+    p = tmp_path / "import.json"
+    p.write_text(json.dumps({
+        "1405-08-01": {"text": "x", "reminder": {"days_before": 99}},
+        "1405-08-02": {"text": "y", "reminder": "tomorrow"},
+        "1405-08-03": {"text": "z", "reminder": {"days_before": 2, "time": "09:00"}},
+    }), encoding="utf-8")
+    imported, skipped, dropped = event_io.import_events_from_file(p)
+    assert skipped == 0
+    assert dropped == 2
+    # The events survive their dropped reminders by fault isolation.
+    assert set(imported) == {"1405-08-01", "1405-08-02", "1405-08-03"}
+    assert imported["1405-08-03"]["reminder"] == {"days_before": 2, "time": "09:00"}
+    assert "reminder" not in imported["1405-08-01"]
+
+
+def test_a_dropped_reminder_keeps_the_load_trusted(store_path):
+    """A reminder the normalizer rejected is fault isolation by design -
+    its entry loaded fine - so the store stays overwritable: only
+    entry-level losses mark a load untrusted."""
+    store_path.write_text(json.dumps({
+        "1405-08-01": {"text": "kept", "reminder": {"days_before": "soon"}},
+    }), encoding="utf-8")
+    events = event_io.load_user_events()
+    assert set(events) == {"1405-08-01"}
+    assert "reminder" not in events["1405-08-01"]
+    assert event_io.last_load_trusted() is True
+    assert event_io.save_user_events({}) is True
+
+
+def test_normalize_reminder_keeps_daily_flag():
+    """``daily: True`` rides the canonical form; absent and False are OMITTED,
+    so a non-daily reminder's canonical shape is byte-identical to the
+    pre-daily form."""
+    assert event_io.normalize_reminder(
+        {"days_before": 5, "time": "09:00", "daily": True}) == \
+        {"days_before": 5, "time": "09:00", "daily": True}
+    assert event_io.normalize_reminder(
+        {"days_before": 5, "time": "09:00", "daily": False}) == \
+        {"days_before": 5, "time": "09:00"}
+    assert event_io.normalize_reminder({"days_before": 5, "time": "09:00"}) == \
+        {"days_before": 5, "time": "09:00"}
+
+
+def test_normalize_reminder_drops_reminder_on_junk_daily():
+    """A ``daily`` that is neither absent nor a bool drops the WHOLE reminder
+    - half a reminder must never reach the store."""
+    assert event_io.normalize_reminder(
+        {"days_before": 5, "time": "09:00", "daily": "yes"}) is None
+    assert event_io.normalize_reminder(
+        {"days_before": 5, "time": "09:00", "daily": 1}) is None
+
+
+def test_store_roundtrips_daily_reminder(store_path):
+    events = {
+        "1404-07-18": {"text": "daily", "recurrence": "none",
+                       "remove_after_finish": False,
+                       "reminder": {"days_before": 2, "time": "09:00",
+                                    "daily": True}},
+    }
+    assert event_io.save_user_events(events)
+    assert event_io.load_user_events() == events
+    raw = json.loads(store_path.read_text(encoding="utf-8"))
+    # The flag rides the reminder dict on disk, not the entry.
+    assert raw["events"]["1404-07-18"]["reminder"] == \
+        {"days_before": 2, "time": "09:00", "daily": True}
+
+
+def test_store_roundtrips_reminder(store_path):
+    events = {
+        "1404-07-18": {"text": "with", "recurrence": "none", "remove_after_finish": False,
+                       "reminder": {"days_before": 1, "time": "09:30"}},
+        "1404-07-19": {"text": "without", "recurrence": "none", "remove_after_finish": False},
+    }
+    assert event_io.save_user_events(events)
+    assert event_io.load_user_events() == events
+    raw = json.loads(store_path.read_text(encoding="utf-8"))
+    # The on-disk shape omits the field for reminder-less events, never null.
+    assert "reminder" not in raw["events"]["1404-07-19"]
+
+
+def test_import_plan_unchanged_detects_reminder_equality():
+    """One normalizer on both sides: an entry differing only in its reminder
+    is a confirmed replace, an exact one is a no-op."""
+    plain = {"text": "same", "recurrence": "none", "remove_after_finish": False}
+    reminded = {**plain, "reminder": {"days_before": 0, "time": "09:00"}}
+    existing = {"1404-07-18": plain}
+    plan = event_io.build_import_plan(existing, {"1404-07-18": dict(plain)})
+    assert plan.unchanged == {"1404-07-18": plain}
+    plan = event_io.build_import_plan(existing, {"1404-07-18": reminded})
+    assert plan.unchanged == {}
+    assert plan.applied == {"1404-07-18": reminded}

@@ -157,7 +157,7 @@ def test_import_merges_and_cleans(tray, tmp_path):
     import_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
     result = event_io.import_events_from_file(import_file)
-    imported, skipped = result
+    imported, skipped, _dropped = result
     assert skipped == 0
     tray.user_events.update(imported)
     tray._clean_expired_events()

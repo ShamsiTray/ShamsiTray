@@ -19,6 +19,7 @@ from utils.date_utils import (
     format_distance_weeks,
     format_gregorian_long,
     format_gregorian_numeric,
+    format_jalali_day_month,
     format_jalali_long,
     format_jalali_numeric,
     from_persian_digits,
@@ -27,6 +28,7 @@ from utils.date_utils import (
     is_gregorian_leap_year,
     is_jalali_leap_year,
     ms_until_midnight,
+    ms_until_next_minute,
     normalize_search_text,
     persian_month_name,
     persian_weekday_name,
@@ -221,6 +223,31 @@ def test_ms_until_midnight_counts_elapsed_time_across_a_dst_shift():
     assert (datetime.datetime(2025, 3, 31, 0, 0) - now.replace(tzinfo=None)) \
         == datetime.timedelta(hours=22, minutes=30)  # the wall-clock reading
     assert ms_until_midnight(now) == int(21.5 * 3600 * 1000)
+
+
+# --- minute-tick scheduling helper ---
+
+def test_ms_until_next_minute_known_points():
+    """An exact boundary schedules the NEXT minute (60 000), the convention
+    ``ms_until_midnight`` already uses for midnight; a fraction inside the
+    minute answers the remainder."""
+    assert ms_until_next_minute(datetime.datetime(2025, 1, 1, 12, 0, 0)) == 60 * 1000
+    assert ms_until_next_minute(datetime.datetime(2025, 1, 1, 12, 0, 30, 500000)) == 29500
+    assert ms_until_next_minute(datetime.datetime(2025, 1, 1, 12, 0, 59, 500000)) == 500
+    assert ms_until_next_minute(datetime.datetime(2025, 1, 1, 12, 0, 59, 999999)) == 1
+
+
+def test_ms_until_next_minute_is_always_positive_and_within_a_minute():
+    for second in range(60):
+        for micro in (0, 1, 500000, 999999):
+            now = datetime.datetime(2025, 6, 15, 13, 4, second, micro)
+            value = ms_until_next_minute(now)
+            assert 1 <= value <= 60 * 1000
+
+
+def test_ms_until_next_minute_accepts_an_aware_datetime():
+    now = datetime.datetime(2025, 6, 1, 23, 45, 20, tzinfo=datetime.timezone.utc)
+    assert ms_until_next_minute(now) == 40 * 1000
 
 
 # --- numeric copy formats (کپی تاریخ submenu) ---
@@ -516,6 +543,15 @@ def test_long_formatters_can_drop_the_weekday():
     g_date = j_date.togregorian()
     assert (format_gregorian_long(g_date, persian_digits=False, with_weekday=False)
             == "20 November 2025")
+
+
+def test_the_short_jalali_date_is_the_long_form_without_its_year():
+    """The day-and-month form is the long form's own day and month: the two
+    cannot spell one day differently."""
+    j_date = jdatetime.date(1404, 8, 29)
+    assert format_jalali_day_month(j_date) == "۲۹ آبان"
+    assert (format_jalali_long(j_date, with_weekday=False)
+            .startswith(format_jalali_day_month(j_date) + " "))
 
 
 def test_gregorian_weekday_name_reads_the_table():

@@ -595,3 +595,48 @@ def test_add_still_accepts_every_valid_recurrence(service):
     service.add(jdatetime.date(1405, 4, 5), "yearly", RECURRENCE_YEARLY, False)
     service.add(jdatetime.date(1405, 4, 6), "monthly", RECURRENCE_MONTHLY, False)
     assert set(service.events) == {"1405-04-04", "0000-04-05", "0000-00-06"}
+
+
+# --- the reminder field through the service --------------------------------------
+
+def test_add_without_reminder_keeps_the_exact_entry_shape(service):
+    """A reminder-less add produces exactly the pre-reminder entry shape."""
+    service.add(jdatetime.date(1405, 4, 4), "plain")
+    assert service.events["1405-04-04"] == {
+        "text": "plain", "recurrence": RECURRENCE_NONE, "remove_after_finish": False}
+
+
+def test_add_and_update_key_carry_reminder_through(service):
+    reminder = {"days_before": 1, "time": "09:00"}
+    service.add(jdatetime.date(1405, 4, 4), "with bell", reminder=reminder)
+    assert service.events["1405-04-04"]["reminder"] == reminder
+    service.update_key("1405-04-04", jdatetime.date(1405, 4, 4), "edited",
+                       reminder={"days_before": 0, "time": "18:00"})
+    assert service.events["1405-04-04"]["reminder"] == {"days_before": 0, "time": "18:00"}
+    # Removing the reminder (None) drops the field entirely.
+    service.update_key("1405-04-04", jdatetime.date(1405, 4, 4), "edited again")
+    assert "reminder" not in service.events["1405-04-04"]
+
+
+def test_service_normalizes_reminder_like_the_store(service):
+    """A malformed reminder never reaches the store; a Persian-digit clock
+    lands canonical."""
+    service.add(jdatetime.date(1405, 4, 4), "bad lead", reminder={"days_before": True})
+    assert "reminder" not in service.events["1405-04-04"]
+    service.add(jdatetime.date(1405, 4, 5), "persian", reminder={"days_before": 0, "time": "۰۹:۰۰"})
+    assert service.events["1405-04-05"]["reminder"] == {"days_before": 0, "time": "09:00"}
+
+
+def test_merge_into_takes_the_edited_events_reminder(service):
+    """Like remove_after_finish: the target entry dies, its reminder with it."""
+    service.add(jdatetime.date(1405, 4, 4), "first", reminder={"days_before": 0, "time": "08:00"})
+    service.add(jdatetime.date(1405, 4, 4), "second", "yearly",
+                reminder={"days_before": 1, "time": "20:00"})
+    target = "0000-04-04"
+    # The editor saves the event it was opened for, reminder included; the
+    # merge folds the edited text into the target and the edited reminder wins.
+    service.update_key("1405-04-04", jdatetime.date(1405, 4, 4), "first-edit",
+                       merge_into=target, reminder={"days_before": 0, "time": "08:00"})
+    merged = service.events[target]
+    assert merged["text"] == "second\nfirst-edit"
+    assert merged["reminder"] == {"days_before": 0, "time": "08:00"}

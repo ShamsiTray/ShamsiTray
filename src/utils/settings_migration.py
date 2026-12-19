@@ -122,7 +122,7 @@ def _migrate_user_events(legacy) -> bool:
             logger.warning("Legacy user events blob is not valid JSON; nothing to migrate.")
             return True
 
-    events, skipped = event_io.normalize_events_mapping(raw)
+    events, skipped, _dropped = event_io.normalize_events_mapping(raw)
     if skipped:
         logger.warning(f"Registry user events had {skipped} malformed entr{'y' if skipped == 1 else 'ies'} skipped during migration.")
     if not event_io.save_user_events(events):
