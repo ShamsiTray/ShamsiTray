@@ -437,6 +437,18 @@ def test_autostart_run_lock_serializes_on_the_shared_value_name(
         pass
 
 
+def test_autostart_run_lock_setup_failure_is_a_refusal(
+        tmp_path, monkeypatch):
+    """A lock file that cannot be opened is the same refusal as a busy lock,
+    not an OSError escaping a boot reconciliation."""
+    monkeypatch.setattr(
+        pc, "autostart_lock_path",
+        lambda value_name: tmp_path / "missing" / "autostart.lock")
+    with pytest.raises(pc.AutostartBusyError):
+        with pc.autostart_run_lock("ShamsiTray Portable"):
+            pass
+
+
 def test_boot_failure_log_lands_beside_temp_without_creating_data(
         tmp_path, monkeypatch):
     temp_dir = tmp_path / "Temp"

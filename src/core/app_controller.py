@@ -1336,8 +1336,9 @@ class SystemTrayIcon(QSystemTrayIcon):
         Every portable copy on the host shares one Run value name, so the
         read-check-write/delete sequence runs under a host-wide lock keyed by
         that name: two copies must never interleave an ownership read with
-        each other's write or delete. A holder that outlives the bounded wait
-        refuses the operation honestly (False) instead of racing it.
+        each other's write or delete. A lock that cannot be acquired (busy
+        past the bounded wait, or unusable) refuses the operation honestly
+        (False); a registry error inside the lock still propagates.
         """
         if not sys.platform.startswith('win'):
             logger.warning("Auto-start is only supported on Windows.")
@@ -1345,9 +1346,9 @@ class SystemTrayIcon(QSystemTrayIcon):
         try:
             with autostart_run_lock(APP_CONFIG.AUTOSTART_RUN_VALUE_NAME):
                 return self._apply_startup_registry(enable)
-        except AutostartBusyError:
-            logger.warning("Another copy is updating the autostart Run entry; "
-                           "leaving the registry unchanged.")
+        except AutostartBusyError as e:
+            logger.warning("Autostart Run-entry operation refused (%s); "
+                           "leaving the registry unchanged.", e)
             return False
 
     def _apply_startup_registry(self, enable: bool) -> bool:

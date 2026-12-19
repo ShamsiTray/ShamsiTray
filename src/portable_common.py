@@ -166,7 +166,7 @@ class UpdaterBusyError(RuntimeError):
 
 
 class AutostartBusyError(RuntimeError):
-    """Another copy holds the host-wide autostart lock past the bounded wait."""
+    """The host-wide autostart lock could not be acquired (busy or unusable)."""
 
 
 def _try_os_lock(fd: int) -> bool:
@@ -260,10 +260,16 @@ def autostart_run_lock(value_name: str):
 
     A bounded wait absorbs a copy that is just finishing its own operation; a
     holder that outlives the wait raises `AutostartBusyError` so the caller
-    refuses the operation instead of interleaving with it.
+    refuses the operation instead of interleaving with it. A lock file that
+    cannot be opened is the same refusal, never a startup crash; exceptions
+    raised by the guarded registry operation itself are not caught here.
     """
-    path = autostart_lock_path(value_name)
-    fd = os.open(os.fspath(path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        path = autostart_lock_path(value_name)
+        fd = os.open(os.fspath(path), os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as e:
+        raise AutostartBusyError(
+            f"could not open the autostart lock: {e}") from e
     locked = False
     try:
         deadline = time.monotonic() + AUTOSTART_LOCK_WAIT_S
