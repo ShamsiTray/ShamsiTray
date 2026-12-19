@@ -1360,7 +1360,8 @@ class SystemTrayIcon(QSystemTrayIcon):
         self.calendar_widget.hide()
 
     def _set_startup_registry(self, enable: bool,
-                              wait_s: Optional[float] = None) -> bool:
+                              wait_s: Optional[float] = None,
+                              preserve_other_copy: bool = False) -> bool:
         """Write/remove the autostart Run key; True only when the registry now
         matches ``enable`` (the UI setting is only updated after this succeeds).
 
@@ -1370,6 +1371,9 @@ class SystemTrayIcon(QSystemTrayIcon):
         each other's write or delete. A lock that cannot be acquired (busy
         past the bounded wait, or unusable) refuses the operation honestly
         (False); a registry error inside the lock still propagates.
+        ``preserve_other_copy`` is the automatic ON reconciliation: the
+        ownership check and conditional write happen inside the lock, so an
+        entry another copy published after an earlier read is still kept.
         """
         if not sys.platform.startswith('win'):
             logger.warning("Auto-start is only supported on Windows.")
@@ -1377,17 +1381,28 @@ class SystemTrayIcon(QSystemTrayIcon):
         try:
             with autostart_run_lock(APP_CONFIG.AUTOSTART_RUN_VALUE_NAME,
                                     wait_s=wait_s):
-                return self._apply_startup_registry(enable)
+                return self._apply_startup_registry(enable,
+                                                    preserve_other_copy)
         except AutostartBusyError as e:
             logger.warning("Autostart Run-entry operation refused (%s); "
                            "leaving the registry unchanged.", e)
             return False
 
-    def _apply_startup_registry(self, enable: bool) -> bool:
+    def _apply_startup_registry(self, enable: bool,
+                                preserve_other_copy: bool = False) -> bool:
+        executable_path = _startup_executable_value()
         if enable:
+            if preserve_other_copy and APP_CONFIG.IS_PORTABLE_BUILD:
+                current_value = self.startup_registry.read()
+                if (current_value is not None
+                        and _startup_entry_names_a_live_copy(
+                            current_value, executable_path)):
+                    logger.info("Startup Run entry belongs to another "
+                                "portable copy; leaving it in place (toggle "
+                                "this copy's autostart to reassign it).")
+                    return True
             # The path must be quoted to support spaces when the app is frozen
             # or installed in Program Files.
-            executable_path = _startup_executable_value()
             if not self.startup_registry.write(executable_path):
                 logger.error(f"Could not write the startup registry key ({RUN_KEY_PATH}).")
                 return False
@@ -1491,17 +1506,15 @@ class SystemTrayIcon(QSystemTrayIcon):
             return
         if current_value is None:
             logger.warning("Startup registry key not found.")
-        elif (APP_CONFIG.IS_PORTABLE_BUILD
-              and _startup_entry_names_a_live_copy(current_value,
-                                                   expected_value)):
-            logger.warning("Startup Run entry belongs to another portable "
-                           "copy; leaving it in place (toggle this copy's "
-                           "autostart to reassign it).")
-            return
         else:
             logger.warning(f"Startup registry key is incorrect. Found: '{current_value}', Expected: '{expected_value}'")
         logger.info("Re-applying startup registry key.")
-        self._set_startup_registry(True, wait_s=wait_s)
+        # The ownership check and conditional write run together under the
+        # autostart mutation lock, so an entry another portable copy
+        # published after the read above is never overwritten. An explicit
+        # toggle still reassigns the shared entry.
+        self._set_startup_registry(True, wait_s=wait_s,
+                                   preserve_other_copy=True)
 
     def _run_menu_deferral(self):
         """Run the callback the tray menu's close-then-open deferral parked

@@ -1863,6 +1863,39 @@ def test_portable_enabled_preference_leaves_another_live_copys_entry(
     assert fake_startup_registry.value == foreign
 
 
+def test_portable_automatic_reconcile_rechecks_ownership_under_the_lock(
+        user_data, qtbot, monkeypatch, fake_startup_registry, tmp_path):
+    """Automatic ON reconciliation that read a missing entry before taking the
+    shared lock must re-check inside it: another portable copy may have
+    published its live Run entry in between, and that entry is still kept."""
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    other = tmp_path / "OtherCopy" / "ShamsiTray.exe"
+    other.parent.mkdir()
+    other.write_bytes(b"MZ")
+    foreign = f'"{other}"'
+
+    tray = _boot_tray(user_data, {APP_CONFIG.AUTO_START_SETTING_KEY: True},
+                      registry=fake_startup_registry)
+    fake_startup_registry.reset()
+    fake_startup_registry.value = foreign
+    reads = []
+    real_read = fake_startup_registry.read
+
+    def read_with_stale_first_look():
+        reads.append(None)
+        return None if len(reads) == 1 else real_read()
+
+    monkeypatch.setattr(fake_startup_registry, "read",
+                        read_with_stale_first_look)
+
+    tray._validate_and_apply_startup_setting()
+
+    assert len(reads) >= 2
+    assert fake_startup_registry.writes == []
+    assert fake_startup_registry.value == foreign
+
+
 def test_portable_enabled_preference_repairs_a_stale_entry(
         user_data, qtbot, monkeypatch, fake_startup_registry, tmp_path):
     """A moved stick left the entry pointing at a missing path: automatic ON
