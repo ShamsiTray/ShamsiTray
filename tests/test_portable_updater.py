@@ -285,6 +285,34 @@ def test_unowned_staging_leftover_is_refused_and_left_untouched(staged):
     assert (junk / "someone-elses.txt").read_text(encoding="utf-8") == "keep"
 
 
+def test_failed_ownership_probe_leaves_an_unowned_staging_folder_untouched(
+        staged, monkeypatch):
+    """A probe error while an unrelated .new folder occupies the staging path
+    must not clean up a folder this attempt did not create."""
+    staging = staged.stage_path()
+    real_verify_space = um._verify_space
+
+    def verify_space_then_place_foreign_folder(app_dir, zf):
+        real_verify_space(app_dir, zf)
+        # Appeared after preflight, so the staging step sees it first.
+        staging.mkdir()
+        (staging / "someone-elses.txt").write_text("keep", encoding="utf-8")
+
+    monkeypatch.setattr(um, "_verify_space",
+                        verify_space_then_place_foreign_folder)
+
+    def probe_permission_error(path):
+        raise PermissionError("injected ownership probe failure")
+
+    monkeypatch.setattr(pc, "staging_dir_is_owned", probe_permission_error)
+
+    rc = staged.run()
+
+    assert rc == um.REFUSED_EXIT
+    assert "staging the update failed" in staged.box_text().lower()
+    assert (staging / "someone-elses.txt").read_text(encoding="utf-8") == "keep"
+
+
 def test_update_continues_an_applying_record(staged):
     """state=applying entry (a crashed previous attempt) runs the same round."""
     staged.record["state"] = "applying"

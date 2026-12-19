@@ -375,11 +375,14 @@ def _stage_new_tree(staging: Path, record: dict, app_dir: Path, zf) -> None:
     """Extract the verified zip into a fresh .new folder, then judge it.
 
     Swap-owned names (the marker, Data/**) never extract - the swap provides
-    both itself from the old tree and the user's live store. Errors clean the
-    staging folder up before refusing.
+    both itself from the old tree and the user's live store. Errors clean up
+    only a staging folder this attempt created, never a pre-existing one.
     """
+    created = False
+
     def refuse(reason: str):
-        _rmtree_best_effort(staging)
+        if created:
+            _rmtree_best_effort(staging)
         raise Refusal(reason)
 
     try:
@@ -394,6 +397,7 @@ def _stage_new_tree(staging: Path, record: dict, app_dir: Path, zf) -> None:
                     f"update again")
             _rmtree(staging)
         staging.mkdir(parents=True)
+        created = True
         (staging / pc.STAGING_MARKER_NAME).write_text(
             "ShamsiTray update staging\n", encoding="utf-8")
 
@@ -456,7 +460,8 @@ def _stage_new_tree(staging: Path, record: dict, app_dir: Path, zf) -> None:
     except Refusal:
         raise
     except (OSError, zipfile.BadZipFile) as e:
-        _rmtree_best_effort(staging)
+        if created:
+            _rmtree_best_effort(staging)
         raise Refusal(f"staging the update failed ({e})") from e
 
 
