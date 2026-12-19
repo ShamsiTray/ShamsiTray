@@ -136,6 +136,77 @@ def test_missing_bundled_updater_refuses_without_writing(tree):
     assert not temp_copy.exists()
 
 
+def test_missing_marker_refuses_before_staging(tree, monkeypatch):
+    """The updater refuses a markerless tree; the app side runs the same
+    read-only tree preflight while the app is still alive to show it."""
+    app_dir, zip_path, temp_copy = tree
+    (app_dir / pc.PORTABLE_MARKER_FILE).unlink()
+    monkeypatch.setattr(portable_update, "_launch",
+                        lambda argv: pytest.fail("must not launch"))
+
+    with pytest.raises(portable_update.PortableApplyError,
+                       match="portable.flag"):
+        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1",
+                                         pc.sha256_file(zip_path))
+
+    assert not (app_dir / pc.PORTABLE_DATA_DIR_NAME
+                / pc.PENDING_UPDATE_FILE).exists()
+    assert not temp_copy.exists()
+
+
+def test_missing_app_exe_refuses_before_staging(tree, monkeypatch):
+    app_dir, zip_path, temp_copy = tree
+    (app_dir / pc.APP_EXE_NAME).unlink()
+    monkeypatch.setattr(portable_update, "_launch",
+                        lambda argv: pytest.fail("must not launch"))
+
+    with pytest.raises(portable_update.PortableApplyError,
+                       match="ShamsiTray.exe"):
+        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1",
+                                         pc.sha256_file(zip_path))
+
+    assert not (app_dir / pc.PORTABLE_DATA_DIR_NAME
+                / pc.PENDING_UPDATE_FILE).exists()
+    assert not temp_copy.exists()
+
+
+def test_leftover_backup_refuses_before_staging(tree, monkeypatch):
+    """A previous update's .old backup is a deliberate state the updater
+    refuses to overwrite; staging refuses it before the app quits instead."""
+    app_dir, zip_path, temp_copy = tree
+    backup = app_dir.parent / f"{app_dir.name}{pc.BACKUP_SUFFIX}"
+    backup.mkdir()
+    monkeypatch.setattr(portable_update, "_launch",
+                        lambda argv: pytest.fail("must not launch"))
+
+    with pytest.raises(portable_update.PortableApplyError,
+                       match="previous update"):
+        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1",
+                                         pc.sha256_file(zip_path))
+
+    assert not (app_dir / pc.PORTABLE_DATA_DIR_NAME
+                / pc.PENDING_UPDATE_FILE).exists()
+    assert not temp_copy.exists()
+
+
+def test_interrupted_backup_refusal_names_the_manual_restore(tree, monkeypatch):
+    """When the user's store only lives inside the .old backup, the refusal
+    carries the same manual-restore path the updater's preflight words."""
+    app_dir, zip_path, temp_copy = tree
+    backup = app_dir.parent / f"{app_dir.name}{pc.BACKUP_SUFFIX}"
+    backup.mkdir()
+    os.rename(app_dir / pc.PORTABLE_DATA_DIR_NAME,
+              backup / pc.PORTABLE_DATA_DIR_NAME)
+    monkeypatch.setattr(portable_update, "_launch",
+                        lambda argv: pytest.fail("must not launch"))
+
+    with pytest.raises(portable_update.PortableApplyError,
+                       match="interrupted"):
+        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1",
+                                         pc.sha256_file(zip_path))
+    assert not temp_copy.exists()
+
+
 def test_locked_temp_copy_refuses_with_running_copy_hint(tree, monkeypatch):
     """A copy locked for execution defeats the temp write; the refusal says
     what to look for instead of a bare Windows copy error. The locked exe
