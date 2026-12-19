@@ -414,6 +414,29 @@ def test_updater_run_lock_serializes_runs_and_releases_on_exit(
         pass
 
 
+def test_autostart_run_lock_serializes_on_the_shared_value_name(
+        tmp_path, monkeypatch):
+    """Every portable copy shares one Run value name, so the lock is keyed by
+    that name (not by any app folder): a second holder waits out the bound and
+    reports busy, while another value name never serializes."""
+    monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(pc, "AUTOSTART_LOCK_WAIT_S", 0.05)
+    value_name = "ShamsiTray Portable"
+    if os.name == "nt":
+        assert pc.autostart_lock_path(value_name) == \
+            pc.autostart_lock_path("shamsitray portable")
+    assert pc.autostart_lock_path(value_name) != \
+        pc.autostart_lock_path("ShamsiTray")
+    with pc.autostart_run_lock(value_name):
+        with pytest.raises(pc.AutostartBusyError):
+            with pc.autostart_run_lock(value_name):
+                pass
+        with pc.autostart_run_lock("ShamsiTray"):
+            pass
+    with pc.autostart_run_lock(value_name):
+        pass
+
+
 def test_readiness_token_round_trip_and_validation(tmp_path, monkeypatch):
     temp_dir = tmp_path / "Temp"
     temp_dir.mkdir()

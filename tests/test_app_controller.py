@@ -1857,6 +1857,94 @@ def test_startup_executable_value_frozen_uses_executable(monkeypatch):
     assert controller_module._startup_executable_value() == '"C:\\Program Files\\ShamsiTray\\ShamsiTray.exe"'
 
 
+def _win_short_path(path):
+    """The 8.3 spelling of `path`, or None when the volume has none."""
+    import ctypes
+    import os
+
+    if os.name != "nt":
+        return None
+    buf = ctypes.create_unicode_buffer(32768)
+    n = ctypes.windll.kernel32.GetShortPathNameW(
+        str(path), buf, len(buf))
+    if not n:
+        return None
+    short = buf.value
+    if os.path.normcase(short) == os.path.normcase(str(path)):
+        return None
+    return short
+
+
+def test_same_startup_executable_accepts_spelling_variants():
+    import os
+
+    exe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "x.exe")
+    expected = f'"{exe}"'
+    assert controller_module._same_startup_executable(f'"{exe}"', expected)
+    assert controller_module._same_startup_executable(
+        str(exe).upper() if os.name == "nt" else exe, expected)
+    assert controller_module._same_startup_executable(
+        str(exe).replace("\\", "/"), expected)
+
+
+def test_same_startup_executable_resolves_short_and_long_spellings(tmp_path):
+    """An 8.3 spelling of this copy's exe is still this copy's entry."""
+    exe = tmp_path / "ShamsiTray.exe"
+    exe.write_bytes(b"MZ")
+    short = _win_short_path(exe)
+    if short is None:
+        pytest.skip("this volume has no 8.3 short names")
+
+    assert controller_module._same_startup_executable(f'"{short}"', f'"{exe}"')
+    assert controller_module._same_startup_executable(f'"{exe}"', f'"{short}"')
+
+
+def test_same_startup_executable_rejects_a_different_existing_copy(tmp_path):
+    one = tmp_path / "One" / "ShamsiTray.exe"
+    two = tmp_path / "Two" / "ShamsiTray.exe"
+    for exe in (one, two):
+        exe.parent.mkdir()
+        exe.write_bytes(b"MZ")
+
+    assert not controller_module._same_startup_executable(
+        f'"{one}"', f'"{two}"')
+
+
+def test_same_startup_executable_is_conservative_for_missing_paths(tmp_path):
+    """An entry whose identity cannot be established is never treated as ours
+    (the portable OFF must not delete another copy's unknown entry)."""
+    missing_one = tmp_path / "Gone" / "ShamsiTray.exe"
+    missing_two = tmp_path / "Other" / "ShamsiTray.exe"
+
+    assert not controller_module._same_startup_executable(
+        f'"{missing_one}"', f'"{missing_two}"')
+    assert controller_module._same_startup_executable(
+        f'"{missing_one}"', f'"{missing_one}"')
+
+
+def test_portable_autostart_op_refuses_while_the_shared_lock_is_held(
+        tray, fake_startup_registry, monkeypatch):
+    """The host-wide autostart lock serializes Run-value reads/writes across
+    copies; while another holder keeps it past the bounded wait the op
+    refuses (False) and touches neither the registry nor the value."""
+    import portable_common as pc
+
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    monkeypatch.setattr(pc, "AUTOSTART_LOCK_WAIT_S", 0.05)
+    fake_startup_registry.value = _executable_value()
+    fake_startup_registry.reset()
+
+    with pc.autostart_run_lock(APP_CONFIG.AUTOSTART_RUN_VALUE_NAME):
+        assert tray._set_startup_registry(False) is False
+        assert tray._set_startup_registry(True) is False
+
+    assert fake_startup_registry.value == _executable_value()
+    assert fake_startup_registry.deletes == 0
+    assert fake_startup_registry.writes == []
+    assert fake_startup_registry.reads == 0
+
+
 # --- windows lifecycle --------------------------------------------------------------------
 
 

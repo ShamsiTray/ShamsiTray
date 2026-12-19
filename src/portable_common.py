@@ -165,6 +165,38 @@ class UpdaterBusyError(RuntimeError):
     """Another updater run already holds this app folder's serialization lock."""
 
 
+class AutostartBusyError(RuntimeError):
+    """Another copy holds the host-wide autostart lock past the bounded wait."""
+
+
+def _try_os_lock(fd: int) -> bool:
+    """Take an exclusive non-blocking byte-range lock, or report it busy."""
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _release_os_lock(fd: int) -> None:
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
 def updater_lock_path(app_dir) -> Path:
     """The per-app-folder updater serialization lock (inside the temp dir)."""
     canonical = os.path.normcase(
@@ -190,32 +222,62 @@ def updater_run_lock(app_dir):
     fd = os.open(os.fspath(path), os.O_CREAT | os.O_RDWR, 0o600)
     locked = False
     try:
-        try:
-            os.lseek(fd, 0, os.SEEK_SET)
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            locked = True
-        except OSError:
+        if not _try_os_lock(fd):
             raise UpdaterBusyError(
                 "another update is already running for this app folder - "
-                "wait for it to finish and check for updates again") from None
+                "wait for it to finish and check for updates again")
+        locked = True
         yield path
     finally:
         if locked:
-            try:
-                os.lseek(fd, 0, os.SEEK_SET)
-                if os.name == "nt":
-                    import msvcrt
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
+            _release_os_lock(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+# --- autostart serialization --------------------------------------------------
+# Every portable copy on the host shares one autostart Run value name, so the
+# read-check-write/delete sequence around it must be serialized ACROSS
+# processes: copy A's OFF must never read its own value and then delete a
+# value copy B just wrote. The lock is keyed by the value name (not the app
+# folder) and lives in the machine's temp dir, like the updater's.
+AUTOSTART_LOCK_WAIT_S = 2.0
+_AUTOSTART_LOCK_POLL_S = 0.02
+
+
+def autostart_lock_path(value_name: str) -> Path:
+    """The host-wide lock for one shared autostart Run value name."""
+    canonical = os.path.normcase(os.path.normpath(str(value_name).strip()))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / f"ShamsiTray-autostart-{digest}.lock"
+
+
+@contextmanager
+def autostart_run_lock(value_name: str):
+    """Serialize autostart Run-value mutations across every copy on the host.
+
+    A bounded wait absorbs a copy that is just finishing its own operation; a
+    holder that outlives the wait raises `AutostartBusyError` so the caller
+    refuses the operation instead of interleaving with it.
+    """
+    path = autostart_lock_path(value_name)
+    fd = os.open(os.fspath(path), os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        deadline = time.monotonic() + AUTOSTART_LOCK_WAIT_S
+        while not _try_os_lock(fd):
+            if time.monotonic() >= deadline:
+                raise AutostartBusyError(
+                    "another copy is updating the autostart entry; try again "
+                    "in a moment")
+            time.sleep(_AUTOSTART_LOCK_POLL_S)
+        locked = True
+        yield path
+    finally:
+        if locked:
+            _release_os_lock(fd)
         try:
             os.close(fd)
         except OSError:
