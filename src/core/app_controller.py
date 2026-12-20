@@ -859,7 +859,7 @@ class SystemTrayIcon(QSystemTrayIcon):
             logger.error(f"Portable update apply refused: {e}")
             ConfirmDialog.notify(
                 None, "بروزرسانی", "بروزرسانی اعمال نشد.",
-                detail=str(e), danger=True,
+                detail=e.user_message, danger=True,
                 glyph=APP_CONFIG.FAS.FA_CIRCLE_EXCLAMATION,
                 screen=self._tray_screen())
             return
