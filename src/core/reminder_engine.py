@@ -165,11 +165,11 @@ def reminder_fire_at(key: str, reminder: dict,
     occurrence = next_occurrence_jdate(key, today)
     if occurrence is None:
         return None
-    # A lead can reach back past a month or a year boundary; jdatetime's
-    # timedelta arithmetic carries the clamp semantics of the occurrence
-    # itself - the lead subtracts whole days from the clamped date.
-    fire_date = occurrence - timedelta(days=days_before)
-    return datetime.combine(fire_date.togregorian(), clock)
+    # A lead can reach back past a month or a year boundary; the lead
+    # subtracts in the Gregorian calendar, which represents the whole allowed
+    # lead from jdatetime's MINYEAR date where Jalali subtraction would raise.
+    return (datetime.combine(occurrence.togregorian(), clock)
+            - timedelta(days=days_before))
 
 
 def is_late(fire_at: datetime, now: datetime) -> bool:

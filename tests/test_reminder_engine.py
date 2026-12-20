@@ -58,6 +58,35 @@ def test_fire_at_yearly_30_esfand_non_leap_clamps():
     assert leap.date() == jdatetime.date(1403, 12, 30).togregorian()
 
 
+def test_fire_at_lead_from_jalali_min_year_subtracts_in_gregorian():
+    """The store's minimum accepted date with a valid lead must not underflow
+    jdatetime.MINYEAR; the lead subtracts in the Gregorian calendar instead."""
+    key = "0001-01-01"
+    reminder = _entry(1, "09:00")
+    assert engine.reminder_fire_at(key, reminder, today=TODAY) == datetime(622, 3, 20, 9, 0)
+
+
+def test_min_year_lead_does_not_abort_due_or_born_ack():
+    """A min-year reminder must not raise out of the store-wide scans and drop
+    the other reminders in the mapping."""
+    today = jdatetime.date(1, 1, 1)
+    now = datetime(622, 3, 20, 9, 5)
+    events = {
+        "0001-01-01": {"text": "a", "recurrence": "none",
+                       "remove_after_finish": False,
+                       "reminder": _entry(1, "09:00")},
+        "0000-01-02": {"text": "b", "recurrence": "yearly",
+                       "remove_after_finish": False,
+                       "reminder": _entry(2, "09:00")},
+    }
+    due = engine.due_reminders(events, now, today=today)
+    assert {row.key for row in due} == {"0001-01-01", "0000-01-02"}
+    born = engine.newly_armed_past(
+        {}, {key: entry["reminder"] for key, entry in events.items()},
+        now, today=today)
+    assert len(born) == 2
+
+
 def test_fire_at_none_without_reminder_or_occurrence():
     assert engine.reminder_fire_at("1404-07-18", None, today=TODAY) is None
     assert engine.reminder_fire_at("garbage", REMINDER, today=TODAY) is None
