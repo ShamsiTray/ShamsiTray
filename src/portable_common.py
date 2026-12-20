@@ -1299,7 +1299,9 @@ def heal_interrupted_update(app_dir,
     # liveness while holding that protection, so a new updater's marker is
     # never removed on a stale observation. A busy lock means a live run
     # owns the folder and its marker is left for that run / a later boot.
-    if update_owner_path(app_dir).is_file():
+    # A failed restore keeps the marker: it may be the only provenance
+    # tying the backup's Data to this copy, so the next boot can retry.
+    if not data_error and update_owner_path(app_dir).is_file():
         try:
             with updater_run_lock(app_dir):
                 if not live_update_owner(app_dir):

@@ -757,10 +757,15 @@ def test_heal_is_a_no_op_without_the_portable_marker(tmp_path):
             / pc.PENDING_UPDATE_FILE).is_file()
 
 
-def test_heal_names_the_failure_when_the_restore_rename_fails(tmp_path):
+def test_heal_names_the_failure_when_the_restore_rename_fails(
+        tmp_path, monkeypatch):
     """A non-directory standing at Data (a crash left a file) defeats the
-    rename; the heal reports it as data_error instead of clobbering, and
-    the backup stays exactly as it was."""
+    rename; the heal reports it as data_error instead of clobbering, keeps
+    the ownership marker as provenance for the next boot, and the backup
+    stays exactly as it was. Once the obstacle is cleared the retry
+    restores the store and clears the marker."""
+    monkeypatch.setattr(pc, "APPLY_SETTLE_POLL_S", 0.01)
+    monkeypatch.setattr(pc, "APPLY_SETTLE_HOLD_S", 0.01)
     app = _portable_tree(tmp_path)
     (app / pc.PORTABLE_DATA_DIR_NAME).write_text("not a dir", encoding="utf-8")
     backup_data = tmp_path / "ShamsiTray.old" / pc.PORTABLE_DATA_DIR_NAME
@@ -775,6 +780,18 @@ def test_heal_names_the_failure_when_the_restore_rename_fails(tmp_path):
     assert result.data_error
     assert (app / pc.PORTABLE_DATA_DIR_NAME).is_file()   # untouched
     assert (backup_data / "settings.json").is_file()     # untouched
+    assert pc.update_owner_path(app).is_file()           # provenance kept
+    assert pc._read_update_owner(app) is not None
+
+    (app / pc.PORTABLE_DATA_DIR_NAME).unlink()
+
+    retry = pc.heal_interrupted_update(app)
+
+    assert retry.data_restored is True
+    assert retry.data_error == ""
+    assert (app / pc.PORTABLE_DATA_DIR_NAME / "settings.json").read_text(
+        encoding="utf-8") == '{"k":3}'
+    assert not pc.update_owner_path(app).exists()
 
 
 def test_heal_leaves_an_unverified_backup_data_folder_untouched(
