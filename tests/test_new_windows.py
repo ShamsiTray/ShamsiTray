@@ -586,6 +586,59 @@ def test_manager_moving_the_date_reanchors_the_event(manager):
     assert list(manager.user_events) == ["0000-00-15"]
 
 
+def test_manager_edit_preserves_an_imported_reminder(manager):
+    """The editor has no reminder controls yet, so a text-only edit must keep
+    the stored entry's reminder through the whole-record upsert and save."""
+    import json
+    reminder = {"days_before": 2, "time": "09:00"}
+    manager.user_events["1405-09-01"] = {
+        "text": "دارو", "recurrence": RECURRENCE_NONE,
+        "remove_after_finish": False, "reminder": reminder,
+    }
+    manager._on_edit_requested("1405-09-01")
+    manager._on_edit_saved("داروی جدید", RECURRENCE_NONE, False)
+
+    saved = json.loads(APP_CONFIG.USER_EVENTS_FILE_PATH.read_text(encoding="utf-8"))
+    entry = saved["events"]["1405-09-01"]
+    assert entry["text"] == "داروی جدید"
+    assert entry["reminder"] == reminder
+
+
+def test_manager_recurrence_change_keeps_the_events_own_reminder(manager):
+    reminder = {"days_before": 0, "time": "18:30", "daily": True}
+    manager.user_events["1405-08-01"] = {
+        "text": "یادآوری", "recurrence": RECURRENCE_NONE,
+        "remove_after_finish": False, "reminder": reminder,
+    }
+    manager._on_edit_requested("1405-08-01")
+    manager._on_edit_saved("یادآوری", RECURRENCE_YEARLY, False)
+
+    assert list(manager.user_events) == ["0000-08-01"]
+    assert manager.user_events["0000-08-01"]["reminder"] == reminder
+
+
+def test_manager_move_keeps_the_source_reminder_not_the_replaced_events(manager, monkeypatch):
+    """Moving onto a reminded event replaces it; the surviving entry carries
+    the edited event's reminder, never the collision target's."""
+    monkeypatch.setattr(manager, "_confirm_replace", lambda keys: True)
+    source_reminder = {"days_before": 5, "time": "08:00"}
+    manager.user_events["0000-08-01"] = {
+        "text": "هدف", "recurrence": RECURRENCE_YEARLY,
+        "remove_after_finish": False,
+        "reminder": {"days_before": 1, "time": "10:00"},
+    }
+    manager.user_events["1405-09-01"] = {
+        "text": "منبع", "recurrence": RECURRENCE_NONE,
+        "remove_after_finish": False, "reminder": source_reminder,
+    }
+    manager._on_edit_requested("1405-09-01")
+    manager.event_input_widget.event_date = lambda: jdatetime.date(1405, 8, 1)
+    manager._on_edit_saved("منبع", RECURRENCE_NONE, False)
+
+    assert list(manager.user_events) == ["1405-08-01"]
+    assert manager.user_events["1405-08-01"]["reminder"] == source_reminder
+
+
 def test_event_date_labels():
     assert "هر سال" in _event_date_label("0000-05-05")
     assert "هر ماه" in _event_date_label("0000-00-05")
