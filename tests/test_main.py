@@ -549,6 +549,45 @@ def test_main_refuses_an_unverified_backup_and_explains(
     assert "no ownership evidence" in boot_log.read_text(encoding="utf-8")
 
 
+def test_main_unverified_backup_with_occupied_data_names_the_move(
+        stubbed, monkeypatch, tmp_path):
+    """When something already stands at Data, the unverified-backup notice
+    says to move it aside without deleting it before moving the backup's
+    Data, while still warning that the backup's provenance is unverified."""
+    app_dir = _portable_app_dir(tmp_path)
+    _stub_portable_flavor(monkeypatch, app_dir)
+    live_data = app_dir / portable_common.PORTABLE_DATA_DIR_NAME
+    live_data.write_text("occupied", encoding="utf-8")
+    backup_data = app_dir.parent / "ShamsiTray.old" \
+        / portable_common.PORTABLE_DATA_DIR_NAME
+    backup_data.mkdir(parents=True)
+    (backup_data / "settings.json").write_text('{"k":11}', encoding="utf-8")
+    ensure_calls = []
+    monkeypatch.setattr(
+        APP_CONFIG, "ensure_user_data_dirs",
+        lambda: ensure_calls.append(True) or False)
+    monkeypatch.setattr(main_module, "QLockFile", lambda path: _AcceptingLock())
+
+    with pytest.raises(SystemExit) as exit_info:
+        main_module.main()
+
+    assert exit_info.value.code == 1
+    assert ensure_calls == []
+    assert live_data.read_text(encoding="utf-8") == "occupied"
+    assert (backup_data / "settings.json").is_file()
+    backups = [(args, kwargs) for args, kwargs in stubbed.notifies
+               if len(args) > 2 and "ShamsiTray.old" in (
+                   args[2] + kwargs.get("detail", ""))]
+    assert len(backups) == 1
+    _args, kwargs = backups[0]
+    detail = kwargs["detail"]
+    assert kwargs.get("danger") is True
+    assert "بدون حذف کردن" in detail
+    assert "کنار بگذارید" in detail
+    assert "هیچ تغییری" in detail
+    assert "Data restore failed" not in detail
+
+
 def test_main_lock_error_unverified_backup_still_reports_it(
         stubbed, monkeypatch, tmp_path):
     """The non-contention lock-failure path applies the same provenance
