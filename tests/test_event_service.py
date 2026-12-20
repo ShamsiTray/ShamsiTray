@@ -614,8 +614,40 @@ def test_add_and_update_key_carry_reminder_through(service):
                        reminder={"days_before": 0, "time": "18:00"})
     assert service.events["1405-04-04"]["reminder"] == {"days_before": 0, "time": "18:00"}
     # Removing the reminder (None) drops the field entirely.
-    service.update_key("1405-04-04", jdatetime.date(1405, 4, 4), "edited again")
+    service.update_key("1405-04-04", jdatetime.date(1405, 4, 4), "edited again",
+                       reminder=None)
     assert "reminder" not in service.events["1405-04-04"]
+
+
+def test_omitted_reminder_preserves_existing_on_replace_edit_and_move(service):
+    """Pre-reminder callers omit the argument; that must never erase a
+    stored reminder, while explicit None still clears it."""
+    reminder = {"days_before": 1, "time": "09:00"}
+    service.add(jdatetime.date(1405, 4, 4), "with bell", reminder=reminder)
+    service.add(jdatetime.date(1405, 4, 4), "replaced same recurrence")
+    assert service.events["1405-04-04"]["reminder"] == reminder
+    service.update_key("1405-04-04", jdatetime.date(1405, 4, 4), "edited")
+    assert service.events["1405-04-04"]["reminder"] == reminder
+    service.update_key("1405-04-04", jdatetime.date(1405, 4, 4), "now monthly",
+                       RECURRENCE_MONTHLY)
+    assert "1405-04-04" not in service.events
+    assert service.events["0000-00-04"]["reminder"] == reminder
+    service.update_key("0000-00-04", jdatetime.date(1405, 4, 4), "cleared",
+                       RECURRENCE_MONTHLY, reminder=None)
+    assert "reminder" not in service.events["0000-00-04"]
+    service.add(jdatetime.date(1405, 4, 5), "with bell", reminder=reminder)
+    service.add(jdatetime.date(1405, 4, 5), "cleared add", reminder=None)
+    assert "reminder" not in service.events["1405-04-05"]
+
+
+def test_omitted_reminder_on_merge_keeps_the_edited_events_reminder(service):
+    source_reminder = {"days_before": 0, "time": "08:00"}
+    service.add(jdatetime.date(1405, 4, 4), "first", reminder=source_reminder)
+    service.add(jdatetime.date(1405, 4, 4), "second", "yearly",
+                reminder={"days_before": 1, "time": "20:00"})
+    service.update_key("1405-04-04", jdatetime.date(1405, 4, 4), "first-edit",
+                       merge_into="0000-04-04")
+    assert service.events["0000-04-04"]["reminder"] == source_reminder
 
 
 def test_service_normalizes_reminder_like_the_store(service):

@@ -59,6 +59,30 @@ from utils.event_io import (
 logger = logging.getLogger(__name__)
 
 
+class _ReminderOmitted:
+    """Sentinel marking an omitted ``reminder`` argument.
+
+    Omitted means "leave an existing reminder alone" - pre-reminder callers
+    never pass the argument. Explicit ``None`` is the caller asking to clear
+    it, so the two cannot share a default.
+    """
+    __slots__ = ()
+
+
+_REMINDER_OMITTED = _ReminderOmitted()
+
+
+def _resolve_reminder(reminder, existing_entry):
+    """The reminder a save lands on: omitted keeps the existing entry's,
+    explicit ``None`` or a malformed value clears it, a valid dict replaces
+    it."""
+    if reminder is _REMINDER_OMITTED:
+        raw = (existing_entry.get(REMINDER_FIELD)
+               if isinstance(existing_entry, dict) else None)
+        return normalize_reminder(raw)
+    return normalize_reminder(reminder)
+
+
 def _merge_text(existing: str, text: str) -> str:
     """Fold ``text`` into ``existing`` as a new line, never duplicating a line.
 
@@ -182,7 +206,7 @@ class EventService:
 
     def add(self, jdate: jdatetime.date, text: str, recurrence: str = RECURRENCE_NONE,
             remove_after_finish: bool = False,
-            reminder: Optional[dict] = None) -> bool:
+            reminder: Optional[dict] | _ReminderOmitted = _REMINDER_OMITTED) -> bool:
         """Add the event for ``jdate``, replacing the same-recurrence one if any.
 
         Keyed, not date-scoped: an existing event of the SAME recurrence is
@@ -192,8 +216,10 @@ class EventService:
 
         ``reminder`` is the optional canonical reminder dict (see
         ``normalize_reminder``); a malformed one is dropped with a warning, an
-        absent one is never written - the entry shape stays exactly what the
-        store held before reminders existed.
+        explicit ``None`` clears it, and omitting the argument preserves a
+        reminder the replaced same-recurrence entry already carried so
+        pre-reminder callers never strip one. A brand-new entry with no
+        reminder still omits the field entirely.
 
         Recurrence is validated HERE, not only in the UI: an arbitrary value
         would otherwise fall through key generation as a one-time key while
@@ -209,6 +235,7 @@ class EventService:
             return False
         snapshot = dict(self.events)
         key = self.target_key(jdate, recurrence)
+        existing = self.events.get(key)
         if recurrence != RECURRENCE_NONE:
             remove_after_finish = False
         entry = {
@@ -216,7 +243,7 @@ class EventService:
             "recurrence": recurrence,
             "remove_after_finish": remove_after_finish,
         }
-        normalized_reminder = normalize_reminder(reminder)
+        normalized_reminder = _resolve_reminder(reminder, existing)
         if normalized_reminder is not None:
             entry[REMINDER_FIELD] = normalized_reminder
         self.events[key] = entry
@@ -225,7 +252,7 @@ class EventService:
     def update_key(self, key: str, jdate: jdatetime.date, text: str,
                    recurrence: str = RECURRENCE_NONE, remove_after_finish: bool = False,
                    merge_into: Optional[str] = None,
-                   reminder: Optional[dict] = None) -> bool:
+                   reminder: Optional[dict] | _ReminderOmitted = _REMINDER_OMITTED) -> bool:
         """Edit the entry stored at ``key``, leaving every other event alone.
 
         The key-scoped sibling of :meth:`add`, for editing ONE of the events
@@ -248,12 +275,14 @@ class EventService:
         event's reminder wins on a merge, like ``remove_after_finish`` - the
         target's own reminder dies with its entry.
 
-        ``reminder`` carries through like in :meth:`add`: normalized here, and
-        omitted entirely when None.
+        ``reminder`` carries through like in :meth:`add`: normalized here, an
+        explicit ``None`` clears it, and omitting the argument preserves the
+        edited entry's own reminder even when the edit moves or merges it.
         """
         if key not in self.events:
             logger.debug(f"Ignoring edit of unknown event key {key!r}.")
             return False
+        existing = self.events.get(key)
         if not jdate:
             return False
         if not text or not text.strip():
@@ -279,7 +308,7 @@ class EventService:
             "recurrence": recurrence,
             "remove_after_finish": remove_after_finish if recurrence == RECURRENCE_NONE else False,
         }
-        normalized_reminder = normalize_reminder(reminder)
+        normalized_reminder = _resolve_reminder(reminder, existing)
         if normalized_reminder is not None:
             entry[REMINDER_FIELD] = normalized_reminder
         self.events[target_key] = entry
