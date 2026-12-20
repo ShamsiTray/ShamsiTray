@@ -763,11 +763,14 @@ def test_update_downloaded_portable_failure_notifies_and_stays(
     monkeypatch.setattr(APP_CONFIG, "APP_DIR", r"D:\ShamsiTrayPortable")
     monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
                         staticmethod(lambda *a, **k: True))
+    user_message = "پوشه موقت سیستم پیدا نشد. بروزرسانی آغاز نشد."
+    technical = "temp updater copy could not be staged (locked file)"
+    refusal = controller_module.portable_update.PortableApplyError(
+        user_message, technical)
+    assert str(refusal) == technical
     monkeypatch.setattr(
         controller_module.portable_update, "stage_and_launch",
-        lambda *a, **k: (_ for _ in ()).throw(
-            controller_module.portable_update.PortableApplyError(
-                "temp updater copy could not be staged (locked file)")))
+        lambda *a, **k: (_ for _ in ()).throw(refusal))
 
     notices = []
     monkeypatch.setattr(
@@ -785,7 +788,8 @@ def test_update_downloaded_portable_failure_notifies_and_stays(
     assert len(notices) == 1
     title, msg, detail, kwargs = notices[0]
     assert msg == "بروزرسانی اعمال نشد."
-    assert "locked file" in detail
+    assert detail == user_message
+    assert "locked file" not in detail
     assert kwargs.get("danger") is True
     assert quits == []
 
