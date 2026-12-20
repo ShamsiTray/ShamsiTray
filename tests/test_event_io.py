@@ -845,6 +845,29 @@ def test_normalize_reminder_drops_reminder_on_junk_daily():
         {"days_before": 5, "time": "09:00", "daily": "yes"}) is None
     assert event_io.normalize_reminder(
         {"days_before": 5, "time": "09:00", "daily": 1}) is None
+    assert event_io.normalize_reminder(
+        {"days_before": 5, "time": "09:00", "daily": None}) is None
+
+
+def test_dropped_reminder_counts_only_surviving_entries():
+    events, skipped, dropped = event_io.normalize_events_mapping({
+        "broken": {"text": "x", "reminder": {"days_before": 99}},
+        "1405-08-01": {"text": "kept", "reminder": {"days_before": 99}},
+    })
+    assert skipped == 1
+    assert dropped == 1
+    assert set(events) == {"1405-08-01"}
+
+
+def test_dropped_reminder_collision_keeps_only_the_winners_count():
+    events, skipped, dropped = event_io.normalize_events_mapping({
+        "1405/08/01": {"text": "bad", "reminder": {"days_before": 99}},
+        "1405-08-01": {"text": "good",
+                       "reminder": {"days_before": 1, "time": "09:00"}},
+    })
+    assert skipped == 1
+    assert dropped == 0
+    assert events["1405-08-01"]["text"] == "good"
 
 
 def test_store_roundtrips_daily_reminder(store_path):

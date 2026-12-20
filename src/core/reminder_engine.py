@@ -200,6 +200,55 @@ def fire_minute_passed(fire_at: datetime, now: datetime) -> bool:
     return minute_floor(fire_at) < minute_floor(now)
 
 
+# How many recurring rounds the occurrence scan may walk. A 30-day lead on a
+# monthly event can overlap up to three consecutive rounds (clamped month-end
+# occurrences sit as close as 29 days apart); the bound stops a pathological
+# key and leaves one round past the last candidate to prove the horizon.
+_OCCURRENCE_SCAN_MAX_ROUNDS = 6
+
+
+def _occurrence_fires_up_to(key: str, reminder: dict, today: jdatetime.date,
+                            horizon: datetime
+                            ) -> List[Tuple[jdatetime.date, int, datetime]]:
+    """Every ``(occurrence, days_before, fire_at)`` from the next occurrence
+    onward whose fire time is at or before ``horizon``.
+
+    One occurrence is not enough for a long lead on a recurring event: a
+    monthly event with a 30-day lead arms the NEXT round's fire before the
+    current occurrence passes, so both rounds can be due at once. The walk
+    steps to the next occurrence until a round's earliest chain fire is past
+    ``horizon`` (fire times only move forward with the occurrence), and stops
+    on a dead or one-time key.
+    """
+    chain = chain_days(reminder)
+    if not chain:
+        return []
+    parsed = parse_event_key(key)
+    one_time = parsed is not None and parsed[0] is not None
+    found: List[Tuple[jdatetime.date, int, datetime]] = []
+    anchor = today
+    for _ in range(_OCCURRENCE_SCAN_MAX_ROUNDS):
+        occurrence = next_occurrence_jdate(key, anchor)
+        if occurrence is None or occurrence < anchor:
+            break
+        fires: List[Tuple[int, datetime]] = []
+        for days_before in chain:
+            fire_at = reminder_fire_at(
+                key, _day_reminder(reminder, days_before), anchor)
+            if fire_at is None:
+                return []
+            fires.append((days_before, fire_at))
+        if min(fire_at for _, fire_at in fires) > horizon:
+            break
+        for days_before, fire_at in fires:
+            if fire_at <= horizon:
+                found.append((occurrence, days_before, fire_at))
+        if one_time:
+            break
+        anchor = occurrence + timedelta(days=1)
+    return found
+
+
 NEXT_FIRE_MAX_STEPS = 4
 
 
@@ -319,9 +368,10 @@ def parse_ack_id(value) -> Optional[Tuple[str, jdatetime.date, int, str]]:
 
     ``None`` when malformed - the prune drops those, it never crashes. The
     shape is checked strictly (four ``|``-separated parts, a canonical
-    ``YYYY-MM-DD`` Jalali date, days 0-30, a canonical zero-padded ``HH:MM``)
-    so the builder and the parser are two ends of one format contract: an id
-    this rejects could never have been built by :func:`ack_id`.
+    ``YYYY-MM-DD`` Jalali date, a canonical unpadded day 0-30, a canonical
+    zero-padded ``HH:MM``) so the builder and the parser are two ends of one
+    format contract: an id this rejects could never have been built by
+    :func:`ack_id`.
     """
     if not isinstance(value, str):
         return None
@@ -345,6 +395,8 @@ def parse_ack_id(value) -> Optional[Tuple[str, jdatetime.date, int, str]]:
     except ValueError:
         return None
     if not 0 <= days_before <= REMINDER_MAX_DAYS_BEFORE:
+        return None
+    if str(days_before) != days_text:
         return None
     if ":" not in time_text:
         return None
@@ -407,10 +459,12 @@ def due_reminders(events: Dict[str, dict], now: datetime,
     midnight and time-change handlers, the store-change hook and the delayed
     startup check, and every call answers the same question against the same
     facts. Reminders whose occurrence has passed are skipped, not shown as
-    late: the event itself is gone from the calendar's future. A daily
-    reminder contributes one row per DUE chain day - each day is its own
-    reminder with its own ack id, so an unacknowledged yesterday keeps its
-    row while today's fires alongside it.
+    late: the event itself is gone from the calendar's future. Every upcoming
+    round whose fire time has arrived is surfaced, including an overlapping
+    monthly round (a 30-day lead can arm the next occurrence before the
+    current one passes). A daily reminder contributes one row per DUE chain
+    day - each day is its own reminder with its own ack id, so an
+    unacknowledged yesterday keeps its row while today's fires alongside it.
 
     ``snoozed`` maps an ack id to the resurface time a «بعداً» choice stored:
     such a row is withheld while that time is still ahead of ``now`` and
@@ -427,17 +481,9 @@ def due_reminders(events: Dict[str, dict], now: datetime,
         reminder = entry.get(REMINDER_FIELD)
         if not reminder:
             continue
-        occurrence = next_occurrence_jdate(key, today)
-        if occurrence is None or occurrence < today:
-            continue
-        days_remaining = (occurrence - today).days
-        for days_before in chain_days(reminder):
-            fire_at = reminder_fire_at(
-                key, _day_reminder(reminder, days_before), today)
-            if fire_at is None:
-                break
-            if fire_at > now:
-                continue
+        for occurrence, days_before, fire_at in _occurrence_fires_up_to(
+                key, reminder, today, now):
+            days_remaining = (occurrence - today).days
             reminder_id = ack_id(key, occurrence,
                                  _day_reminder(reminder, days_before))
             if reminder_id in acked_set:
@@ -562,7 +608,11 @@ def newly_armed_past(old: Dict[str, Optional[dict]], new: Dict[str, Optional[dic
     the chain days whose fire already passed beyond the grace are born
     acknowledged, and the days still ahead fire on schedule - acking the
     whole chain here would mute the very feature the user just asked for.
+    Every upcoming round whose fire time has passed beyond the grace is
+    included, matching :func:`due_reminders`' overlapping-round scan.
     """
+    today = today or jdatetime.date.today()
+    cutoff = now - REMINDER_GRACE
     armed: List[str] = []
     for key in set(old) | set(new):
         old_reminder = old.get(key)
@@ -571,14 +621,11 @@ def newly_armed_past(old: Dict[str, Optional[dict]], new: Dict[str, Optional[dic
             continue
         if not new_reminder:
             continue
-        occurrence = next_occurrence_jdate(key, today)
-        if occurrence is None:
-            continue
-        for days_before in chain_days(new_reminder):
-            day = _day_reminder(new_reminder, days_before)
-            fire_at = reminder_fire_at(key, day, today)
-            if fire_at is None or fire_at >= now - REMINDER_GRACE:
+        for occurrence, days_before, fire_at in _occurrence_fires_up_to(
+                key, new_reminder, today, cutoff):
+            if fire_at >= cutoff:
                 continue
+            day = _day_reminder(new_reminder, days_before)
             armed.append(ack_id(key, occurrence, day))
     return armed
 
