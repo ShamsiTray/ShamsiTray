@@ -760,13 +760,16 @@ class HealResult:
     repairing, and how that wait ended) — equality ignores them so assertions
     on the repairs stay timing-free, and so do
     ``handoff_required``/``version_read_failed`` (the boot-overlapped-swap
-    verdict; callers assert them directly).
+    verdict; callers assert them directly). ``backup_unverified`` says a
+    backup sibling's Data folder exists but carries no evidence tying it to
+    this copy, so it was left untouched for the operator to sort out.
     """
     data_restored: bool = False
     data_error: str = ""
     record_consumed: bool = False
     temp_cleared: bool = False
     updater_busy: bool = False
+    backup_unverified: bool = False
     apply_wait_s: float = field(default=0.0, compare=False)
     apply_settle_reason: str = field(default="", compare=False)
     handoff_required: bool = field(default=False, compare=False)
@@ -835,6 +838,43 @@ APPLY_SETTLE_HOLD_S = 1.0
 # through both, so only a crashed stager can expose it to a boot.
 APPLY_DEAD_SAMPLES = 2
 _LIVE_RECORD_STATES = ("staged", "applying")
+_RECORD_STATES = ("staged", "applying", "failed")
+
+
+def _backup_has_installation_provenance(app_dir: Path,
+                                        backup_data: Path) -> bool:
+    """Whether this copy's update history proves the backup Data is its own.
+
+    A backup sibling's Data alone is ambiguous: another portable copy or an
+    unrelated folder can sit there. Only a validated ownership marker beside
+    this app folder, or the pending record that moved with the backup naming
+    THIS copy's deterministic updater temp name, ties it to this installation.
+    """
+    if _read_update_owner(app_dir) is not None:
+        return True
+    try:
+        record = json.loads(
+            (backup_data / PENDING_UPDATE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(record, dict):
+        return False
+    if record.get("protocol") != UPDATER_PROTOCOL_VERSION:
+        return False
+    if record.get("state") not in _RECORD_STATES:
+        return False
+    return contained_temp_path(record.get("updater_temp_path"),
+                               app_dir) is not None
+
+
+def _backup_restore_unverified(app_dir: Path) -> bool:
+    """True when only an unverified backup Data folder stands to restore."""
+    if (app_dir / PORTABLE_DATA_DIR_NAME).is_dir():
+        return False
+    backup_data = update_scratch_dirs(app_dir)[1] / PORTABLE_DATA_DIR_NAME
+    if not backup_data.is_dir():
+        return False
+    return not _backup_has_installation_provenance(app_dir, backup_data)
 
 
 def contained_temp_path(value: object,
@@ -1220,6 +1260,8 @@ def heal_interrupted_update(app_dir,
         return HealResult()
     record_path = app_dir / PORTABLE_DATA_DIR_NAME / PENDING_UPDATE_FILE
     if launched_by_updater:
+        if _backup_restore_unverified(app_dir):
+            return HealResult(backup_unverified=True)
         data_restored, data_error = _restore_data_dir(app_dir)
         return HealResult(data_restored=data_restored, data_error=data_error)
     target_version = _record_target_version(app_dir, record_path)
@@ -1241,6 +1283,15 @@ def heal_interrupted_update(app_dir,
         # wait rather than a no-signal boot. A dead-state record still on
         # disk is the updater's failed rollback, not a completed update.
         apply_settle_reason = "settled"
+    # The backup restore runs BEFORE stale-marker cleanup: the marker is one
+    # of the two pieces of ownership provenance the restore demands. An
+    # unverified backup is refused before any cleanup or record consumption
+    # so both trees stay exactly as found.
+    if _backup_restore_unverified(app_dir):
+        return HealResult(backup_unverified=True,
+                          apply_wait_s=apply_wait_s,
+                          apply_settle_reason=apply_settle_reason)
+    data_restored, data_error = _restore_data_dir(app_dir)
     # The updater settled (or is gone): a surviving ownership marker is
     # stale and would make every later boot wait again. Coordinate the
     # removal with marker publication (the updater holds the run lock from
@@ -1255,7 +1306,6 @@ def heal_interrupted_update(app_dir,
                     remove_update_owner(app_dir)
         except (UpdaterBusyError, OSError):
             pass
-    data_restored, data_error = _restore_data_dir(app_dir)
     record_consumed, temp_cleared = _consume_pending_record(app_dir)
     handoff_required, version_read_failed = _handoff_verdict(
         app_dir, apply_settle_reason, target_version, running_version,
@@ -1269,12 +1319,15 @@ def heal_interrupted_update(app_dir,
 
 
 def _restore_data_dir(app_dir: Path) -> Tuple[bool, str]:
-    """Move the backup sibling's Data into the live folder when it is absent."""
+    """Move the backup sibling's Data into the live folder when it is absent
+    and its provenance ties it to this installation."""
     data_dir = app_dir / PORTABLE_DATA_DIR_NAME
     if data_dir.is_dir():
         return False, ""
     backup_data = update_scratch_dirs(app_dir)[1] / PORTABLE_DATA_DIR_NAME
     if not backup_data.is_dir():
+        return False, ""
+    if not _backup_has_installation_provenance(app_dir, backup_data):
         return False, ""
     try:
         os.rename(backup_data, data_dir)

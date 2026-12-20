@@ -95,6 +95,27 @@ def _manual_recovery_notice(app_dir) -> None:
     ConfirmDialog.notify(None, title, message, **kwargs)
 
 
+def _unverified_backup_notice_args(app_dir):
+    """The refused-restore notice: a backup sibling's Data cannot be tied to
+    this copy, so both trees stay untouched and the operator must identify
+    the right store before moving anything."""
+    _, backup = update_scratch_dirs(app_dir)
+    detail = (f"یک پوشه {PORTABLE_DATA_DIR_NAME} در {backup} وجود دارد، اما "
+              "معلوم نیست به همین نسخه از برنامه تعلق داشته باشد. برای "
+              "جلوگیری از بازیابی اشتباه، هیچ تغییری در پوشه برنامه و پوشه "
+              "پشتیبان داده نشد. برنامه را ببندید، محتویات پوشه پشتیبان را "
+              "بررسی کنید و فقط اگر مربوط به همین نسخه است، پوشه "
+              f"{PORTABLE_DATA_DIR_NAME} آن را به پوشه برنامه منتقل کنید.")
+    return ("بازیابی داده ها", "پوشه پشتیبان قابل تأیید نیست.",
+            {"detail": detail, "danger": True,
+             "glyph": APP_CONFIG.FAS.FA_CIRCLE_EXCLAMATION})
+
+
+def _unverified_backup_notice(app_dir) -> None:
+    title, message, kwargs = _unverified_backup_notice_args(app_dir)
+    ConfirmDialog.notify(None, title, message, **kwargs)
+
+
 def main():
     """Initialize and run the ShamsiTray application."""
 
@@ -159,6 +180,17 @@ def main():
                 if heal is not None and heal.updater_busy:
                     # The updater still owns the mid-swap tree; leave every file
                     # untouched and exit without creating Data.
+                    sys.exit(1)
+                if heal is not None and heal.backup_unverified:
+                    # A backup sibling exists without ownership evidence:
+                    # leave both trees untouched instead of adopting a store
+                    # that may belong to another copy.
+                    record_boot_failure(
+                        "portable boot heal: backup Data left untouched "
+                        "(no ownership evidence tied to this copy).")
+                    if ready_token is None:
+                        app = _ensure_qapp(app)
+                        _unverified_backup_notice(APP_CONFIG.APP_DIR)
                     sys.exit(1)
                 if heal is not None and heal.data_error:
                     # Leave Data absent so a later boot can retry the restore.
@@ -250,6 +282,19 @@ def main():
         # the mid-swap tree and may resume at any moment. Exit nonzero without
         # restoring, consuming, logging into or creating Data so the swap
         # is not disturbed; the next launch retries the heal.
+        sys.exit(1)
+    if heal is not None and heal.backup_unverified:
+        # A backup sibling exists without ownership evidence: leave both
+        # trees untouched and exit before ensure can create a replacement
+        # Data folder. A manual launch tells the operator to identify the
+        # right store; an updater-launched boot exits without a signal or a
+        # modal notice.
+        record_boot_failure(
+            "portable boot heal: backup Data left untouched "
+            "(no ownership evidence tied to this copy).")
+        if not launched_by_updater:
+            app = _ensure_qapp(app)
+            _unverified_backup_notice(APP_CONFIG.APP_DIR)
         sys.exit(1)
     if heal is not None and heal.handoff_required:
         # This boot healed AFTER the updater's swap: the tree on disk holds
