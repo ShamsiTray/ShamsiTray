@@ -759,6 +759,8 @@ def test_heal_names_the_failure_when_the_restore_rename_fails(tmp_path):
     backup_data = tmp_path / "ShamsiTray.old" / pc.PORTABLE_DATA_DIR_NAME
     backup_data.mkdir(parents=True)
     (backup_data / "settings.json").write_text('{"k":3}', encoding="utf-8")
+    # The restore only trusts a backup tied to this copy via its marker.
+    pc.write_update_owner(app, pc.updater_copy_path(app), "2.0.0.1")
 
     result = pc.heal_interrupted_update(app)
 
@@ -766,6 +768,128 @@ def test_heal_names_the_failure_when_the_restore_rename_fails(tmp_path):
     assert result.data_error
     assert (app / pc.PORTABLE_DATA_DIR_NAME).is_file()   # untouched
     assert (backup_data / "settings.json").is_file()     # untouched
+
+
+def test_heal_leaves_an_unverified_backup_data_folder_untouched(
+        tmp_path, monkeypatch):
+    """A fresh marked copy has no Data; an unrelated Data folder under the
+    derived backup sibling name carries no marker or record tying it to this
+    copy, so the heal refuses to adopt it and leaves both trees alone."""
+    app = _portable_tree(tmp_path)
+    backup_data = tmp_path / "ShamsiTray.old" / pc.PORTABLE_DATA_DIR_NAME
+    backup_data.mkdir(parents=True)
+    (backup_data / "settings.json").write_text('{"unrelated":true}',
+                                               encoding="utf-8")
+
+    result = pc.heal_interrupted_update(app)
+
+    assert result == pc.HealResult(backup_unverified=True)
+    assert not (app / pc.PORTABLE_DATA_DIR_NAME).exists()
+    assert (backup_data / "settings.json").read_text(
+        encoding="utf-8") == '{"unrelated":true}'
+
+
+def test_heal_rejects_a_backup_record_tied_to_another_copy(
+        tmp_path, monkeypatch):
+    """A pending record inside the backup only proves ownership when its
+    updater temp path carries THIS copy's deterministic name; a record from
+    another copy leaves the backup untouched."""
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(pc, "shared_temp_dir", lambda: temp_dir)
+    app = _portable_tree(tmp_path)
+    other = _portable_tree(tmp_path, "OtherApp")
+    backup_data = tmp_path / "ShamsiTray.old" / pc.PORTABLE_DATA_DIR_NAME
+    backup_data.mkdir(parents=True)
+    (backup_data / "settings.json").write_text('{"k":4}', encoding="utf-8")
+    record = {
+        "protocol": pc.UPDATER_PROTOCOL_VERSION, "state": "staged",
+        "target_version": "2.0.0.1", "zip_sha256": "0" * 64,
+        "zip_path": r"C:\Downloads\ShamsiTrayPortable-2.0.0.1.zip",
+        "updater_temp_path": str(pc.updater_copy_path(other)),
+        "attempts": 0, "pid": 1234,
+    }
+    (backup_data / pc.PENDING_UPDATE_FILE).write_text(
+        json.dumps(record), encoding="utf-8")
+
+    result = pc.heal_interrupted_update(app)
+
+    assert result.backup_unverified is True
+    assert result.data_restored is False
+    assert not (app / pc.PORTABLE_DATA_DIR_NAME).exists()
+    assert (backup_data / "settings.json").is_file()
+
+
+def test_heal_rejects_a_backup_record_without_the_current_protocol(
+        tmp_path, monkeypatch):
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(pc, "shared_temp_dir", lambda: temp_dir)
+    app = _portable_tree(tmp_path)
+    backup_data = tmp_path / "ShamsiTray.old" / pc.PORTABLE_DATA_DIR_NAME
+    backup_data.mkdir(parents=True)
+    (backup_data / "settings.json").write_text('{"k":5}', encoding="utf-8")
+    record = {"protocol": pc.UPDATER_PROTOCOL_VERSION + 1, "state": "staged",
+              "updater_temp_path": str(pc.updater_copy_path(app))}
+    (backup_data / pc.PENDING_UPDATE_FILE).write_text(
+        json.dumps(record), encoding="utf-8")
+
+    result = pc.heal_interrupted_update(app)
+
+    assert result.backup_unverified is True
+    assert not (app / pc.PORTABLE_DATA_DIR_NAME).exists()
+    assert (backup_data / pc.PENDING_UPDATE_FILE).is_file()
+
+
+def test_heal_rejects_a_marker_naming_another_copies_temp_updater(
+        tmp_path, monkeypatch):
+    """A marker beside this app folder whose temp path carries another
+    copy's identity is not provenance, and the refused boot leaves it and
+    the unrelated backup untouched."""
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(pc, "shared_temp_dir", lambda: temp_dir)
+    app = _portable_tree(tmp_path)
+    other = _portable_tree(tmp_path, "OtherApp")
+    backup_data = tmp_path / "ShamsiTray.old" / pc.PORTABLE_DATA_DIR_NAME
+    backup_data.mkdir(parents=True)
+    (backup_data / "settings.json").write_text('{"k":9}', encoding="utf-8")
+    pc.write_update_owner(app, pc.updater_copy_path(other), "2.0.0.1")
+
+    result = pc.heal_interrupted_update(app)
+
+    assert result.backup_unverified is True
+    assert not (app / pc.PORTABLE_DATA_DIR_NAME).exists()
+    assert (backup_data / "settings.json").is_file()
+    assert pc.update_owner_path(app).is_file()
+
+
+def test_a_valid_ownership_marker_restores_its_backup_data(
+        tmp_path, monkeypatch):
+    """The marker beside the app names this copy's deterministic updater
+    copy and is honest provenance for the swap's backup, even after the
+    pending record rotated out of the backup; the stale marker is cleared
+    once the store is home."""
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(pc, "shared_temp_dir", lambda: temp_dir)
+    app = _portable_tree(tmp_path)
+    backup_data = tmp_path / "ShamsiTray.old" / pc.PORTABLE_DATA_DIR_NAME
+    backup_data.mkdir(parents=True)
+    (backup_data / "settings.json").write_text('{"k":6}', encoding="utf-8")
+    temp_copy = pc.updater_copy_path(app)
+    temp_copy.write_bytes(b"MZ-copy")
+    pc.write_update_owner(app, temp_copy, "2.0.0.1")
+    monkeypatch.setattr(pc, "_updater_process_alive", lambda path: False)
+
+    result = pc.heal_interrupted_update(app)
+
+    assert result.backup_unverified is False
+    assert result.data_restored is True
+    assert (app / pc.PORTABLE_DATA_DIR_NAME / "settings.json").read_text(
+        encoding="utf-8") == '{"k":6}'
+    assert not (backup_data / "settings.json").exists()
+    assert not pc.update_owner_path(app).exists()
 
 
 def test_heal_consumes_an_unreadable_record_without_inventing_a_temp(
