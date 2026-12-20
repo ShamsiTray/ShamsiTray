@@ -221,17 +221,25 @@ def test_within_grace_still_fires_normally():
 
 
 def test_hint_predicate_is_superset_of_born_ack():
-    """Wherever born-ack would fire, the hint is already showing - so
-    enforcement can never precede a visible warning."""
+    """Wherever born-ack fires, the card row is due and the editor's past
+    hint is showing - enforcement can never precede a visible warning."""
+    key = "1404-07-18"
+    reminder = {"days_before": 0, "time": "12:00"}  # fires at NOON
+    events = _events(key, reminder=reminder)
     offsets = [timedelta(0), timedelta(minutes=1), engine.REMINDER_GRACE,
-               engine.REMINDER_GRACE + timedelta(seconds=1), timedelta(hours=1),
-               timedelta(days=1), timedelta(days=-1)]
+               engine.REMINDER_GRACE + timedelta(seconds=1),
+               timedelta(hours=1), timedelta(days=1), timedelta(days=-1)]
     for offset in offsets:
-        fire_at = NOON - offset
-        hint_shows = fire_at <= NOON
-        born_acks = fire_at < NOON - engine.REMINDER_GRACE
-        if born_acks:
-            assert hint_shows, f"born-ack without hint at offset {offset}"
+        now = NOON + offset
+        born = engine.newly_armed_past({}, {key: reminder}, now, today=TODAY)
+        due_ids = {row.ack_id for row in engine.due_reminders(
+            events, now, today=TODAY)}
+        if born:
+            assert engine.fire_minute_passed(NOON, now), \
+                f"born-ack without recall hint at offset {offset}"
+            assert engine.is_late(NOON, now)
+            assert set(born) <= due_ids, \
+                f"born-ack without a due card row at offset {offset}"
 
 
 # --- ack ids -----------------------------------------------------------------
@@ -281,6 +289,8 @@ def test_ack_id_differs_after_settings_change():
     "1404-07-18|1404-7-18|0|09:00",     # non-canonical date
     "1404-07-18|1404-07-18|31|09:00",   # days beyond the bound
     "1404-07-18|1404-07-18|-1|09:00",   # negative lead
+    "1404-07-18|1404-07-18|+0|09:00",   # signed day spelling
+    "1404-07-18|1404-07-18|00|09:00",   # zero-padded day spelling
     "1404-07-18|1404-07-18|0|24:00",    # hour 24
     "1404-07-18|1404-07-18|0|9:00",     # non-canonical clock
     "1404-07-18|1404-07-18|0|0900",     # missing colon
@@ -475,6 +485,35 @@ def test_due_expands_the_chain_one_row_per_due_day():
     due = engine.due_reminders(events, NOON, today=TODAY)
     assert [row.ack_id for row in due] == ["1404-07-20|1404-07-20|2|09:00"]
     assert all(row.days_remaining == 2 for row in due)
+
+
+def test_due_includes_an_overlapping_monthly_round():
+    """A 30-day lead on a monthly day-1 event on Aban 1 at noon: this
+    round's fire was a month ago and next round's fire was this morning, so
+    both occurrences are due at once and carry their own ack ids."""
+    today = jdatetime.date(1404, 8, 1)
+    now = datetime.combine(today.togregorian(), time(12, 0))
+    reminder = _entry(30, "09:00")
+    events = _events("0000-00-01", reminder=reminder)
+    due = engine.due_reminders(events, now, today=today)
+    assert [row.occurrence for row in due] == [
+        jdatetime.date(1404, 8, 1), jdatetime.date(1404, 9, 1)]
+    assert [row.ack_id for row in due] == [
+        "0000-00-01|1404-08-01|30|09:00",
+        "0000-00-01|1404-09-01|30|09:00"]
+    one = engine.due_reminders(events, now, [due[0].ack_id], today=today)
+    assert [row.occurrence for row in one] == [jdatetime.date(1404, 9, 1)]
+
+
+def test_newly_armed_past_born_acks_every_overlapping_round():
+    today = jdatetime.date(1404, 8, 1)
+    now = datetime.combine(today.togregorian(), time(12, 0))
+    reminder = _entry(30, "09:00")
+    born = engine.newly_armed_past({}, {"0000-00-01": reminder}, now,
+                                   today=today)
+    assert born == [
+        "0000-00-01|1404-08-01|30|09:00",
+        "0000-00-01|1404-09-01|30|09:00"]
 
 
 def test_acking_a_chain_day_never_suppresses_the_next():

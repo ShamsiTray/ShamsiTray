@@ -583,10 +583,14 @@ def normalize_reminder(value) -> Optional[dict]:
     if hhmm is None:
         logger.warning(f"Dropping malformed reminder {value!r}.")
         return None
-    daily = value.get(REMINDER_DAILY_FIELD)
-    if daily is not None and type(daily) is not bool:
-        logger.warning(f"Dropping malformed reminder {value!r}.")
-        return None
+    daily_present = REMINDER_DAILY_FIELD in value
+    if daily_present:
+        daily = value[REMINDER_DAILY_FIELD]
+        if type(daily) is not bool:
+            logger.warning(f"Dropping malformed reminder {value!r}.")
+            return None
+    else:
+        daily = False
     canonical = {"days_before": days_before, "time": hhmm}
     if daily:
         canonical[REMINDER_DAILY_FIELD] = True
@@ -735,7 +739,10 @@ def normalize_events_mapping(raw) -> Tuple[Dict[str, dict], int, int]:
     Returns (events, skipped, dropped_reminders): the unusable entries
     counted, plus the reminder fields that surviving entries carried
     malformed - the entry survives them by fault isolation, and the count
-    travels to the import accounting rather than being silent.
+    travels to the import accounting rather than being silent. Only the
+    reminder a surviving entry actually keeps counts: a skipped entry's
+    dropped reminder never counts, and a collision that replaces an earlier
+    entry drops that entry's drop count with it.
 
     Every surviving entry has a canonical, parseable key: unparseable keys (and
     legacy slash formats after normalization) go through ``normalize_event_key``,
@@ -757,12 +764,11 @@ def normalize_events_mapping(raw) -> Tuple[Dict[str, dict], int, int]:
     if not isinstance(raw, dict):
         return {}, 1 if raw is not None else 0, 0
     events: Dict[str, dict] = {}
+    dropped_keys = set()
     skipped = 0
     dropped_reminders = 0
     for key, value in raw.items():
         entry, reminder_dropped = normalize_event_entry(value)
-        if reminder_dropped:
-            dropped_reminders += 1
         canonical_key = normalize_event_key(key) if entry is not None else None
         if entry is None or canonical_key is None:
             skipped += 1
@@ -785,9 +791,15 @@ def normalize_events_mapping(raw) -> Tuple[Dict[str, dict], int, int]:
             # Two source entries landed on one canonical key. The loss must be
             # visible, not silent - count it and say which form won.
             skipped += 1
+            if canonical_key in dropped_keys:
+                dropped_reminders -= 1
+                dropped_keys.discard(canonical_key)
             logger.warning(
                 f"User event key collision on {canonical_key!r}: entry {key!r} "
                 f"replaces an earlier normalized entry (last write wins).")
+        if reminder_dropped:
+            dropped_reminders += 1
+            dropped_keys.add(canonical_key)
         events[canonical_key] = entry
     return events, skipped, dropped_reminders
 
