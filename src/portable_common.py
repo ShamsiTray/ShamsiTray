@@ -301,29 +301,44 @@ def _local_appdata_temp() -> Path:
     return Path(buf.value) / "Temp"
 
 
+def _profile_dir() -> Path:
+    """The user profile known folder, resolved through the shell; raises
+    OSError.
+
+    Never the process environment: two launches of the same user can carry
+    different LOCALAPPDATA or USERPROFILE values, and a fallback read from
+    either would split the instance lock and the updater's readiness files
+    into different namespaces. The shell API answers per user, so every
+    process agrees.
+    """
+    if os.name != "nt":
+        return Path(tempfile.gettempdir())
+    buf = ctypes.create_unicode_buffer(32768)
+    hr = ctypes.windll.shell32.SHGetFolderPathW(
+        None, 0x0028, None, 0, buf)
+    if hr != 0 or not buf.value:
+        code = hr & 0xFFFFFFFF
+        raise OSError(
+            f"could not resolve the user profile (0x{code:08x})")
+    return Path(buf.value)
+
+
 def _fallback_temp_dir() -> Path:
     """A deterministic per-user temp folder when the shell known folder is
     unavailable.
 
-    Never the process TMP/TEMP/TMPDIR override: every launch for this user
-    must resolve one folder for the instance lock, updater lock, record
-    containment and readiness files, so a boot cannot look elsewhere and
-    mistake a live updater's signals for foreign ones. If the chosen folder
-    does not exist, the operation that needs it fails and refuses; it is
-    never silently moved to a per-launch directory.
+    Never the process TMP/TEMP/TMPDIR override, and never a process
+    environment value such as LOCALAPPDATA or USERPROFILE either: every
+    launch for this user must resolve one folder for the instance lock,
+    updater lock, record containment and readiness files, so a boot cannot
+    look elsewhere and mistake a live updater's signals for foreign ones.
+    The profile folder comes from the shell, which is per user and identical
+    for every process. If it cannot be resolved, the operation that needs it
+    fails and refuses; it is never silently moved to a per-launch directory.
     """
     if os.name != "nt":
         return Path(tempfile.gettempdir())
-    local = os.environ.get("LOCALAPPDATA")
-    if local:
-        return Path(local) / "Temp"
-    try:
-        home = Path.home()
-    except RuntimeError as e:
-        raise OSError(
-            f"could not determine the user profile for a temp folder: {e}"
-        ) from e
-    return home / "AppData" / "Local" / "Temp"
+    return _profile_dir() / "AppData" / "Local" / "Temp"
 
 
 def shared_temp_dir() -> Path:
