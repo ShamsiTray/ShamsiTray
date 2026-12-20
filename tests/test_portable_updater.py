@@ -11,6 +11,7 @@ the version reader and the process-wait seam.
 import json
 import os
 import shutil
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -52,6 +53,7 @@ class FakeProc:
         self.rc = rc
         self.signals_ready = signals_ready
         self.terminated = False
+        self.killed = False
 
     def poll(self):
         return self.rc
@@ -59,8 +61,18 @@ class FakeProc:
     def terminate(self):
         self.terminated = True
 
+    def kill(self):
+        self.killed = True
+
     def wait(self, timeout=None):
         return self.rc if self.rc is not None else 0
+
+
+class StuckProc(FakeProc):
+    """A boot whose terminate/kill never yields a confirmed exit."""
+
+    def wait(self, timeout=None):
+        raise subprocess.TimeoutExpired("ShamsiTray.exe", timeout or 0)
 
 
 class Harness:
@@ -728,10 +740,33 @@ def test_a_surviving_boot_that_never_confirms_readiness_rolls_back(staged):
 
     assert rc == um.FAILED_RESTORED_EXIT
     assert staged._proc.terminated is True
+    assert staged._proc.killed is False
     assert staged.snapshot() == before
     assert staged.read_back_record()["state"] == "failed"
     assert "did not confirm" in staged.box_text()
     assert "0 seconds" not in staged.box_text()
+
+
+def test_an_unconfirmed_termination_leaves_the_applied_tree(staged):
+    """A surviving boot that never confirms readiness is terminated; when
+    the child's exit cannot be confirmed, the updater refuses and leaves
+    the applied tree alone so no rollback moves Data under a possibly-live
+    process."""
+    staged._proc = StuckProc(rc=None, signals_ready=False)
+
+    rc = staged.run()
+
+    assert rc == um.REFUSED_EXIT
+    assert staged._proc.terminated is True
+    assert staged._proc.killed is True
+    assert (staged.app_dir / pc.APP_EXE_NAME).read_bytes() == NEW_EXE
+    assert (staged.backup_path() / pc.APP_EXE_NAME).read_bytes() == OLD_EXE
+    assert (staged.app_dir / pc.PORTABLE_DATA_DIR_NAME
+            / "settings.json").is_file()
+    assert staged.read_back_record()["state"] == "failed"
+    text = staged.box_text().lower()
+    assert "left applied" in text
+    assert "could not be confirmed exited" in text
 
 
 def test_the_ownership_marker_is_visible_during_apply_and_removed_after(

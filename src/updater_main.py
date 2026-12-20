@@ -79,6 +79,7 @@ _RENAME_RETRY_DELAY_S = 0.2
 # in _launch_confirmed.
 LAUNCH_CONFIRM_MS = 2_000
 _LAUNCH_POLL_INTERVAL_S = 0.05
+_TERMINATE_WAIT_S = 2.0
 
 # Test seam: the one Popen the updater makes (relaunching the app).
 _popen = subprocess.Popen
@@ -103,6 +104,12 @@ class _UnconfirmedContention(Exception):
     its startup checks. Another instance holds the lock; startup was not
     confirmed, so the update is left applied (never rolled back under a boot
     that may be using the tree) and reported as a refusal."""
+
+
+class _UnconfirmedLaunch(Exception):
+    """The launched copy neither confirmed readiness nor confirmed exit, so
+    the applied tree stays in place instead of rolling back under a boot
+    that may still be using it."""
 
 
 class _SwapState:
@@ -685,24 +692,31 @@ def _launch(app_dir: Path, token: str) -> Tuple[Optional[subprocess.Popen], Opti
     return proc, None
 
 
-def _terminate_launched(proc: subprocess.Popen) -> None:
-    """Stop a launched boot that failed to confirm readiness, best-effort."""
-    try:
-        terminate = getattr(proc, "terminate", None)
-        if terminate is None:
-            return
-        terminate()
-    except Exception:
-        return
-    try:
-        proc.wait(timeout=2.0)
-    except Exception:
+def _terminate_launched(proc: subprocess.Popen) -> bool:
+    """Stop a launched boot that failed to confirm readiness; True only once
+    its exit is confirmed. Terminate, then kill, each followed by a bounded
+    wait: an unconfirmed exit must never hand the tree to a rollback."""
+    def _exited() -> bool:
         try:
-            kill = getattr(proc, "kill", None)
-            if kill is not None:
-                kill()
+            return proc.poll() is not None
+        except Exception:
+            return False
+
+    for stop in ("terminate", "kill"):
+        stopper = getattr(proc, stop, None)
+        if stopper is not None:
+            try:
+                stopper()
+            except Exception:
+                pass
+        try:
+            if proc.wait(timeout=_TERMINATE_WAIT_S) is not None or _exited():
+                return True
         except Exception:
             pass
+        if _exited():
+            return True
+    return _exited()
 
 
 def _remove_ready_file(token: str) -> None:
@@ -752,9 +766,15 @@ def _launch_confirmed(proc: subprocess.Popen, token: str) -> Optional[str]:
                 _log("launched copy confirmed startup readiness")
                 return None
             if time.monotonic() >= deadline:
-                _terminate_launched(proc)
-                return (f"the updated app did not confirm it finished starting "
-                        f"within the first {_confirm_seconds()} seconds")
+                if _terminate_launched(proc):
+                    return (f"the updated app did not confirm it finished "
+                            f"starting within the first "
+                            f"{_confirm_seconds()} seconds")
+                raise _UnconfirmedLaunch(
+                    "the updated app did not confirm it finished starting "
+                    f"within the first {_confirm_seconds()} seconds and could "
+                    "not be confirmed exited - the update was left applied; "
+                    "close ShamsiTray and start it again")
             time.sleep(_LAUNCH_POLL_INTERVAL_S)
     finally:
         _remove_ready_file(token)
@@ -865,10 +885,11 @@ def _apply_update(app_dir: Path, record: dict, record_path: Path,
         return code, reason
     try:
         boot_failure = _launch_confirmed(proc, token)
-    except _UnconfirmedContention as e:
-        # Another boot may own the tree; never roll back under it. Mark the
-        # record dead so no later boot waits on this updater, and leave the
-        # applied tree for the next boot's heal to consume.
+    except (_UnconfirmedContention, _UnconfirmedLaunch) as e:
+        # Another boot may own the tree, or the launched child may still be
+        # alive using it; never roll back under it. Mark the record dead so
+        # no later boot waits on this updater, and leave the applied tree
+        # for the next boot's heal to consume.
         _log(str(e))
         _write_record(record_path, record, "failed")
         return REFUSED_EXIT, str(e)
