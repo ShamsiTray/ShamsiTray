@@ -9,13 +9,13 @@ registry store (HKCU\\Software\\ShamsiTray) to the JSON files under
 The registry keys are deliberately left in place so an upgrade can always be
 rolled back to an older app version without data loss.
 """
-import logging
 from pathlib import Path
 
 from config import APP_CONFIG
 from utils.json_settings import JsonSettings
+from utils.logger import setup_logging
 
-logger = logging.getLogger(__name__)
+logger = setup_logging(__name__)
 
 _MIGRATION_FLAG_KEY = "Migration/RegistryMigratedToJSON"
 

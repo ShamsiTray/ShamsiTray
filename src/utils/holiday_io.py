@@ -9,7 +9,6 @@ fault-isolated per entry so one malformed entry cannot wipe every holiday for
 every year.
 """
 import json
-import logging
 import os
 import shutil
 from typing import Dict, List, Optional, Tuple
@@ -18,8 +17,9 @@ import jdatetime
 
 from config import APP_CONFIG
 from utils.date_utils import to_persian_digits
+from utils.logger import setup_logging
 
-logger = logging.getLogger(__name__)
+logger = setup_logging(__name__)
 
 
 def parse_holidays(raw) -> Tuple[Dict[int, Dict[Tuple[int, int], List[str]]], int]:

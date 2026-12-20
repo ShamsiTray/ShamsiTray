@@ -36,7 +36,6 @@ save-failure notice after a rollback stays in the log, not the caller).
 Interactive mutation paths pass ``notify=True``; background cleanup passes
 ``notify=False`` and only logs.
 """
-import logging
 from typing import Callable, Dict, List, Optional
 
 import jdatetime
@@ -55,8 +54,9 @@ from utils.event_io import (
     save_user_events,
     target_key_for,
 )
+from utils.logger import setup_logging
 
-logger = logging.getLogger(__name__)
+logger = setup_logging(__name__)
 
 
 class _ReminderOmitted:
