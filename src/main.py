@@ -98,14 +98,25 @@ def _manual_recovery_notice(app_dir) -> None:
 def _unverified_backup_notice_args(app_dir):
     """The refused-restore notice: a backup sibling's Data cannot be tied to
     this copy, so both trees stay untouched and the operator must identify
-    the right store before moving anything."""
+    the right store before moving anything. A live Data path already occupying
+    the destination must be moved aside without deleting it first."""
     _, backup = update_scratch_dirs(app_dir)
+    live_data = app_dir / PORTABLE_DATA_DIR_NAME
     detail = (f"یک پوشه {PORTABLE_DATA_DIR_NAME} در {backup} وجود دارد، اما "
               "معلوم نیست به همین نسخه از برنامه تعلق داشته باشد. برای "
               "جلوگیری از بازیابی اشتباه، هیچ تغییری در پوشه برنامه و پوشه "
-              "پشتیبان داده نشد. برنامه را ببندید، محتویات پوشه پشتیبان را "
-              "بررسی کنید و فقط اگر مربوط به همین نسخه است، پوشه "
-              f"{PORTABLE_DATA_DIR_NAME} آن را به پوشه برنامه منتقل کنید.")
+              "پشتیبان داده نشد. ")
+    if live_data.exists():
+        detail += (f"برنامه را ببندید، پوشه {PORTABLE_DATA_DIR_NAME} فعلی را "
+                   "بدون حذف کردن کنار بگذارید، سپس محتویات پوشه پشتیبان را "
+                   "بررسی کنید و فقط اگر مربوط به همین نسخه است، پوشه "
+                   f"{PORTABLE_DATA_DIR_NAME} آن را به پوشه برنامه منتقل "
+                   "کنید.")
+    else:
+        detail += ("برنامه را ببندید، محتویات پوشه پشتیبان را بررسی کنید و "
+                   "فقط اگر مربوط به همین نسخه است، پوشه "
+                   f"{PORTABLE_DATA_DIR_NAME} آن را به پوشه برنامه منتقل "
+                   "کنید.")
     return ("بازیابی داده ها", "پوشه پشتیبان قابل تأیید نیست.",
             {"detail": detail, "danger": True,
              "glyph": APP_CONFIG.FAS.FA_CIRCLE_EXCLAMATION})
