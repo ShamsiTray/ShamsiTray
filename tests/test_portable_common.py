@@ -342,12 +342,19 @@ def test_await_update_ready_waits_while_the_marker_names_a_live_updater(
     assert pc._read_update_owner(app) is not None
 
     # The updater finishing removes the marker and releases the waiting boot.
-    releaser = threading.Timer(0.05, pc.remove_update_owner, (app,))
-    releaser.start()
-    try:
-        assert pc.await_update_ready(app, timeout_s=2.0) is False
-    finally:
-        releaser.join()
+    # A fake sleep performs the removal on the poller's own thread: deleting
+    # the marker from a timer thread races the poller's read on Windows
+    # (os.open without FILE_SHARE_DELETE refuses the unlink).
+    sleeps = []
+
+    def finish_updater(seconds):
+        sleeps.append(seconds)
+        assert pc.remove_update_owner(app)
+
+    monkeypatch.setattr(pc.time, "sleep", finish_updater)
+    assert pc.await_update_ready(app, timeout_s=2.0) is False
+    assert sleeps
+    monkeypatch.setattr(pc.time, "sleep", lambda seconds: None)
     assert not pc.update_owner_path(app).exists()
 
     # A stale marker whose copy no longer runs never blocks a boot; the
