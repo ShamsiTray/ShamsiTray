@@ -21,14 +21,14 @@ retries the disk write instead of hitting the equal-value early return and
 silently never persisting.
 """
 import json
-import logging
 import os
 import shutil
 from typing import Any, Optional, Set
 
 from config import APP_CONFIG
+from utils.logger import setup_logging
 
-logger = logging.getLogger(__name__)
+logger = setup_logging(__name__)
 
 # How many free names the copy fallback may try. A name claimed between the scan
 # and the exclusive open costs one attempt; the rest is slack, and running out is

@@ -62,7 +62,6 @@ group (one snooze entry per day), so «فردا» is an honest stored snooze for
 a chain day too: tomorrow the successor fires at the same clock anyway,
 and the collapse merges both into the one row they already share.
 """
-import logging
 from datetime import datetime, time, timedelta
 from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
 
@@ -76,8 +75,9 @@ from utils.event_io import (
     normalize_reminder,
     parse_event_key,
 )
+from utils.logger import setup_logging
 
-logger = logging.getLogger(__name__)
+logger = setup_logging(__name__)
 
 # The card's lateness dial, shared by its two predicates: the «گذشته» tag
 # (more than this late) and the born-ack verdict (fire_at < now - this). The

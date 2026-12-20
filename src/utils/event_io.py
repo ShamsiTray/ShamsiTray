@@ -46,7 +46,6 @@ store already reflects neither replaces events nor asks about them.
 """
 import functools
 import json
-import logging
 import os
 import re
 import unicodedata
@@ -56,8 +55,9 @@ import jdatetime
 
 from config import APP_CONFIG
 from utils.display_text import LRM, RLM
+from utils.logger import setup_logging
 
-logger = logging.getLogger(__name__)
+logger = setup_logging(__name__)
 
 # --- Store format versioning -----------------------------------------------
 EVENTS_STORE_VERSION = 2

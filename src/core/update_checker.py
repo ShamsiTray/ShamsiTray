@@ -21,7 +21,6 @@ beyond whatever bytes are still demonstrably available.
 """
 import hashlib
 import json
-import logging
 import os
 import re
 import sys
@@ -34,8 +33,14 @@ from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequ
 from config import APP_CONFIG
 from portable_common import normalize_version
 from utils import holiday_io
+from utils.logger import setup_logging
 
-logger = logging.getLogger(__name__)
+# setup_logging, not a bare getLogger: a module logger with no handlers and
+# propagate still on inherits the root's WARNING and writes nowhere, so every
+# INFO line below (which source answered a check, why a round failed) was
+# dropped in the windowed build - the log the user sends could never say
+# whether the static feed was used.
+logger = setup_logging(__name__)
 
 NETWORK_TIMEOUT_MS = 20000  # slow GitHub routes timed out at 15s too often
 DOWNLOAD_INACTIVITY_TIMEOUT_MS = 30000  # stalled-transfer watchdog

@@ -17,12 +17,12 @@ Contract used by the caller:
                   value counts as success: the desired state holds, and a stale
                   entry left behind by a failed delete must stay healable)
 """
-import logging
 from typing import Optional
 
 from config import APP_CONFIG
+from utils.logger import setup_logging
 
-logger = logging.getLogger(__name__)
+logger = setup_logging(__name__)
 
 RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 

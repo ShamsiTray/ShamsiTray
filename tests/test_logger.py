@@ -2,6 +2,7 @@
 benign-Qt-warning filter and the Qt message-handler routing."""
 import logging
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -14,14 +15,23 @@ from utils import logger as logger_module
 def fresh_shared_handlers(monkeypatch):
     """Reset the module-global shared-handler cache so handlers are rebuilt
     against the current (temp) user-data paths, and restore afterwards."""
-    original = list(logger_module._shared_handlers)
+    # What must survive: every handler already attached to a logger, which is
+    # what an import-time ``setup_logging`` left behind. Reading
+    # ``_shared_handlers`` alone answers [] here, because the autouse redirect
+    # clears it before this fixture runs - and a teardown judging against that
+    # empty list detaches the shared handlers from every module logger for the
+    # rest of the session.
+    original = {handler
+                for configured in logging.root.manager.loggerDict.values()
+                if isinstance(configured, logging.Logger)
+                for handler in configured.handlers}
     monkeypatch.setattr(logger_module, "_shared_handlers", [])
     yield
     # Detach handlers created during the test from any lingering loggers.
     for name in list(logging.root.manager.loggerDict):
         lg = logging.getLogger(name)
         for h in list(lg.handlers):
-            if h not in original:
+            if h not in original and h not in logger_module._shared_handlers:
                 lg.removeHandler(h)
                 try:
                     h.close()
@@ -91,6 +101,38 @@ def test_handler_bootstrap_pre_creates_nothing(fresh_shared_handlers,
     assert ensured == [True]
     logger.info("probe")
     assert "probe" in APP_CONFIG.LOG_FILE_PATH.read_text(encoding="utf-8")
+
+
+def test_import_time_loggers_are_re_pointed_at_the_test_sink(tmp_path):
+    """A module that configures its logger in its own body holds the handlers
+    built before the redirect fixture ran. Those must end up on this test's
+    sink: left alone they write every record of that module into the
+    developer's real rotating log for the whole run."""
+    import utils.holiday_io  # noqa: F401 - importing it is the subject
+
+    # pytest's own capture handler is attached to every non-propagating logger
+    # while a test runs, so the file handler is not necessarily the first one.
+    handlers = [h for h in logging.getLogger("utils.holiday_io").handlers
+                if isinstance(h, logging.FileHandler)]
+    assert handlers
+    assert Path(handlers[0].baseFilename) == (
+        tmp_path / "appdata" / "logs" / "shamsitray.log")
+
+
+def test_update_checker_logs_its_verdicts_to_the_shared_file(user_data):
+    """The check's own answers - which source replied, why a round failed - are
+    INFO records. A bare getLogger leaves the logger handlerless and
+    propagating into the root's WARNING, so all of them were dropped and the
+    log the user sends could not say whether the update feed was even asked."""
+    from core import update_checker
+
+    assert update_checker.logger.propagate is False
+    assert update_checker.logger.level == logging.INFO
+
+    update_checker.logger.info("update-source-probe")
+    for handler in update_checker.logger.handlers:
+        handler.flush()
+    assert "update-source-probe" in APP_CONFIG.LOG_FILE_PATH.read_text(encoding="utf-8")
 
 
 def test_setup_logging_is_idempotent(fresh_shared_handlers):
