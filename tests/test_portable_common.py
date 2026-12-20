@@ -522,7 +522,10 @@ def test_shared_temp_dir_ignores_process_temp_overrides(tmp_path, monkeypatch):
     monkeypatch.setenv("TEMP", str(other))
     monkeypatch.setenv("TMPDIR", str(other))
     monkeypatch.setattr(pc.tempfile, "tempdir", None)
-    known = pc._local_appdata_temp()
+    try:
+        known = pc._local_appdata_temp()
+    except (OSError, AttributeError):
+        pytest.skip("the LocalAppData known folder is unavailable on this host")
     if not known.is_dir():
         pytest.skip("the known-folder Temp directory is unavailable on this host")
     assert pc.shared_temp_dir() == known
@@ -535,7 +538,8 @@ def test_shared_temp_dir_fallback_is_per_user_not_process_temp(
         tmp_path, monkeypatch, failure):
     """When the known-folder lookup fails or its Temp directory is absent, the
     fallback is still a deterministic per-user location, never the process
-    TMP/TEMP override that could split launches into different namespaces."""
+    TMP/TEMP or LOCALAPPDATA override that could split launches into different
+    namespaces."""
     if os.name != "nt":
         pytest.skip("the known-folder temp is Windows-specific")
     other = tmp_path / "other-temp"
@@ -543,23 +547,61 @@ def test_shared_temp_dir_fallback_is_per_user_not_process_temp(
     monkeypatch.setenv("TMP", str(other))
     monkeypatch.setenv("TEMP", str(other))
     monkeypatch.setenv("TMPDIR", str(other))
-    local = tmp_path / "LocalAppData"
-    local.mkdir()
-    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    monkeypatch.setattr(pc, "_profile_dir", lambda: profile)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "ignored-local"))
     monkeypatch.setattr(pc.tempfile, "tempdir", None)
     if failure == "lookup":
         def failed():
             raise OSError("shell lookup failed")
         monkeypatch.setattr(pc, "_local_appdata_temp", failed)
     else:
-        missing = local / "Absent" / "Temp"
+        missing = tmp_path / "Absent" / "Temp"
         monkeypatch.setattr(pc, "_local_appdata_temp", lambda: missing)
 
     resolved = pc.shared_temp_dir()
 
-    assert resolved == local / "Temp"
+    assert resolved == profile / "AppData" / "Local" / "Temp"
     assert resolved != other
+    assert resolved != tmp_path / "ignored-local" / "Temp"
     assert pc.shared_temp_dir() == resolved
+
+
+def test_shared_temp_dir_fallback_ignores_differing_environment(
+        tmp_path, monkeypatch):
+    """Two launches with different LOCALAPPDATA values must agree on the
+    fallback folder, or one boot could miss the live updater's signals."""
+    if os.name != "nt":
+        pytest.skip("the known-folder temp is Windows-specific")
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    monkeypatch.setattr(pc, "_profile_dir", lambda: profile)
+    monkeypatch.setattr(pc, "_local_appdata_temp",
+                        lambda: tmp_path / "Absent" / "Temp")
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "one"))
+    first = pc.shared_temp_dir()
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "two"))
+    second = pc.shared_temp_dir()
+
+    assert first == second == profile / "AppData" / "Local" / "Temp"
+
+
+def test_shared_temp_dir_refuses_when_no_shared_folder_resolves(monkeypatch):
+    """With neither the known folder nor the shell profile available, the
+    shared namespace is refused rather than guessed from the environment."""
+    if os.name != "nt":
+        pytest.skip("the known-folder temp is Windows-specific")
+
+    def failed():
+        raise OSError("shell lookup failed")
+
+    monkeypatch.setattr(pc, "_local_appdata_temp", failed)
+    monkeypatch.setattr(pc, "_profile_dir", failed)
+
+    with pytest.raises(OSError):
+        pc.shared_temp_dir()
 
 
 def test_portable_temp_namespace_ignores_a_foreign_process_temp(
