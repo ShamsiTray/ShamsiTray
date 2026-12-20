@@ -503,7 +503,7 @@ def test_every_keycap_is_the_same_fixed_height_across_theme_and_section(qtbot):
                     assert keycap.minimumHeight() == keycap.maximumHeight(), slug
                     heights.add(keycap.height())
     finally:
-        APP_CONFIG.current_palette = original
+        type(APP_CONFIG).current_palette = original
     assert len(heights) == 1
 
 
@@ -1484,7 +1484,7 @@ def test_the_help_window_paints_the_current_palette(qtbot):
         assert window.rail_delegate._palette is palette
         assert 'keyboardFocused="true"' in window.section_list.styleSheet()
     finally:
-        APP_CONFIG.current_palette = original
+        type(APP_CONFIG).current_palette = original
 
 
 def test_the_version_reads_at_the_rail_foot(qtbot):
