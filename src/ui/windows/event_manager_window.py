@@ -58,7 +58,7 @@ from utils.event_io import (RECURRENCE_MONTHLY, RECURRENCE_NONE,
                             events_sorted_by_next_occurrence,
                             export_events_to_file, import_events_from_file,
                             is_expired_one_time, keys_share_visible_date,
-                            make_event_key, next_occurrence_jdate,
+                            make_event_key, next_occurrence_jdate, normalize_reminder,
                             parse_event_key, recurrence_of_key,
                             truncate_preview)
 from utils.logger import setup_logging
@@ -716,6 +716,13 @@ class EventManagerWindow(BaseFramelessWindow):
         if editing_key is not None and new_key != editing_key:
             replace_keys.append(editing_key)
         entry = {"text": text, "recurrence": recurrence, "remove_after_finish": remove_after_finish}
+        # This editor owns no reminder field yet; keep the edited entry's own
+        # reminder across the whole-record replace, never a collision target's.
+        if editing_key is not None:
+            reminder = normalize_reminder(
+                self.user_events.get(editing_key, {}).get("reminder"))
+            if reminder is not None:
+                entry["reminder"] = reminder
         # Through the service: one transactional save, so a failed save rolls the
         # store back here too. Writing the store dict directly would keep the
         # mutated state that never reached the disk.
