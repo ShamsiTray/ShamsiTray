@@ -4,7 +4,7 @@ import datetime
 
 import jdatetime
 import pytest
-from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -289,6 +289,38 @@ def test_go_to_date_without_a_day_keeps_the_selection(calendar):
 def test_go_to_date_invalid_input_is_swallowed(calendar):
     calendar.go_to_date("bogus", "data")  # must not raise
     assert calendar.overlay_blocker.isHidden()
+
+
+def test_go_to_date_keeps_the_blocker_of_an_open_surface(calendar):
+    """A reminder jump can land while the editor or a confirm card still
+    owns the dimmer: navigation must not hide that surface's blocker. Only
+    the go-to-date dialog's own dimmer comes down when no surface holds it."""
+    calendar._show_event_input_widget(calendar.current_date)
+    assert calendar.overlay_blocker.isVisible()
+    calendar.go_to_date(1403, 5)
+    assert calendar.overlay_blocker.isVisible()
+    calendar._handle_event_canceled()
+    assert not calendar.overlay_blocker.isVisible()
+
+    calendar._present_notice("فاصله تا امروز")
+    assert calendar.overlay_blocker.isVisible()
+    calendar.go_to_date(1403, 6)
+    assert calendar.overlay_blocker.isVisible()
+    assert calendar._active_overlay is calendar._notice_overlay
+    calendar._dismiss_active_overlay()
+    assert not calendar.overlay_blocker.isVisible()
+
+
+def test_has_open_sub_window_ignores_a_hidden_overlay(calendar):
+    """A hidden confirm card is no unfinished work: the flag follows the
+    overlay's own visibility, not just the attribute pointing at it."""
+    calendar._active_overlay = calendar._remove_overlay
+    assert calendar._remove_overlay.isHidden()
+    assert calendar.has_open_sub_window() is False
+    calendar._present_notice("فاصله تا امروز")
+    assert calendar.has_open_sub_window() is True
+    calendar._dismiss_active_overlay()
+    assert calendar.has_open_sub_window() is False
 
 
 def test_day_click_selects_and_moves_display(calendar):
@@ -1503,6 +1535,20 @@ def test_the_band_is_released_only_with_the_last_sub_window(calendar, monkeypatc
     assert [enabled for _, enabled in calls] == [True, False]
 
 
+def test_dismissing_the_last_overlay_releases_the_band(calendar, monkeypatch):
+    """The teardown re-derives the band after clearing the active overlay, so
+    an already-hidden overlay that fires no Hide event cannot leave the band
+    applied."""
+    calls = _band_seam(monkeypatch)
+    _unpinned(calendar)
+    calls.clear()
+    calendar._present_notice("فاصله تا امروز")
+    assert calendar.sub_window_topmost is True
+    calendar._dismiss_active_overlay()
+    assert calendar.sub_window_topmost is False
+    assert [enabled for _, enabled in calls] == [True, False]
+
+
 def test_the_go_to_date_window_claims_and_releases_the_band(calendar, monkeypatch):
     calls = _band_seam(monkeypatch)
     _unpinned(calendar)
@@ -1816,12 +1862,31 @@ def test_a_restored_draft_keeps_the_late_reminder_block(calendar):
 
 def test_a_setting_flip_keeps_the_typed_event(calendar):
     """Any teardown the popup causes keeps the draft, not only its close:
-    turning always-on-top off re-shows the native window and tears the editor
+    turning always-on-top on re-shows the native window and tears the editor
     down with it, and that must not cost the user the event either."""
+    _unpinned(calendar)
     editor = _typed_editor(calendar, jdatetime.date.today(), "Half written")
 
-    calendar.set_always_on_top(True)
+    seen = []
 
+    class _Filter(QObject):
+        def eventFilter(self, watched, event):
+            if (watched is calendar
+                    and event.type() in (QEvent.Type.Hide, QEvent.Type.Show)):
+                seen.append(event.type())
+            return False
+
+    watcher = _Filter(calendar)
+    calendar.installEventFilter(watcher)
+    try:
+        calendar.set_always_on_top(True)
+        QApplication.processEvents()
+    finally:
+        calendar.removeEventFilter(watcher)
+
+    assert QEvent.Type.Hide in seen and QEvent.Type.Show in seen
+    assert calendar._always_on_top is True
+    assert calendar.isVisible()
     assert editor.isVisible()
     assert editor.text_edit.toPlainText() == "Half written"
 

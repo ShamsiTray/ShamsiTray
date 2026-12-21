@@ -91,7 +91,7 @@ class _RecordingPlayer:
 
 class _FakeWinSound:
     """Records what the real player hands winsound; raises on demand."""
-    SND_ALIAS = 0x0002
+    SND_ALIAS = 0x00010000
     SND_ASYNC = 0x0001
     SND_NODEFAULT = 0x0002
     SND_FILENAME = 0x00020000
@@ -126,6 +126,15 @@ STOCK = r"C:\Windows\media\Windows Notify Calendar.wav"
 def _assigned(path=ASSIGNED):
     _FakeWinReg.scheme_opened = True
     _FakeWinReg.assignment = path
+
+
+def _ping(**kwargs):
+    """Run one ping and wait for its off-thread worker to finish."""
+    worker = ns.play_reminder_sound(**kwargs)
+    assert worker is not None
+    worker.join(timeout=5)
+    assert not worker.is_alive(), "the reminder sound worker did not finish"
+    return worker
 
 
 # --- the names and the chosen method ---------------------------------------------
@@ -280,35 +289,35 @@ def test_the_ping_plays_the_assigned_wav_once():
     reminder - never the event alias beside it."""
     _assigned()
     player = _RecordingPlayer()
-    ns.play_reminder_sound(player=player, exists=lambda path: True)
+    _ping(player=player, exists=lambda path: True)
     assert player.calls == [("memory", ASSIGNED)]
 
 
 def test_the_file_method_hands_over_the_path():
     _assigned()
     player = _RecordingPlayer()
-    ns.play_reminder_sound(player=player, method="file", exists=lambda path: True)
+    _ping(player=player, method="file", exists=lambda path: True)
     assert player.calls == [("wav", ASSIGNED)]
 
 
 def test_the_memory_method_reads_the_same_wav():
     _assigned()
     player = _RecordingPlayer()
-    ns.play_reminder_sound(player=player, method="memory",
-                           exists=lambda path: True)
+    _ping(player=player, method="memory",
+          exists=lambda path: True)
     assert player.calls == [("memory", ASSIGNED)]
 
 
 def test_the_alias_method_plays_the_event_name():
     _assigned()
     player = _RecordingPlayer()
-    ns.play_reminder_sound(player=player, method="alias")
+    _ping(player=player, method="alias")
     assert player.calls == [("alias", ns.REMINDER_ALIAS)]
 
 
 def test_a_generic_system_plays_the_fallback_event():
     player = _RecordingPlayer()
-    ns.play_reminder_sound(player=player, method="alias")
+    _ping(player=player, method="alias")
     assert player.calls == [("alias", ns.FALLBACK_ALIAS)]
 
 
@@ -319,7 +328,7 @@ def test_a_refused_event_name_steps_to_the_generic_one():
     player = _RecordingPlayer()
     player.refuse = {"alias"}
     player.refuse_alias = ns.REMINDER_ALIAS
-    ns.play_reminder_sound(player=player, method="alias")
+    _ping(player=player, method="alias")
     assert player.calls == [("alias", ns.REMINDER_ALIAS),
                             ("alias", ns.FALLBACK_ALIAS)]
 
@@ -327,7 +336,7 @@ def test_a_refused_event_name_steps_to_the_generic_one():
 def test_a_refused_generic_event_is_only_logged():
     player = _RecordingPlayer()
     player.refuse = {"alias"}
-    ns.play_reminder_sound(player=player, method="alias")
+    _ping(player=player, method="alias")
     assert player.calls == [("alias", ns.FALLBACK_ALIAS)]
 
 
@@ -337,7 +346,7 @@ def test_a_muted_reminder_makes_no_play_at_all(method):
     verdict short-circuits before any player is asked."""
     _assigned("")
     player = _RecordingPlayer()
-    ns.play_reminder_sound(player=player, method=method)
+    _ping(player=player, method=method)
     assert player.calls == []
 
 
@@ -352,17 +361,15 @@ def test_the_mci_route_does_not_block_the_caller():
     player.block = threading.Event()
     player.started = threading.Event()
     began = time.perf_counter()
-    ns.play_reminder_sound(player=player, method="mci",
-                           exists=lambda path: True)
+    worker = ns.play_reminder_sound(player=player, method="mci",
+                                    exists=lambda path: True)
     elapsed = time.perf_counter() - began
     assert elapsed < 0.25, "the caller waited for the sound"
     assert player.started.wait(2), "the worker thread never started"
     assert player.calls == []          # still playing when the caller returned
     player.block.set()
-    for _ in range(200):
-        if player.calls:
-            break
-        time.sleep(0.01)
+    worker.join(timeout=5)
+    assert not worker.is_alive()
     assert player.calls == [("mci", ASSIGNED)]
 
 
@@ -372,7 +379,7 @@ def test_a_refused_memory_buffer_falls_back_to_the_file_route():
     _assigned()
     player = _RecordingPlayer()
     player.refuse = {"memory"}
-    ns.play_reminder_sound(player=player, exists=lambda path: True)
+    _ping(player=player, exists=lambda path: True)
     assert player.calls == [("memory", ASSIGNED), ("wav", ASSIGNED)]
 
 
@@ -380,7 +387,7 @@ def test_a_refused_file_route_falls_back_to_the_event_alias():
     _assigned()
     player = _RecordingPlayer()
     player.refuse = {"memory", "wav"}
-    ns.play_reminder_sound(player=player, exists=lambda path: True)
+    _ping(player=player, exists=lambda path: True)
     assert player.calls == [("memory", ASSIGNED), ("wav", ASSIGNED),
                             ("alias", ns.REMINDER_ALIAS)]
 
@@ -391,7 +398,7 @@ def test_a_refused_event_alias_falls_back_to_the_generic_one():
     _assigned()
     player = _RecordingPlayer()
     player.refuse = {"memory", "wav", "alias"}
-    ns.play_reminder_sound(player=player, exists=lambda path: True)
+    _ping(player=player, exists=lambda path: True)
     assert player.calls == [("memory", ASSIGNED), ("wav", ASSIGNED),
                             ("alias", ns.REMINDER_ALIAS),
                             ("alias", ns.FALLBACK_ALIAS)]
@@ -410,7 +417,7 @@ def test_an_unreadable_wav_falls_back_to_the_file_route(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(player, "play_wav",
                         lambda path: calls.append(("wav", path)))
-    ns.play_reminder_sound(player=player, exists=lambda path: True)
+    _ping(player=player, exists=lambda path: True)
     assert calls == [("wav", str(missing))]
     assert handed == []
 
@@ -421,7 +428,7 @@ def test_a_failing_play_is_swallowed():
     _assigned()
     player = _RecordingPlayer()
     player.refuse = {"memory", "wav", "alias"}
-    ns.play_reminder_sound(player=player, exists=lambda path: True)
+    _ping(player=player, exists=lambda path: True)
     assert player.calls == [("memory", ASSIGNED), ("wav", ASSIGNED),
                             ("alias", ns.REMINDER_ALIAS),
                             ("alias", ns.FALLBACK_ALIAS)]
@@ -433,15 +440,49 @@ def test_the_memory_ping_does_not_wait_for_the_sound():
     _assigned()
     player = _RecordingPlayer()
     began = time.perf_counter()
-    ns.play_reminder_sound(player=player, exists=lambda path: True)
+    worker = ns.play_reminder_sound(player=player, exists=lambda path: True)
     assert time.perf_counter() - began < 0.25
+    worker.join(timeout=5)
+    assert not worker.is_alive()
     assert player.calls == [("memory", ASSIGNED)]
+
+
+def test_the_whole_ping_runs_on_the_worker_thread(monkeypatch):
+    """A slow registry read or wav probe would stall the GUI if it ran on
+    the caller: the plan, the probe and the playback all ride the worker."""
+    import threading
+
+    caller = threading.get_ident()
+    seen = []
+    _assigned()
+    real_plan = ns.reminder_plan
+
+    def spy_plan(probe, method, exists):
+        seen.append(("plan", threading.get_ident()))
+        return real_plan(probe, method, exists)
+
+    class ThreadPlayer(_RecordingPlayer):
+        def _record(self, route, target):
+            seen.append((route, threading.get_ident()))
+            super()._record(route, target)
+
+    monkeypatch.setattr(ns, "reminder_plan", spy_plan)
+    player = ThreadPlayer()
+    worker = ns.play_reminder_sound(player=player, exists=lambda path: True)
+    assert worker is not None
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert player.calls == [("memory", ASSIGNED)]
+    assert [what for what, _ in seen] == ["plan", "memory"]
+    assert all(ident != caller for _, ident in seen)
+    assert all(ident == worker.ident for _, ident in seen)
 
 
 def test_off_windows_the_ping_touches_nothing(monkeypatch):
     monkeypatch.setattr(ns.sys, "platform", "linux")
     player = _RecordingPlayer()
-    ns.play_reminder_sound(player=player, exists=lambda path: True)
+    assert ns.play_reminder_sound(player=player,
+                                  exists=lambda path: True) is None
     assert _FakeWinReg.queries == ()
     assert player.calls == []
 

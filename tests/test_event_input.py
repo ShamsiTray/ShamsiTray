@@ -622,6 +622,25 @@ def test_the_summary_pill_reads_the_reminder_and_opens_the_sub_page(qtbot):
     assert editor._reminder_stack.currentWidget() is editor._reminder_home_page
 
 
+def test_unticking_on_the_sub_page_lands_on_the_home_page(qtbot):
+    """A loaded reminder cleared while the sub-page is open must not leave
+    the hidden page current: the stack returns home with the home buttons
+    and the pill down."""
+    editor = _make_editor(qtbot)
+    future = jdatetime.date.today() + jdatetime.timedelta(days=3)
+    editor.set_data("متن", RECURRENCE_NONE, False,
+                    reminder={"days_before": 2, "time": "09:00"}, anchor=future)
+    editor.show()
+    QApplication.processEvents()
+    qtbot.mouseClick(editor._reminder_pill, Qt.MouseButton.LeftButton)
+    assert editor._reminder_stack.currentWidget() is editor._reminder_scroll
+    editor.reminder_checkbox.setChecked(False)
+    assert editor._reminder_stack.currentWidget() is editor._reminder_home_page
+    assert editor._reminder_pill.isHidden()
+    assert editor.save_button.text() == "ذخیره"
+    assert editor.cancel_button.text() == "لغو"
+
+
 def test_both_stack_pages_carry_the_summary(qtbot):
     """The compact pages are one refresh apart from never: the pill opens
     the sub-page and its own summary line reads the same verdict."""
@@ -2145,6 +2164,46 @@ def test_the_keyboard_holds_a_step_button_with_space(qtbot):
     assert picker.value() == 3
 
 
+def test_a_hold_ends_when_its_button_leaves_focus_or_hides(qtbot):
+    """A hold whose release will never arrive (focus moved away, or the
+    picker hidden mid-hold) stops the ramp instead of repeating forever."""
+    picker = LeadChipPicker()
+    qtbot.addWidget(picker)
+    picker.show()
+    QApplication.processEvents()
+    picker.set_value(2)
+    picker._custom_chip.click()
+    button = picker._plus_button
+    button.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    QTest.mousePress(button, Qt.MouseButton.LeftButton)
+    assert picker.value() == 3
+    assert button.isDown()
+    assert picker._hold_timer.isActive()
+
+    picker._value_edit.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    assert not button.isDown()
+    assert not picker._hold_timer.isActive()
+    assert picker.value() == 3
+    QTest.mouseRelease(button, Qt.MouseButton.LeftButton)
+
+    button.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    QTest.mousePress(button, Qt.MouseButton.LeftButton)
+    assert picker.value() == 4
+    assert button.isDown()
+    assert picker._hold_timer.isActive()
+    picker.hide()
+    QApplication.processEvents()
+    assert not button.isDown()
+    assert not picker._hold_timer.isActive()
+    assert picker.value() == 4
+    picker.show()
+    QApplication.processEvents()
+    QTest.mouseRelease(button, Qt.MouseButton.LeftButton)
+
+
 def test_the_hold_ramp_accelerates_and_holds_the_last_interval(qtbot):
     """The repeats ride a ramp: the first waits the press delay, the later
     ones walk the intervals to the floor and stay there."""
@@ -3660,6 +3719,93 @@ def test_a_torn_reminder_blocks_the_save_in_the_wide_editor(qtbot):
                          {"days_before": 0, "time": "10:00"})]
 
 
+def test_the_time_field_round_trips_a_torn_clock_raw(qtbot):
+    """The draft snapshot keeps a half-typed clock torn (raw cell texts and
+    the restore seed), instead of collapsing it through time()'s None."""
+    field = TimeField()
+    qtbot.addWidget(field)
+    field.set_time("14:30")
+    field._hour_cell.clear()
+    raw = field.raw_cells()
+    assert raw == ("", "۳۰", "14:30")
+    assert field.time() is None
+
+    field.set_time("09:00")
+    assert field.time() == "09:00"
+    field.restore_raw_cells(raw)
+    assert field._hour_cell.text() == ""
+    assert field._minute_cell.text() == "۳۰"
+    assert field.time() is None
+    assert field._last_valid == "14:30"
+
+
+def test_restoring_raw_cells_ignores_junk_and_normalizes_the_seed(qtbot):
+    field = TimeField()
+    qtbot.addWidget(field)
+    field.set_time("11:15")
+    before = field.raw_cells()
+    field.restore_raw_cells("junk")
+    field.restore_raw_cells(("12", "34"))
+    field.restore_raw_cells((1, "34", "11:15"))
+    field.restore_raw_cells(("", "", None))
+    assert field.raw_cells() == before
+    field.restore_raw_cells(("", "", "فقط"))
+    assert field.raw_cells()[2] == "09:00"
+    field.restore_raw_cells(("", "", "۲۵:۰۰"))
+    assert field.raw_cells()[2] == "09:00"
+    field.restore_raw_cells(("", "", "07:05"))
+    assert field.raw_cells()[2] == "07:05"
+
+
+def test_the_draft_keeps_a_torn_clock_torn(qtbot):
+    """The calendar's draft snapshot/restore keeps the half-typed cells as
+    typed (and the seed they would restore from), not the stored clock."""
+    editor = _make_editor(qtbot)
+    anchor = jdatetime.date.today() + jdatetime.timedelta(days=10)
+    editor.set_data("متن", RECURRENCE_NONE, False, anchor=anchor,
+                    reminder={"days_before": 2, "time": "10:30"})
+    editor.reminder_checkbox.setChecked(True)
+    field = editor.time_field
+    field._hour_cell.selectAll()
+    QTest.keyClicks(field._hour_cell, "1")
+    state = editor.editor_state()
+    assert state["reminder"] is None
+    assert state["reminder_ticked"] is True
+    assert state["clock_cells"] == ("۱", "۳۰", "10:30")
+
+    restored = _make_editor(qtbot)
+    restored.set_data("متن", RECURRENCE_NONE, False, anchor=anchor,
+                      reminder={"days_before": 0, "time": "08:00"})
+    restored.show()
+    restored.apply_editor_state(state)
+    QApplication.processEvents()
+    assert restored.reminder_checkbox.isChecked()
+    assert restored.time_field._hour_cell.text() == "۱"
+    assert restored.time_field._minute_cell.text() == "۳۰"
+    assert restored.reminder() is None
+    assert restored.lead_picker.value() == 2
+
+
+def test_a_draft_without_raw_clock_clears_the_clock_on_restore(qtbot):
+    editor = _make_editor(qtbot)
+    anchor = jdatetime.date.today() + jdatetime.timedelta(days=10)
+    editor.set_data("متن", RECURRENCE_NONE, False, anchor=anchor,
+                    reminder={"days_before": 1, "time": "09:00"})
+    editor.reminder_checkbox.setChecked(True)
+    editor.time_field._hour_cell.clear()
+    state = editor.editor_state()
+    assert state["reminder"] is None and state["reminder_ticked"] is True
+    state.pop("clock_cells")
+    fresh = _make_editor(qtbot)
+    fresh.set_data("متن", RECURRENCE_NONE, False, anchor=anchor,
+                   reminder={"days_before": 0, "time": "08:00"})
+    fresh.apply_editor_state(state)
+    assert fresh.reminder_checkbox.isChecked()
+    assert fresh.time_field._hour_cell.text() == ""
+    assert fresh.time_field._minute_cell.text() == ""
+    assert fresh.reminder() is None
+
+
 # --- the live hint (the «یادآوری» summary line) ---------------------------------------
 
 
@@ -4449,6 +4595,26 @@ def test_moving_the_date_forward_re_enables_the_checkbox(qtbot):
     editor.set_date_selector_visible(True, jdatetime.date.today() + jdatetime.timedelta(days=10))
     assert editor.reminder_checkbox.isEnabled()
     assert editor.reminder_hint_label.isHidden()
+
+
+def test_a_visible_date_selector_installs_before_the_reminder_loads(qtbot):
+    """The manager's editor keeps its date row visible: reloading it with a
+    live date must move the row before the reminder gate and baseline read
+    it, or the stale previous day gates the incoming reminder off."""
+    editor = _make_editor(qtbot)
+    today = jdatetime.date.today()
+    past = today - jdatetime.timedelta(days=5)
+    live = today + jdatetime.timedelta(days=10)
+    editor.set_date_selector_visible(True, past)
+    editor.set_data("متن", RECURRENCE_NONE, False, anchor=past)
+    assert not editor.reminder_checkbox.isEnabled()
+
+    editor.set_data("متن", RECURRENCE_NONE, False, anchor=live,
+                    reminder={"days_before": 0, "time": "10:30"})
+    assert editor.event_date() == live
+    assert editor.reminder_checkbox.isEnabled()
+    assert editor.reminder_checkbox.isChecked()
+    assert editor.reminder() == {"days_before": 0, "time": "10:30"}
 
 
 def test_a_recurrence_flip_un_deads_a_past_one_time(qtbot):
@@ -5559,9 +5725,16 @@ def _clock_editors(qtbot):
     compact = _editor_in_host(qtbot, compact_host)
     compact._open_reminder_page()
     QApplication.processEvents()
+    assert compact.time_field._hour_cell.isVisible()
+    assert compact.time_field._minute_cell.isVisible()
     wide_host = QWidget()
     wide = _editor_in_host(qtbot, wide_host, reminder_single_line=True)
+    wide.set_data("", RECURRENCE_NONE, False,
+                  reminder={"days_before": 0, "time": "09:00"})
+    wide.show()
     QApplication.processEvents()
+    assert wide.time_field._hour_cell.isVisible()
+    assert wide.time_field._minute_cell.isVisible()
     return (("compact", compact, compact_host), ("wide", wide, wide_host))
 
 

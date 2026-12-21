@@ -292,6 +292,7 @@ class ReminderRow(QFrame):
         # display form is anchored per line for the RTL label; the accessible
         # name carries the raw text - the marks are for the renderer only.
         self._text = anchored(truncate_preview(item.text))
+        self.raw_text = item.text
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 8, 8, 8)
@@ -301,6 +302,7 @@ class ReminderRow(QFrame):
         text_box.setContentsMargins(0, 0, 0, 0)
         text_box.setSpacing(2)
         self.text_label = QLabel(self._text)
+        self.text_label.setTextFormat(Qt.TextFormat.PlainText)
         self.text_label.setWordWrap(True)
         self.text_label.setAccessibleName(item.text)
         text_box.addWidget(self.text_label)
@@ -312,7 +314,7 @@ class ReminderRow(QFrame):
         # leaves no layout slot behind - a punctual row keeps the shape it
         # always had, and the card's fitted height follows the line when it
         # is there.
-        self.late_row = QWidget()
+        self.late_row = QWidget(self)
         late_layout = QHBoxLayout(self.late_row)
         late_layout.setContentsMargins(0, 0, 0, 0)
         late_layout.setSpacing(4)
@@ -423,6 +425,7 @@ class ReminderRow(QFrame):
             # ``_end_card_popup`` is idempotent, so the second one is a no-op.
             if end is not None:
                 end()
+            menu.deleteLater()
 
     def _place_menu_above_the_card(self, menu: QMenu) -> None:
         """(Windows) Put the popup at the top of the topmost band.
@@ -767,6 +770,8 @@ class ReminderCard(HoverDriverMixin, QWidget):
         reported once per show with the card's state, so a regression is
         visible from the plain log.
         """
+        if self._below_calendar or self._popup_open:
+            return
         if sys.platform != "win32" or not self.isVisible():
             return
         hwnd = int(self.winId())
@@ -947,13 +952,13 @@ class ReminderCard(HoverDriverMixin, QWidget):
             fresh = due_by_identity.get((entry.key, entry.occurrence))
             if fresh is None:
                 continue
-            if fresh.ids == entry.ids:
+            if fresh.ids == entry.ids and fresh.text == entry.raw_text:
                 entry.set_days_remaining(fresh.days_remaining)
                 row = entry
             else:
-                # The row's reminder settings changed while it was
-                # showing: the same identity is due under a new id group -
-                # take the fresh item over in place.
+                # The row's reminder settings or event text changed while it
+                # was showing: the same identity is due under a new id group
+                # or reworded text - take the fresh item over in place.
                 row = ReminderRow(
                     fresh, now,
                     resurfaced=any(i in resurfaced for i in fresh.ids))

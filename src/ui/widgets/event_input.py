@@ -1587,6 +1587,17 @@ class EventInputWidget(QWidget):
         self._hint_anchor = anchor
         self._living_prefill = False
         self._living_pair = None
+        # A visible picker is authoritative for the hint, so install the new
+        # date before any reminder gate or the baseline reads it. The
+        # manager resets the visible row after set_data returns; without
+        # this, the stale previous date could gate the incoming reminder off
+        # and leave the baseline holding None.
+        if anchor is not None and not self.date_row.isHidden():
+            blocked = self.date_row.blockSignals(True)
+            try:
+                self.date_row.set_date(anchor)
+            finally:
+                self.date_row.blockSignals(blocked)
         # R4: a new load starts a new summary story - the stale wording of
         # the previous event can never stand in for a torn clock here.
         self._last_summary_text = None
@@ -1643,6 +1654,7 @@ class EventInputWidget(QWidget):
             "reminder": self.reminder(),
             "lead": self.lead_picker.value(),
             "daily": self.daily_checkbox.isChecked(),
+            "clock_cells": self.time_field.raw_cells(),
         }
 
     def apply_editor_state(self, state) -> None:
@@ -1667,7 +1679,15 @@ class EventInputWidget(QWidget):
             # The box was ticked while the clock was still half-typed: a plain
             # load unticked it (there is no canonical reminder to show), so the
             # tick and the lead it aimed at go back, and the save guard keeps
-            # refusing until a whole clock lands.
+            # refusing until a whole clock lands. The half-typed cells ride
+            # back raw: a plain load may have left a stored event's complete
+            # clock behind, and re-ticking over it would silently restore that
+            # stored time instead of preserving the torn draft.
+            raw_clock = state.get("clock_cells")
+            if raw_clock is not None:
+                self.time_field.restore_raw_cells(raw_clock)
+            else:
+                self.time_field.set_time("")
             self.reminder_checkbox.setChecked(True)
             lead = state.get("lead")
             if lead is not None:
@@ -1949,8 +1969,9 @@ class EventInputWidget(QWidget):
         self.lead_picker.clear_limit_attempt()
         if self._reminder_stack is not None:
             self._reminder_pill.setVisible(checked)
-            if not checked:
-                self._reminder_stack.setCurrentWidget(self._reminder_home_page)
+            if (not checked
+                    and self._reminder_stack.currentWidget() is self._reminder_scroll):
+                self._close_reminder_page()
         else:
             # The whole shared panel rides the checkbox in the wide editor:
             # its headings are part of it, so nothing of the block peeks

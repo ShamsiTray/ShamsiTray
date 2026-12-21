@@ -110,6 +110,14 @@ class JsonSettings:
     def contains(self, key: str) -> bool:
         return key in self._data
 
+    def has_pending_write(self, key: str) -> bool:
+        """Whether ``key``'s last write failed and still awaits a retry.
+
+        Callers that skip an equal-value write as an optimisation consult
+        this first: while the key is dirty the retry must reach setValue even
+        when the value it would write is unchanged."""
+        return key in self._dirty
+
     # --- internals ---
 
     @staticmethod
