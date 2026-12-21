@@ -12,8 +12,7 @@ The event is ``Notification.Reminder`` (Windows' own assignment here is
 played through ``PLAYBACK_METHOD`` - ``memory`` by default, the samples handed
 straight to winmm: by ear that sounds clearly closer to the file than the alias
 does, and handing the same audio to Windows as an alias (``SND_ALIAS``) is
-audibly thinner on some machines, which is what ``tools/sound_picker.py`` exists
-to audition. A memory play that cannot read the wav, or that winmm refuses, falls
+audibly thinner on some machines. A memory play that cannot read the wav, or that winmm refuses, falls
 back to the file route for the same wav, then to the event alias, then to the
 generic event. The other methods (``alias``, ``file``, ``mci``) are one constant
 away; ``qt`` is deliberately not here, since the app never links QtMultimedia.
@@ -59,9 +58,8 @@ MUTED_ASSIGNMENTS = ("", "(none)")
 # How the wav reaches the audio device. `memory` hands winsound the samples
 # (SND_MEMORY), `file` the path (SND_FILENAME), `mci` the waveaudio MCI device
 # on a short-lived thread, and `alias` lets Windows resolve the scheme itself
-# (SND_ALIAS). Chosen by ear - see tools/sound_picker.py - and kept as one
-# constant because which route sounds best follows the machine's audio stack,
-# not the app.
+# (SND_ALIAS). Chosen by ear and kept as one constant because which route
+# sounds best follows the machine's audio stack, not the app.
 PLAYBACK_METHOD = "memory"
 PLAYBACK_METHODS = ("alias", "file", "memory", "mci")
 
