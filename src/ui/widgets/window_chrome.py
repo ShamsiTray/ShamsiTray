@@ -11,13 +11,15 @@ import sys
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton
+from PySide6.QtWidgets import QHBoxLayout, QLabel
 
 from config import APP_CONFIG
 from utils.logger import setup_logging
-from utils.ui_helpers import window_title_button_stylesheets
+from utils.ui_helpers import FocusRingButton, window_title_button_stylesheets
 
 logger = setup_logging(__name__)
+CLOSE_WINDOW_ACCESSIBLE_NAME = "بستن پنجره"
+MINIMIZE_WINDOW_ACCESSIBLE_NAME = "کوچک کردن پنجره"
 
 try:
     import win32con
@@ -40,8 +42,10 @@ class WindowTitleBar(QHBoxLayout):
         # windows whose bars host controls at the far edge - those controls
         # ride the same rhythm instead of the platform's default.
         self.setSpacing(8)
-        self.exit_button = QPushButton(APP_CONFIG.FAS.FA_XMARK)
-        self.minimize_button = QPushButton(APP_CONFIG.FAS.FA_MINUS)
+        self.exit_button = FocusRingButton(APP_CONFIG.FAS.FA_XMARK)
+        self.minimize_button = FocusRingButton(APP_CONFIG.FAS.FA_MINUS)
+        self.exit_button.setAccessibleName(CLOSE_WINDOW_ACCESSIBLE_NAME)
+        self.minimize_button.setAccessibleName(MINIMIZE_WINDOW_ACCESSIBLE_NAME)
         for button in (self.exit_button, self.minimize_button):
             button.setFont(QFont(APP_CONFIG.FONT_AWESOME_FAMILY, 10))
             button.setCursor(Qt.CursorShape.PointingHandCursor)

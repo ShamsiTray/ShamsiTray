@@ -14,10 +14,10 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import jdatetime
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
-from PySide6.QtGui import QCursor, QFont
+from PySide6.QtGui import QColor, QCursor, QFont, QKeyEvent
 from PySide6.QtWidgets import (QBoxLayout, QGridLayout,
-                               QHBoxLayout, QLabel, QPushButton, QWidgetAction,
-                               QVBoxLayout, QWidget, QMenu)
+                               QHBoxLayout, QLabel, QSizePolicy, QWidgetAction,
+                               QVBoxLayout, QWidget)
 
 from config import APP_CONFIG
 from utils.date_utils import (describe_date_distance, days_in_jalali_month,
@@ -30,16 +30,20 @@ from utils.event_io import (RECURRENCE_MODES, RECURRENCE_NONE, REMINDER_FIELD,
                             recurrence_of_key, recurrences_on_date,
                             target_key_for, truncate_preview)
 from utils.logger import setup_logging
-from utils.ui_helpers import (clamp_popup_to_work_area, nav_button_stylesheet,
-                              plain_menu_stylesheet, rgba_string,
-                              win32_set_topmost)
-from ui.widgets.calendar_day_cell import ClickableLabel
+from utils.ui_helpers import (FocusRingButton, clamp_popup_to_work_area, contrast_ratio,
+                              focus_next_within, legible_on,
+                              mix_colors, nav_button_stylesheet,
+                              rgba_string, win32_set_topmost)
+from ui.widgets.calendar_day_cell import (CalendarDateAction, CalendarDayCell,
+                                          CalendarGrid, CalendarHeaderAction, ClickableLabel)
+from ui.widgets.tooltip import FocusTooltipButton
+from ui.widgets.confirm_card import EVENT_PREVIEW_MARGIN_PX
 from ui.widgets.confirm_overlay import ConfirmOverlay
 from ui.widgets.overlay_blocker import OverlayBlocker
 from ui.widgets.go_to_date import GoToDateWindow
 from ui.widgets.event_input import (EventInputWidget, delete_confirmation_message,
                                    recurrence_label)
-from ui.widgets.menu_widgets import MenuActionWidget
+from ui.widgets.menu_widgets import MenuActionWidget, PlainMenu
 from .base_window import BaseFramelessWindow
 
 logger = setup_logging(__name__)
@@ -60,6 +64,8 @@ class DayStyle:
     border_style: str = "none"
     font_size: int = APP_CONFIG.FONT_SIZE_LABEL
     tooltip: str = ""
+    hover_text_color: Optional[str] = None
+
 
 class PersianCalendarWidget(BaseFramelessWindow):
     """Main calendar widget displaying a month of Persian (Jalali) dates."""
@@ -90,6 +96,10 @@ class PersianCalendarWidget(BaseFramelessWindow):
     def __init__(self, holidays_cache: dict, user_events: dict,
                  reminder_prefill: Optional[Callable[[], Optional[dict]]] = None):
         super().__init__()
+        # The popup body is the keyboard's seat while it is open (see
+        # showEvent): Qt would otherwise land the keyboard on the first
+        # control in the chain.
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.holidays_cache = holidays_cache
         self.user_events = user_events
         # The editor's add-mode prefill provider, handed to the widget in
@@ -128,8 +138,35 @@ class PersianCalendarWidget(BaseFramelessWindow):
         self._draft_timer.timeout.connect(self._expire_editor_draft)
 
         self._setup_ui()
+        QWidget.setTabOrder(self, self.right_arrow_btn)
+        QWidget.setTabOrder(self.right_arrow_btn, self.month_year_control)
+        QWidget.setTabOrder(self.month_year_control, self.left_arrow_btn)
+        QWidget.setTabOrder(self.left_arrow_btn, self.today_btn)
+        QWidget.setTabOrder(self.today_btn, self.gregorian_date_label)
         self.update_styles()
         self.fill_calendar_grid()
+        self.add_keyboard_shortcut("Ctrl+G", self._go_to_shortcut)
+        self.add_keyboard_shortcut("Ctrl+PgUp", self._previous_year_shortcut)
+        self.add_keyboard_shortcut("Ctrl+PgDown", self._next_year_shortcut)
+
+    def _go_to_shortcut(self):
+        if not self.has_open_sub_window():
+            self._open_go_to_date_window()
+
+    def _previous_year_shortcut(self):
+        self._year_shortcut(Qt.Key.Key_PageUp)
+
+    def _next_year_shortcut(self):
+        self._year_shortcut(Qt.Key.Key_PageDown)
+
+    def _year_shortcut(self, key):
+        if self.has_open_sub_window():
+            return
+        cell = next((cell for row in self.day_labels for cell in row
+                     if cell.focusPolicy() & Qt.FocusPolicy.TabFocus), None)
+        if cell is not None:
+            self.navigate_day_focus(cell, QKeyEvent(
+                QEvent.Type.KeyPress, key, Qt.KeyboardModifier.ControlModifier))
 
     def has_open_sub_window(self) -> bool:
         """The popup's own editing surfaces are unfinished work, not lost focus.
@@ -146,7 +183,7 @@ class PersianCalendarWidget(BaseFramelessWindow):
                 or (self._active_overlay is not None
                     and self._active_overlay.isVisible()))
 
-    # --- the band an open sub-window needs (F1a) -----------------------------------
+    # --- the band an open sub-window needs -----------------------------------------
 
     @property
     def sub_window_topmost(self) -> bool:
@@ -193,7 +230,7 @@ class PersianCalendarWidget(BaseFramelessWindow):
             self._sync_sub_window_topmost()
         return super().eventFilter(obj, event)
 
-    # --- the editor's session draft (F1b) ------------------------------------------
+    # --- the editor's session draft ------------------------------------------------
 
     def _capture_editor_draft(self) -> None:
         """Keep the editor's unsaved input when the popup goes away under it.
@@ -265,8 +302,10 @@ class PersianCalendarWidget(BaseFramelessWindow):
         self.editing_date = date
         self._editing_event_key = key
         self._fit_event_editor()
-        # The point of the restore is to keep typing where the user stopped.
-        self.event_input_widget.text_edit.setFocus(Qt.FocusReason.OtherFocusReason)
+        # The restore keeps the card's own entry point: the text comes back,
+        # but the caret waits for the user to Tab into the box like any other
+        # open.
+        self.event_input_widget.focus_entry()
 
     def _expire_editor_draft(self) -> None:
         """The session draft's half hour is up: drop it and say nothing."""
@@ -295,6 +334,10 @@ class PersianCalendarWidget(BaseFramelessWindow):
 
     def showEvent(self, event):
         super().showEvent(event)
+        # Nothing is ringed when the popup opens: the body takes the
+        # keyboard, so a surface that closes returns it here rather than
+        # to the month arrow Qt would have focused.
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
         # A draft restored on open shows its editor right after this window, and
         # a popup that was hidden while it held the band comes back without it.
         self._sync_sub_window_topmost()
@@ -323,6 +366,8 @@ class PersianCalendarWidget(BaseFramelessWindow):
         # the user was no longer looking at.
         self._dismiss_active_overlay()
         self.overlay_blocker.hide()
+        # Nothing is left to hand the keyboard back to on the next open.
+        self._surface_return_focus = None
         # A hidden popup must not keep the temporary band its sub-window had.
         self._sync_sub_window_topmost()
         self._cancel_day_tooltips()
@@ -340,6 +385,7 @@ class PersianCalendarWidget(BaseFramelessWindow):
         blocker goes down with it.
         """
         overlay, self._active_overlay = self._active_overlay, None
+        previous, self._overlay_return_focus = self._overlay_return_focus, None
         self._pending_remove = None
         self._pending_remove_key = None
         self._pending_remove_subjects = {}
@@ -347,17 +393,88 @@ class PersianCalendarWidget(BaseFramelessWindow):
         if overlay is not None:
             overlay.hide()
             self.overlay_blocker.hide()
+            self._restore_popup_focus(previous)
         # Re-derive after clearing the pointer: an already-hidden overlay
         # fires no Hide event, and the band must not outlive the surface.
         self._sync_sub_window_topmost()
 
+    def _remember_surface_focus(self):
+        """Remember the control a surface is about to cover.
+
+        Only the outermost surface captures: an ask the editor raises (the
+        replace/merge card) keeps its own slot, so the keyboard still ends up
+        where the user was before the first surface opened.
+        """
+        if self._surface_return_focus is None:
+            self._surface_return_focus = self.focusWidget()
+
+    def _restore_popup_focus(self, previous):
+        """Settle the keyboard where a closed surface found it.
+
+        Qt hands focus to the next widget in the tab chain whenever the
+        focused child is hidden, and reports that move as a Tab walk - the
+        ring then paints on whatever it picked (the month arrow after a
+        mouse-only close). Re-setting an ALREADY focused widget changes
+        nothing, so the restore clears first: the focus-in that follows is a
+        real one and carries the non-keyboard reason.
+        """
+        if not self.isVisible():
+            return
+        try:
+            usable = (previous is not None and previous.isVisible()
+                      and previous.isEnabled())
+        except RuntimeError:
+            usable = False
+        target = previous if usable else self
+        target.clearFocus()
+        target.setFocus(Qt.FocusReason.OtherFocusReason)
+
     def _present_overlay(self, overlay: ConfirmOverlay):
         """Dim the grid and raise ``overlay`` in the middle of the popup."""
+        self._overlay_return_focus = self.focusWidget()
         self._active_overlay = overlay
         self.overlay_blocker.present()
         overlay.center_in(self)
         overlay.show()
         overlay.raise_()
+        # The keyboard starts on the card's leading action so Enter agrees -
+        # the user opened this card on purpose (the Delete key, a row's trash
+        # action). Esc still declines, and so does Tab -> «انصراف».
+        (overlay.confirm_button or overlay.cancel_button).setFocus(
+            Qt.FocusReason.OtherFocusReason)
+
+    def focusNextPrevChild(self, forward):
+        root = self._active_overlay
+        if root is None and self.go_to_window is not None and self.go_to_window.isVisible():
+            root = self.go_to_window
+        if root is None and self.event_input_widget.isVisible():
+            root = self.event_input_widget
+        if root is not None and root.isVisible():
+            return focus_next_within(root, forward)
+        leaving_grid = isinstance(self.focusWidget(), CalendarDayCell)
+        moved = super().focusNextPrevChild(forward)
+        if leaving_grid and not isinstance(self.focusWidget(), CalendarDayCell):
+            dates = {cell.jalali_date: cell for row in self.day_labels for cell in row}
+            preferred = (self.selected_date if self.selected_date in dates else
+                         self.current_date if self.current_date in dates else
+                         self.display_date)
+            self._set_grid_tab_stop(dates[preferred])
+        return moved
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            if self._active_overlay is not None:
+                overlay = self._active_overlay
+                (overlay.cancel_button or overlay.confirm_button).click()
+            elif self.go_to_window is not None and self.go_to_window.isVisible():
+                self.go_to_window.close()
+            elif self.event_input_widget.isVisible():
+                self.event_input_widget.canceled.emit()
+            else:
+                self.hide()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def _present_notice(self, title: str, message: str = "", *, detail: str = "",
                         danger: bool = False, glyph: Optional[str] = None):
@@ -404,8 +521,12 @@ class PersianCalendarWidget(BaseFramelessWindow):
         main_layout.addLayout(self._create_gregorian_bar())
         self.weekdays_layout = self._create_weekdays_header()
         main_layout.addLayout(self.weekdays_layout)
+        self.calendar_grid = CalendarGrid()
+        self.calendar_grid.setAccessibleName("تقویم")
+        self.calendar_grid.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.calendar_grid_layout = self._create_calendar_grid()
-        main_layout.addLayout(self.calendar_grid_layout)
+        self.calendar_grid.setLayout(self.calendar_grid_layout)
+        main_layout.addWidget(self.calendar_grid)
 
         self.overlay_blocker = OverlayBlocker(self)
 
@@ -414,6 +535,8 @@ class PersianCalendarWidget(BaseFramelessWindow):
         # One persistent instance per shape (single-button notice, two-button
         # ask), shown and hidden, so nothing has to track a destroyed widget.
         self._active_overlay: Optional[ConfirmOverlay] = None
+        self._overlay_return_focus = None
+        self._surface_return_focus = None
         self._editing_event_key: Optional[str] = None
         self._pending_remove: Optional[jdatetime.date] = None
         self._pending_remove_key: Optional[str] = None
@@ -450,7 +573,7 @@ class PersianCalendarWidget(BaseFramelessWindow):
         self._merge_overlay.hide()
 
         # Every surface that keeps the popup open reports its own show/hide, so
-        # the temporary topmost band (F1a) is derived from the real state
+        # the temporary topmost band is derived from the real state
         # instead of from each open/close path remembering to ask.
         self._watch_sub_windows(self._notice_overlay, self._remove_overlay,
                                 self._merge_overlay)
@@ -467,10 +590,14 @@ class PersianCalendarWidget(BaseFramelessWindow):
         self._watch_sub_windows(self.event_input_widget)
 
     def _create_header(self) -> QHBoxLayout:
-        self.left_arrow_btn = QPushButton("❮")
-        self.left_arrow_btn.clicked.connect(self.next_month)
-        self.right_arrow_btn = QPushButton("❯")
+        self.right_arrow_btn = FocusTooltipButton("❯")
+        self.right_arrow_btn.setAccessibleName("ماه قبل")
+        self.right_arrow_btn.setToolTip("ماه قبل")
         self.right_arrow_btn.clicked.connect(self.prev_month)
+        self.left_arrow_btn = FocusTooltipButton("❮")
+        self.left_arrow_btn.setAccessibleName("ماه بعد")
+        self.left_arrow_btn.setToolTip("ماه بعد")
+        self.left_arrow_btn.clicked.connect(self.next_month)
         self.year_label = QLabel()
         self.month_label = QLabel()
         month_year_layout = QHBoxLayout()
@@ -480,7 +607,10 @@ class PersianCalendarWidget(BaseFramelessWindow):
         month_year_layout.addWidget(self.year_label)
         month_year_layout.addWidget(self.month_label)
 
-        month_year_container = QWidget()
+        month_year_container = CalendarHeaderAction()
+        self.month_year_control = month_year_container
+        month_year_container.setAccessibleName("برو به تاریخ")
+        month_year_container.activated.connect(self._open_go_to_date_window)
         month_year_container.setLayout(month_year_layout)
         month_year_container.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         month_year_container.customContextMenuRequested.connect(self._show_go_to_date_menu)
@@ -496,9 +626,10 @@ class PersianCalendarWidget(BaseFramelessWindow):
         return header_layout
 
     def _create_gregorian_bar(self) -> QHBoxLayout:
-        self.gregorian_date_label = ClickableLabel()
+        self.gregorian_date_label = CalendarDateAction()
+        self.gregorian_date_label.setAccessibleName("تغییر قالب تاریخ میلادی")
         self.gregorian_date_label.clicked.connect(self._toggle_gregorian_format)
-        self.today_btn = QPushButton("امروز")
+        self.today_btn = FocusRingButton("امروز")
         self.today_btn.clicked.connect(self.go_to_today)
         layout = QHBoxLayout()
         layout.setContentsMargins(0, 0, 0, 10)
@@ -522,12 +653,13 @@ class PersianCalendarWidget(BaseFramelessWindow):
 
     def _create_calendar_grid(self):
         grid_layout = QGridLayout()
+        grid_layout.setContentsMargins(0, 0, 0, 0)
         grid_layout.setSpacing(5)
         grid_layout.setOriginCorner(Qt.Corner.TopRightCorner)
         for row in range(self.ROWS):
             week_labels = []
             for col in range(self.COLS):
-                label = ClickableLabel()
+                label = CalendarDayCell()
                 label.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 label.setFixedSize(APP_CONFIG.DAY_LABEL_SIZE, APP_CONFIG.DAY_LABEL_SIZE)
                 label.clicked.connect(self._on_day_clicked)
@@ -576,11 +708,15 @@ class PersianCalendarWidget(BaseFramelessWindow):
         self.right_arrow_btn.setFont(nav_button_font)
         self.left_arrow_btn.setStyleSheet(nav_button_stylesheet(APP_CONFIG.get_current_palette(), "transparent"))
         self.right_arrow_btn.setStyleSheet(nav_button_stylesheet(APP_CONFIG.get_current_palette(), "transparent"))
-        self.left_arrow_btn.setFixedSize(30, 30)
-        self.right_arrow_btn.setFixedSize(30, 30)
+        for button in (self.left_arrow_btn, self.right_arrow_btn):
+            metrics = button.fontMetrics()
+            button.setFixedSize(max(30, metrics.horizontalAdvance(button.text()) + 2),
+                                max(30, metrics.height()))
         self.today_btn.setFont(today_button_font)
         self.today_btn.setStyleSheet(nav_button_stylesheet(APP_CONFIG.get_current_palette(), accent_color, is_today_button=True))
-        self.today_btn.setFixedSize(60, 30)
+        metrics = self.today_btn.fontMetrics()
+        self.today_btn.setFixedSize(max(60, metrics.horizontalAdvance(self.today_btn.text()) + 2),
+                                    max(30, metrics.height()))
         header_style = f"color: {text_color}; font-size: {APP_CONFIG.FONT_SIZE_HEADER}px; font-weight: bold; font-family: '{APP_CONFIG.FONT_FAMILY}';"
         self.year_label.setStyleSheet(header_style)
         self.month_label.setStyleSheet(header_style)
@@ -607,8 +743,75 @@ class PersianCalendarWidget(BaseFramelessWindow):
         self.fill_calendar_grid()
 
     def fill_calendar_grid(self):
+        focused = self.focusWidget()
+        focused_date = (focused.jalali_date
+                        if isinstance(focused, CalendarDayCell) else None)
+        keyboard_focused = bool(focused_date and focused._keyboard_focused)
         self._update_header()
         self._fill_grid_cells()
+        all_cells = [cell for row in self.day_labels for cell in row]
+        dates = {cell.jalali_date: cell for cell in all_cells}
+        preferred = (focused_date if focused_date in dates else
+                     self.selected_date if self.selected_date in dates else
+                     self.current_date if self.current_date in dates else
+                     self.display_date)
+        target = dates[preferred]
+        self._set_grid_tab_stop(target)
+        if focused_date is not None and target is not focused:
+            target.setFocus(Qt.FocusReason.ShortcutFocusReason if keyboard_focused
+                            else Qt.FocusReason.OtherFocusReason)
+
+    def _set_grid_tab_stop(self, target):
+        target.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        for row in self.day_labels:
+            for cell in row:
+                if cell is not target:
+                    cell.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        QWidget.setTabOrder(self.gregorian_date_label, target)
+
+    def navigate_day_focus(self, cell, event):
+        key = event.key()
+        day = cell.jalali_date
+        if day is None:
+            return False
+        if key == Qt.Key.Key_Home and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            target = self.current_date
+        elif key in (Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
+            step = 1 if key == Qt.Key.Key_PageDown else -1
+            yearly = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            month = day.month if yearly else day.month + step
+            year = day.year + step if yearly else day.year
+            if month == 13:
+                year, month = year + 1, 1
+            elif month == 0:
+                year, month = year - 1, 12
+            if not APP_CONFIG.SUPPORTED_MIN_YEAR <= year <= APP_CONFIG.SUPPORTED_MAX_YEAR:
+                return True
+            target = jdatetime.date(year, month, min(day.day, days_in_jalali_month(year, month)))
+            self.display_date = target
+            self.fill_calendar_grid()
+        else:
+            offsets = {
+                Qt.Key.Key_Right: -1, Qt.Key.Key_Left: 1,
+                Qt.Key.Key_Up: -7, Qt.Key.Key_Down: 7,
+                Qt.Key.Key_Home: -day.weekday(),
+                Qt.Key.Key_End: 6 - day.weekday(),
+            }
+            if key not in offsets:
+                return False
+            target = day + datetime.timedelta(days=offsets[key])
+        if not APP_CONFIG.SUPPORTED_MIN_YEAR <= target.year <= APP_CONFIG.SUPPORTED_MAX_YEAR:
+            return True
+        target_cell = next((item for row in self.day_labels for item in row
+                            if item.jalali_date == target), None)
+        if target_cell is None:
+            self.display_date = target
+            self.fill_calendar_grid()
+            target_cell = next(item for row in self.day_labels for item in row
+                               if item.jalali_date == target)
+        self._set_grid_tab_stop(target_cell)
+        target_cell.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        return True
 
     def _fill_grid_cells(self):
         first_day = self.display_date.replace(day=1)
@@ -623,17 +826,45 @@ class PersianCalendarWidget(BaseFramelessWindow):
 
                 matched = events_for_date(self.user_events, current_day)
                 label.has_user_event = bool(matched is not None and matched[1].get("text"))
-                is_in_display_month = (current_day.month == self.display_date.month)
+                entries = events_on_date(self.user_events, current_day)
+                holidays = self.holidays_cache.get(current_day.year, {}).get(
+                    (current_day.month, current_day.day), [])
+                name = format_jalali_long(current_day)
+                if entries:
+                    name += f"، {to_persian_digits(len(entries))} رویداد"
+                if holidays:
+                    name += "، تعطیل: " + "، ".join(holidays)
+                label.setAccessibleName(name)
+                is_in_display_month = ((current_day.year, current_day.month) ==
+                                       (self.display_date.year, self.display_date.month))
+                label.set_holiday_dot(
+                    bool(holidays) and (current_day.weekday() == 6 or bool(entries)),
+                    muted=not is_in_display_month)
                 stylesheet, tooltip = self._get_day_style(current_day, is_in_display_month)
                 label.setStyleSheet(stylesheet)
                 label.setToolTip(tooltip)
                 current_day += datetime.timedelta(days=1)
 
     def _update_header(self):
-        self.month_label.setText(persian_month_name(self.display_date.month))
-        self.year_label.setText(to_persian_digits(self.display_date.year))
+        # Two different questions, on purpose: the title names the month being
+        # browsed, while the Gregorian line reports the SELECTED cell. They
+        # diverge the moment the user pages away without picking a day, and
+        # that is the intended reading - the title is the page, the date line
+        # is the cursor.
+        month = persian_month_name(self.display_date.month)
+        year = to_persian_digits(self.display_date.year)
+        if self.month_label.text() != month or self.year_label.text() != year:
+            self.month_label.setText(month)
+            self.year_label.setText(year)
+            header = self.month_label.parentWidget()
+            header.layout().invalidate()
+            header.updateGeometry()
+            self.layout().invalidate()
+            self.layout().activate()
+            header.layout().activate()
         greg_date = self.selected_date.togregorian()
         self.gregorian_date_label.setText(greg_date.strftime("%m/%d/%Y") if self._show_gregorian_mdy else greg_date.strftime("%b %d, %Y"))
+        self.gregorian_date_label.setAccessibleDescription(self.gregorian_date_label.text())
 
     def _determine_day_style(self, jdate: jdatetime.date, is_in_month: bool) -> DayStyle:
         """Determines visual styling for a calendar cell based on: current day, selected day,
@@ -696,6 +927,16 @@ class PersianCalendarWidget(BaseFramelessWindow):
                 style.background_color = rgba_string(base_color_hex, 0.15)
                 style.hover_background_color = rgba_string(base_color_hex, 0.3)
 
+            if is_today and is_special_day:
+                # The chosen V1 treatment keeps the palette ink, accepting
+                # reduced contrast on some packs instead of changing its hue.
+                if is_holiday:
+                    base_color_hex = palette['HOLIDAY_COLOR']
+                style.text_color = style.hover_text_color = base_color_hex
+                wash = 0.30 if is_selected else 0.15
+                style.background_color = mix_colors(palette['BACKGROUND_COLOR'], base_color_hex, wash)
+                style.hover_background_color = style.background_color
+
             if is_today or is_selected:
                 style.border_style = f"1px solid {base_color_hex}"
             if is_today:
@@ -718,8 +959,31 @@ class PersianCalendarWidget(BaseFramelessWindow):
 
         base_style = (f"background-color: {style.background_color}; color: {style.text_color}; border: {style.border_style}; border-radius: 8px; font-size: {style.font_size}px; font-weight: bold; font-family: '{APP_CONFIG.FONT_FAMILY}';")
 
-        stylesheet = f"QLabel {{ {base_style} }} QLabel:hover {{ background-color: {style.hover_background_color}; }}"
+        hover_ink = (f" color: {style.hover_text_color};"
+                     if style.hover_text_color else "")
+        stylesheet = f"QLabel {{ {base_style} }} QLabel:hover {{ background-color: {style.hover_background_color};{hover_ink} }}"
         return stylesheet, style.tooltip
+
+    def day_focus_ring_color(self, cell: CalendarDayCell) -> str:
+        palette = APP_CONFIG.get_current_palette()
+        day = cell.jalali_date
+        style = self._determine_day_style(day, (day.year, day.month) ==
+                                          (self.display_date.year, self.display_date.month))
+        fill = style.hover_background_color if cell.underMouse() else style.background_color
+        ground = palette["BACKGROUND_COLOR"]
+        if fill.startswith("rgba("):
+            red, green, blue, alpha = (float(value.strip())
+                                       for value in fill[5:-1].split(","))
+            color = QColor(int(red), int(green), int(blue)).name()
+            ground = mix_colors(ground, color, alpha if alpha <= 1 else alpha / 255)
+        elif fill != "transparent":
+            ground = fill
+        neutral = QColor.fromHsl(0, 0, QColor(palette["TEXT_COLOR"]).lightness()).name()
+        ink = legible_on(neutral, ground, 4.0)
+        if contrast_ratio(QColor(ink), QColor(ground)) >= 4.0:
+            return ink
+        return max(("#000000", "#ffffff"),
+                   key=lambda candidate: contrast_ratio(QColor(candidate), QColor(ground)))
 
     def _navigate(self, months: int):
         year = self.display_date.year
@@ -790,8 +1054,11 @@ class PersianCalendarWidget(BaseFramelessWindow):
         self._update_header()
 
     def _show_go_to_date_menu(self, pos):
-        menu = QMenu(self)
-        menu.setStyleSheet(plain_menu_stylesheet(APP_CONFIG.get_current_palette()))
+        # A PlainMenu, not a stock QMenu: the class signs on to the same
+        # restyle hook the day and tray menus use, so a theme flip with this
+        # menu open re-dresses its frame and caption instead of leaving them
+        # on the old pack.
+        menu = PlainMenu(self)
         go_to_action = MenuActionWidget("برو به تاریخ", menu)
 
         def _open_after_menu_close():
@@ -810,10 +1077,13 @@ class PersianCalendarWidget(BaseFramelessWindow):
             timer.start(50)
 
         go_to_action.triggered.connect(_open_after_menu_close)
-        action = QWidgetAction(self)
+        # The row rides the menu, not the calendar: a QWidgetAction parented
+        # on the calendar outlived every one of these menus.
+        action = QWidgetAction(menu)
         action.setDefaultWidget(go_to_action)
         menu.addAction(action)
         menu.exec(clamp_popup_to_work_area(menu, self.mapToGlobal(pos)))
+        menu.deleteLater()
 
     def _open_go_to_date_window(self):
         if not self.isVisible():
@@ -827,6 +1097,7 @@ class PersianCalendarWidget(BaseFramelessWindow):
             self.go_to_window.deleteLater()
             self.go_to_window = None
         if self.go_to_window is None:
+            self._remember_surface_focus()
             self.overlay_blocker.setGeometry(self.rect())
             self.overlay_blocker.show()
             self.overlay_blocker.raise_()
@@ -852,6 +1123,7 @@ class PersianCalendarWidget(BaseFramelessWindow):
             window.move(x, y)
             window.show()
             window.raise_()
+            window.entry_focus.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _on_go_to_window_destroyed(self, window: GoToDateWindow):
         if window is not self.go_to_window:
@@ -868,6 +1140,8 @@ class PersianCalendarWidget(BaseFramelessWindow):
         # The dialog's protection ends with it: an outside click while it was
         # up left the popup inactive, and the next click-away must land.
         self._restore_popup_activation()
+        previous, self._surface_return_focus = self._surface_return_focus, None
+        self._restore_popup_focus(previous)
 
     def _fit_event_editor(self):
         """Size the editor overlay inside the popup's own fixed footprint.
@@ -901,6 +1175,7 @@ class PersianCalendarWidget(BaseFramelessWindow):
         self._cancel_day_tooltips()
         self.editing_date = jdate
         self._editing_event_key = key
+        self._remember_surface_focus()
         existing_text = entry.get("text", "")
         recurrence = entry.get("recurrence", RECURRENCE_NONE)
         remove_after_finish = entry.get("remove_after_finish", False)
@@ -916,6 +1191,7 @@ class PersianCalendarWidget(BaseFramelessWindow):
         self._fit_event_editor()
         self.event_input_widget.show()
         self.event_input_widget.raise_()
+        self.event_input_widget.focus_entry()
 
     def _show_event_input_widget(self, jdate: jdatetime.date):
         if not jdate or self.event_input_widget.isVisible():
@@ -936,6 +1212,7 @@ class PersianCalendarWidget(BaseFramelessWindow):
         self._cancel_day_tooltips()
         self.editing_date = jdate
         self._editing_event_key = None
+        self._remember_surface_focus()
         self.event_input_widget.set_disabled_recurrences(taken)
         # Add mode: the editor asks for the last saved reminder itself, so the
         # next reminder starts where the last one ended. The hint measures the
@@ -948,6 +1225,7 @@ class PersianCalendarWidget(BaseFramelessWindow):
         self._fit_event_editor()
         self.event_input_widget.show()
         self.event_input_widget.raise_()
+        self.event_input_widget.focus_entry()
 
     def _handle_event_saved(self, text: str, recurrence: str, remove_after_finish: bool,
                             reminder: Optional[dict]):
@@ -1062,6 +1340,8 @@ class PersianCalendarWidget(BaseFramelessWindow):
         # The editor's protection ends here: an outside click while it was up
         # left the popup inactive, and the next click-away must land.
         self._restore_popup_activation()
+        previous, self._surface_return_focus = self._surface_return_focus, None
+        self._restore_popup_focus(previous)
 
     def _ask_to_remove(self, *, jdate: Optional[jdatetime.date] = None,
                        key: Optional[str] = None):
@@ -1087,7 +1367,6 @@ class PersianCalendarWidget(BaseFramelessWindow):
             best = events_for_date(self.user_events, jdate)
             entry = best[1] if best else None
         text = str(entry.get("text", "")) if entry else ""
-        preview = truncate_preview(text)
         self._pending_remove = jdate
         self._pending_remove_key = key
         self._pending_remove_subjects = subjects
@@ -1098,7 +1377,8 @@ class PersianCalendarWidget(BaseFramelessWindow):
         # event's other occurrences are named before they go.
         self._remove_overlay.set_message(
             delete_confirmation_message(sorted(subjects)))
-        self._remove_overlay.set_detail(preview)
+        self._remove_overlay.set_event_preview(
+            text, self.height() - 2 * EVENT_PREVIEW_MARGIN_PX)
         self._present_overlay(self._remove_overlay)
 
     def _on_remove_choice(self, text: str):

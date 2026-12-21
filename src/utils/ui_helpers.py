@@ -7,13 +7,15 @@ UI elements, such as dynamically drawing pixmaps or building shared stylesheets.
 """
 import ctypes
 import sys
+from dataclasses import dataclass
 from typing import Optional
 
-from PySide6.QtCore import QPoint, QRectF, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QPainter, QPainterPath, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox,
-                             QScrollArea, QStyle, QStyleOptionComboBox,
-                             QStylePainter)
+from PySide6.QtWidgets import (QAbstractItemView, QAbstractScrollArea,
+                               QApplication, QComboBox,
+                               QPushButton, QScrollArea, QStyle, QStyleOptionComboBox,
+                               QStylePainter)
 
 from config import APP_CONFIG
 from utils.date_utils import from_persian_digits
@@ -128,6 +130,14 @@ def center_on_screen(widget, screen=None) -> None:
                                     geo.right() + 1 - widget.width())),
                 max(geo.top(), min(geo.center().y() - widget.height() // 2,
                                    geo.bottom() + 1 - widget.height())))
+
+
+def window_height_for_screen(widget, desired: int) -> int:
+    """Keep a tool window's design height unless its screen cannot fit it."""
+    screen = widget.screen()
+    available = screen.availableGeometry().height() if screen else 0
+    return min(desired, available) if available > 0 else desired
+
 
 def paint_rounded_card(painter: QPainter, rect, fill_color, border_color, radius: float) -> QPainterPath:
     """Paint the app's rounded-card background (antialiased fill + 1px border).
@@ -270,10 +280,49 @@ _WS_EX_TOPMOST = 0x00000008
 # GetWindow's "next window above this one in the Z order": the walk the
 # covered-verdict climbs.
 GW_HWNDPREV = 3
+# GetWindow's owner query: a popup menu or a shell flyout has one, an ordinary
+# application window does not.
+GW_OWNER = 4
+_WS_EX_TOOLWINDOW = 0x00000080
+_WS_EX_APPWINDOW = 0x00040000
 # DwmGetWindowAttribute's cloak flag: a suspended UWP app or a virtual
 # desktop's other windows keep a rect and stay "visible" to Win32, and only
 # the DWM knows they paint nothing.
 DWMWA_CLOAKED = 14
+
+# The notification area's overflow panel - the only way to reach a tray icon
+# that does not fit on the strip. It answers a second question besides the
+# keep-alive's: reaching such an icon means opening this panel first, and that
+# press takes the foreground before the icon's own click is delivered, so a
+# popup dismissed by it must read the reach as the tray rather than as another
+# program (``win32_foreground_is_tray_flyout``).
+TRAY_FLYOUT_CLASSES = (
+    "NotifyIconOverflowWindow",             # Windows 10's hidden-icons flyout
+    "TopLevelWindowForOverflowXamlIsland",  # Windows 11's hidden-icons flyout
+)
+_TRAY_FLYOUT_CLASSES_CASEFOLD = frozenset(
+    name.casefold() for name in TRAY_FLYOUT_CLASSES)
+
+# The topmost keep-alive must never climb over a menu or one of the shell's own
+# flyouts: they share the topmost band with the reminder card, and re-claiming
+# the band while one is up puts the card on top of the menu the user just
+# opened. The class names are Win32's stable identifiers. Probed on a Windows
+# 11 (24H2) desktop with the overflow flyout open: the hidden-icons panel is
+# "TopLevelWindowForOverflowXamlIsland" (titled "System tray overflow window.",
+# owned by explorer.exe), and the Quick Settings/calendar flyouts ride
+# "Xaml_WindowedPopupClass" (titled "PopupHost", owned by Shell_TrayWnd).
+SHELL_POPUP_CLASSES = (
+    *TRAY_FLYOUT_CLASSES,
+    "#32768",                               # every Win32 popup menu
+    "XamlExplorerHostIslandWindow",         # Windows 11's shell flyout host
+    "Xaml_WindowedPopupClass",              # Windows 11's shell popup host
+    "Windows.UI.Core.CoreWindow",           # UWP/shell flyouts
+    "Shell_TrayWnd",                        # the taskbar
+    "Shell_SecondaryTrayWnd",               # every secondary taskbar
+    "DV2ControlHost",                       # taskbar jump lists
+)
+_SHELL_POPUP_CLASSES_CASEFOLD = frozenset(
+    name.casefold() for name in SHELL_POPUP_CLASSES)
 
 
 class _WIN32_RECT(ctypes.Structure):
@@ -312,6 +361,13 @@ def _typed_user32():
         dll.GetWindowRect.argtypes = [ctypes.c_void_p,
                                       ctypes.POINTER(_WIN32_RECT)]
         dll.GetWindowRect.restype = ctypes.c_bool
+        dll.GetClassNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p,
+                                      ctypes.c_int]
+        dll.GetClassNameW.restype = ctypes.c_int
+        dll.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+        dll.FindWindowW.restype = ctypes.c_void_p
+        dll.GetForegroundWindow.argtypes = []
+        dll.GetForegroundWindow.restype = ctypes.c_void_p
         _typed_user32_dll = dll
     return _typed_user32_dll
 
@@ -397,42 +453,243 @@ def win32_window_is_cloaked(hwnd: int) -> bool:
     return result == 0 and cloaked.value != 0
 
 
-def _rects_overlap(first: "_WIN32_RECT", second: "_WIN32_RECT") -> bool:
-    return (first.left < second.right and second.left < first.right
-            and first.top < second.bottom and second.top < first.bottom)
+@dataclass(frozen=True)
+class AboveWindow:
+    """One top-level window above the card in the Z order.
+
+    The walk records every window above, visible or not: the keep-alive's
+    verdict needs the visible ones, and the opt-in trace needs the rest to
+    answer "what was actually above the card at that moment"."""
+    hwnd: int
+    class_name: str
+    pid: int
+    rect: tuple
+    visible: bool
+    cloaked: bool
+    foreground: bool
+    topmost: bool
+    tool_window: bool
+    has_owner: bool
+    app_window: bool
+
+
+@dataclass(frozen=True)
+class CoverVerdict:
+    """What the keep-alive sees above the card, and what it may do about it.
+
+    ``foreign_cover`` is the ordinary case the keep-alive exists for: another
+    program's window is over the card, so the band is worth re-claiming.
+    ``shell_popups`` names the menu/shell windows above and over it - while
+    any is up the card must stand down, because climbing would put it on top
+    of the menu the user just opened. ``above`` is the raw walk, kept for the
+    opt-in trace."""
+    foreign_cover: bool = False
+    shell_popups: tuple = ()
+    above: tuple = ()
+
+    @property
+    def ordinary_cover(self) -> bool:
+        """Whether another program's ordinary window is above and over this one.
+
+        The shell's own surfaces are excluded, taskbar and tray flyouts first
+        of all: a popup opened from the tray has the toolbar and its flyouts
+        above it as a matter of course, so reading them as "another program
+        covers it" turned the tray click into a raise instead of the close the
+        user asked for."""
+        return self.foreign_cover and not self.shell_popups
+
+
+def _rect_tuple(rect: "_WIN32_RECT") -> tuple:
+    return (rect.left, rect.top, rect.right, rect.bottom)
+
+
+def _rects_overlap_tuple(first: tuple, second: tuple) -> bool:
+    return (first[0] < second[2] and second[0] < first[2]
+            and first[1] < second[3] and second[1] < first[3])
+
+
+# The one typed kernel32 the trace's process names ride; the walk itself never
+# needs it, so it is loaded only when a trace line is formatted.
+_typed_kernel32_dll = None
+
+
+def _typed_kernel32():
+    """The typed kernel32 singleton (lazily loaded, signatures declared once)."""
+    global _typed_kernel32_dll
+    if _typed_kernel32_dll is None:
+        dll = ctypes.WinDLL("kernel32", use_last_error=True)
+        dll.OpenProcess.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.c_uint]
+        dll.OpenProcess.restype = ctypes.c_void_p
+        dll.QueryFullProcessImageNameW.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_wchar_p,
+            ctypes.POINTER(ctypes.c_ulong)]
+        dll.QueryFullProcessImageNameW.restype = ctypes.c_bool
+        dll.CloseHandle.argtypes = [ctypes.c_void_p]
+        dll.CloseHandle.restype = ctypes.c_bool
+        _typed_kernel32_dll = dll
+    return _typed_kernel32_dll
+
+
+def process_exe_name(pid: int) -> str:
+    """Best-effort image name behind a pid (the trace's readability aid)."""
+    if sys.platform != "win32" or not pid:
+        return "?"
+    kernel32 = _typed_kernel32()
+    handle = kernel32.OpenProcess(0x1000, 0, pid)  # QUERY_LIMITED_INFORMATION
+    if not handle:
+        return "?"
+    try:
+        buffer = ctypes.create_unicode_buffer(1024)
+        size = ctypes.c_ulong(1024)
+        if kernel32.QueryFullProcessImageNameW(
+                handle, 0, buffer, ctypes.byref(size)):
+            return buffer.value.rsplit("\\", 1)[-1]
+        return "?"
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _shell_process_id():
+    """The pid of the process that owns the taskbar - the shell, by whatever
+    name. ``None`` when there is no taskbar to ask."""
+    if sys.platform != "win32":
+        return None
+    user32 = _typed_user32()
+    tray = user32.FindWindowW("Shell_TrayWnd", None)
+    if not tray:
+        return None
+    pid = ctypes.c_ulong()
+    user32.GetWindowThreadProcessId(tray, ctypes.byref(pid))
+    return pid.value or None
+
+
+def _window_info(hwnd: int, foreground) -> AboveWindow:
+    """Read one top-level window's Z-order-relevant facts."""
+    user32 = _typed_user32()
+    visible = bool(user32.IsWindowVisible(hwnd))
+    cloaked = win32_window_is_cloaked(hwnd) if visible else False
+    pid = ctypes.c_ulong()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    rect = _WIN32_RECT()
+    has_rect = bool(user32.GetWindowRect(hwnd, ctypes.byref(rect)))
+    class_buffer = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, class_buffer, 256)
+    style = user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
+    return AboveWindow(
+        hwnd=int(hwnd),
+        class_name=class_buffer.value,
+        pid=pid.value,
+        rect=_rect_tuple(rect) if has_rect else (0, 0, 0, 0),
+        visible=visible,
+        cloaked=cloaked,
+        foreground=hwnd == foreground,
+        topmost=bool(style & _WS_EX_TOPMOST),
+        tool_window=bool(style & _WS_EX_TOOLWINDOW),
+        has_owner=bool(user32.GetWindow(hwnd, GW_OWNER)),
+        app_window=bool(style & _WS_EX_APPWINDOW),
+    )
+
+
+def _windows_above(hwnd: int) -> tuple:
+    """Every top-level window above ``hwnd`` in the Z order, nearest first."""
+    user32 = _typed_user32()
+    foreground = user32.GetForegroundWindow()
+    windows = []
+    above = user32.GetWindow(hwnd, GW_HWNDPREV)
+    while above:
+        windows.append(_window_info(above, foreground))
+        above = user32.GetWindow(above, GW_HWNDPREV)
+    return tuple(windows)
+
+
+def win32_foreground_is_tray_flyout() -> bool:
+    """(Windows) Did the hidden-icons flyout just take the foreground?
+
+    A tray icon that does not fit on the strip can only be reached through that
+    flyout, and opening it takes the foreground before the icon's own click
+    arrives. A popup that dismissed itself on that press then read the icon's
+    click as "open again" - which is how the calendar became impossible to close
+    from the overflow. ``False`` off Windows or when nothing holds the
+    foreground."""
+    if sys.platform != "win32":
+        return False
+    user32 = _typed_user32()
+    foreground = user32.GetForegroundWindow()
+    if not foreground:
+        return False
+    class_name = _window_info(foreground, foreground).class_name
+    return class_name.casefold() in _TRAY_FLYOUT_CLASSES_CASEFOLD
+
+
+def _is_shell_popup(window: AboveWindow, shell_pid) -> bool:
+    """Whether ``window`` is a menu or a shell flyout the card must not cover."""
+    if window.class_name.casefold() in _SHELL_POPUP_CLASSES_CASEFOLD:
+        return True
+    if shell_pid is None or window.pid != shell_pid or not window.foreground:
+        return False
+    # A foreground window of the shell process is one of its flyouts unless it
+    # is an ordinary application window - File Explorer is explorer.exe too,
+    # and the card must still climb over one that covers it.
+    return not (window.app_window
+                or (not window.tool_window and not window.has_owner))
+
+
+def cover_verdict_from_windows(windows, card_rect: tuple, own_pid: int,
+                               shell_pid=None) -> CoverVerdict:
+    """Classify a Z-order walk above the card (pure; the Win32 walk feeds it).
+
+    Only a visible, non-cloaked window that overlaps the card counts. A shell
+    popup suppresses the keep-alive whatever else is above; an ordinary
+    foreign window is what earns a re-assert. ``shell_pid`` is the taskbar's
+    process, so the shell's own flyouts are recognised even under a class name
+    this build does not list."""
+    foreign_cover = False
+    shell_popups = []
+    for window in windows:
+        if not window.visible or window.cloaked:
+            continue
+        if not _rects_overlap_tuple(card_rect, window.rect):
+            continue
+        if window.pid != own_pid:
+            foreign_cover = True
+        if _is_shell_popup(window, shell_pid):
+            shell_popups.append(window.class_name)
+    return CoverVerdict(foreign_cover, tuple(shell_popups), tuple(windows))
+
+
+def win32_cover_verdict(hwnd: int) -> CoverVerdict:
+    """(Windows) The keep-alive's whole question: what is above the card?
+
+    ``CoverVerdict()`` (nothing above) for an unreadable handle or a platform
+    without real windows, which keeps a card Qt has not mapped yet from asking
+    for a band it cannot join."""
+    if sys.platform != "win32":
+        return CoverVerdict()
+    user32 = _typed_user32()
+    card = _WIN32_RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(card)):
+        return CoverVerdict()
+    own_pid = ctypes.windll.kernel32.GetCurrentProcessId()
+    return cover_verdict_from_windows(
+        _windows_above(hwnd), _rect_tuple(card), own_pid, _shell_process_id())
 
 
 def win32_covered_by_foreign(hwnd: int) -> bool:
-    """(Windows) Is another program's window above ``hwnd`` and over it?
+    """(Windows) Is another program's ordinary window above ``hwnd`` and over it?
 
     The walk starts at the window directly above ``hwnd`` in the Z order and
     climbs. A window counts only when it is visible, not DWM-cloaked, owned by
     ANOTHER process, and its rect overlaps ``hwnd``'s. Our own windows never
     count: the card's own «بعداً» menu is a popup of this process, and a
     re-assert while it is open is exactly the bug this verdict exists to
-    prevent - the menu would end up beneath the card it belongs to.
+    prevent - the menu would end up beneath the card it belongs to. The
+    shell's own surfaces never count either (``CoverVerdict.ordinary_cover``):
+    the taskbar and its tray flyouts sit above a popup opened from the tray every
+    time, and the click that follows is the user closing it.
 
     ``False`` for an unreadable handle, which keeps a card that Qt has not
     mapped yet from asking for a band it cannot join."""
-    if sys.platform != "win32":
-        return False
-    user32 = _typed_user32()
-    card = _WIN32_RECT()
-    if not user32.GetWindowRect(hwnd, ctypes.byref(card)):
-        return False
-    own_pid = ctypes.windll.kernel32.GetCurrentProcessId()
-    above = user32.GetWindow(hwnd, GW_HWNDPREV)
-    while above:
-        if user32.IsWindowVisible(above) and not win32_window_is_cloaked(above):
-            owner = ctypes.c_ulong()
-            user32.GetWindowThreadProcessId(above, ctypes.byref(owner))
-            if owner.value != own_pid:
-                other = _WIN32_RECT()
-                if (user32.GetWindowRect(above, ctypes.byref(other))
-                        and _rects_overlap(card, other)):
-                    return True
-        above = user32.GetWindow(above, GW_HWNDPREV)
-    return False
+    return win32_cover_verdict(hwnd).ordinary_cover
 
 
 class HoverDriverMixin:
@@ -732,12 +989,9 @@ class YearRangeValidationMixin:
         self.year_input.setStyleSheet(builder(palette, **kwargs))
 
 
-# Font em relative to the tray pixmap's side. Two Vazirmatn bold digits advance
-# ~1.156 em, so the ratio must stay under ~0.87 or the pair overflows the canvas:
-# the point-size days (26pt on a 38px canvas) converted to ~34.7px em at 96dpi and
-# clipped both digits' outer tails. 0.868 is the widest no-damage rendering - 0.16px
-# of sub-pixel slack - which reads full-bleed without losing a single drawn pixel.
+# Keep the design em's height while leaving wide pairs a transparent edge.
 TRAY_GLYPH_TO_ICON_RATIO = 0.868
+TRAY_GLYPH_INSET_PX = 2
 
 
 def create_tray_pixmap(day_str: str, color_hex: str) -> QPixmap:
@@ -746,8 +1000,8 @@ def create_tray_pixmap(day_str: str, color_hex: str) -> QPixmap:
 
     This function handles DPI scaling to ensure the icon looks crisp on
     high-resolution displays: the glyph em rides the pixmap side in pixels
-    (TRAY_GLYPH_TO_ICON_RATIO), never a point size, so the logical-DPI
-    conversion cannot overflow the canvas on either DPI branch.
+    (TRAY_GLYPH_TO_ICON_RATIO), never a point size, with wide text fitted
+    to the canvas before painting.
     """
     screen = QApplication.primaryScreen()
     dpi = screen.logicalDotsPerInch() if screen else 96
@@ -766,6 +1020,14 @@ def create_tray_pixmap(day_str: str, color_hex: str) -> QPixmap:
     font = QFont(APP_CONFIG.FONT_FAMILY)
     font.setPixelSize(font_px)
     font.setBold(True)
+    stretch = 100
+    while stretch > 1:
+        metrics = QFontMetrics(font)
+        width = max(metrics.horizontalAdvance(day_str), metrics.boundingRect(day_str).width())
+        if width <= icon_size - 2 * TRAY_GLYPH_INSET_PX:
+            break
+        stretch -= 1
+        font.setStretch(stretch)
     painter.setFont(font)
 
     painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, day_str)
@@ -834,7 +1096,135 @@ def ensure_popup_fits(combo: QComboBox) -> None:
         view.setMinimumWidth(need)
 
 
-class DigitsFirstCombo(QComboBox):
+# A combo list keeps opening downward while at least this many rows fit on the
+# screen below its field; below that it flips up when the space above is
+# larger. Five rows is the smallest list that still reads as a list rather
+# than a sliver of one. This floor also covers the rule's eight-row band: a
+# list with eight or more rows below never flips.
+POPUP_MIN_DOWNWARD_ROWS = 5
+
+
+def popup_placement(anchor: QPoint, combo_height: int, popup_size: QSize,
+                    row_height: int, screen_rect: QRect,
+                    work_area: QRect, popup_x: Optional[int] = None) -> QRect:
+    """Where a combo popup opens, and how tall.
+
+    Direction is judged against the screen, like Qt's own placement (and the
+    tree before 7ac96e4): a popup opens downward whenever the whole list or
+    at least ``POPUP_MIN_DOWNWARD_ROWS`` rows fit below, and flips up only
+    when fewer fit and the space above is larger. Height and position are then
+    clamped to the work area, so the popup never covers the taskbar and its
+    last row stays reachable by scrolling. Width and the horizontal alignment
+    follow the field (``popup_x`` keeps Qt's own alignment when the popup is
+    wider than it, as in RTL).
+    """
+    field_bottom = anchor.y() + combo_height
+    below_screen = max(0, screen_rect.bottom() + 1 - field_bottom)
+    above_screen = max(0, anchor.y() - screen_rect.top())
+    below_area = max(0, work_area.bottom() + 1 - field_bottom)
+    above_area = max(0, anchor.y() - work_area.top())
+    if row_height > 0:
+        rows_below = below_screen // row_height
+    else:
+        rows_below = 0
+    fits_below = popup_size.height() <= below_screen
+    downward = (fits_below
+                or rows_below >= POPUP_MIN_DOWNWARD_ROWS
+                or above_screen <= below_screen)
+    if downward:
+        height = min(popup_size.height(), below_area)
+        y = field_bottom
+    else:
+        height = min(popup_size.height(), above_area)
+        y = anchor.y() - height
+    height = max(0, min(height, work_area.height()))
+    if height <= 0:
+        return QRect()
+    width = min(popup_size.width(), work_area.width())
+    x = anchor.x() if popup_x is None else popup_x
+    x = max(work_area.left(),
+            min(x, work_area.right() + 1 - width))
+    y = max(work_area.top(), min(y, work_area.bottom() + 1 - height))
+    return QRect(x, y, width, height)
+
+
+def fit_popup_to_work_area(combo: QComboBox) -> None:
+    """Place a combo's popup by :func:`popup_placement` and apply it."""
+    screen = combo.screen()
+    if screen is None:
+        return
+    view = combo.view()
+    rect = view.window().geometry()
+    row_height = view.sizeHintForRow(0) if combo.count() else 0
+    if row_height > 0:
+        visible_rows = min(combo.maxVisibleItems() or combo.count(),
+                           combo.count())
+        frame = max(0, rect.height() - view.viewport().height())
+        full_size = QSize(rect.width(), visible_rows * row_height + frame)
+    else:
+        full_size = rect.size()
+    placed = popup_placement(
+        combo.mapToGlobal(QPoint(0, 0)), combo.height(), full_size,
+        row_height, screen.geometry(), screen.availableGeometry(),
+        popup_x=rect.x())
+    if placed.isEmpty():
+        return
+    view.window().setGeometry(placed)
+
+
+class _PopupFitMixin:
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._popup_scroll_timer = QTimer(self)
+        self._popup_scroll_timer.setSingleShot(True)
+        self._popup_scroll_timer.timeout.connect(self._show_current_popup_item)
+        self.view().installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Show and watched is self.view():
+            # Qt may lay out the view after showPopup returns and the container
+            # was shortened; wait for that layout before locating its selection.
+            self._popup_scroll_timer.start(0)
+        elif (watched is self.view() and event.type() == QEvent.Type.KeyPress
+              and self.view().isVisible()
+              and event.modifiers() == Qt.KeyboardModifier.NoModifier):
+            if event.key() == Qt.Key.Key_Escape:
+                self.hidePopup()
+                return True
+            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+                index = self.view().currentIndex()
+                if index.isValid() and index.flags() & Qt.ItemFlag.ItemIsEnabled:
+                    self.setCurrentIndex(index.row())
+                    self.activated.emit(index.row())
+                    self.textActivated.emit(self.currentText())
+                    self.hidePopup()
+                return True
+        return super().eventFilter(watched, event)
+
+    def keyPressEvent(self, event):
+        if (event.modifiers() == Qt.KeyboardModifier.NoModifier
+                and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space)):
+            self.showPopup()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _show_current_popup_item(self):
+        view = self.view()
+        if view.isVisible():
+            view.doItemsLayout()
+            view.scrollTo(view.currentIndex(), QAbstractItemView.ScrollHint.EnsureVisible)
+
+    def showPopup(self):
+        super().showPopup()
+        fit_popup_to_work_area(self)
+
+
+class WorkAreaCombo(_PopupFitMixin, QComboBox):
+    """A plain combo with a popup that fits beside its field."""
+
+
+class DigitsFirstCombo(_PopupFitMixin, QComboBox):
     """Combo whose mixed «digits - month» labels always render digits-first.
 
     Items like «۰۶ - شهریور» are bidi-ambiguous: their visual order depends on
@@ -871,7 +1261,7 @@ class DigitsFirstCombo(QComboBox):
         super().showPopup()
 
 
-class FittingCombo(QComboBox):
+class FittingCombo(_PopupFitMixin, QComboBox):
     """A plain combo whose popup is guaranteed never to elide a row.
 
     ``ensure_popup_fits`` runs at every ``showPopup`` with the popup's own
@@ -959,6 +1349,16 @@ class KeyboardFocusRingMixin:
         self._apply_keyboard_focus(False)
         super().mousePressEvent(event)
 
+    def arm_keyboard_ring(self) -> None:
+        """Show the ring for a keyboard move that carried no Tab reason.
+
+        The arrow walk focuses its target with ``OtherFocusReason``, which
+        ``KEYBOARD_FOCUS_REASONS`` deliberately excludes (programmatic focus
+        must not outline). An arrow key IS the keyboard driving, so the walk
+        asks for the ring explicitly once the target has focus.
+        """
+        self._apply_keyboard_focus(True)
+
     def _apply_keyboard_focus(self, on: bool) -> None:
         if self._keyboard_focused == on:
             return
@@ -969,15 +1369,84 @@ class KeyboardFocusRingMixin:
         self.update()
 
 
+class FocusRingButton(KeyboardFocusRingMixin, QPushButton):
+    """A button whose stylesheet can distinguish keyboard from mouse focus."""
+
+    activate_on_return = True
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if self.activate_on_return and not event.isAutoRepeat():
+                self.click()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+def arm_keyboard_focus(widget) -> None:
+    """Focus ``widget`` for an arrow-driven move and show its ring.
+
+    ``OtherFocusReason`` keeps the move from being read as an initial seat or
+    a programmatic jump; the ring is then armed through the widget's own
+    keyboard-ring hook, so paint-only controls (the copy rows, the day cells)
+    light up exactly like the stylesheet ones.
+    """
+    reveal_within_scroll_area(widget)
+    widget.setFocus(Qt.FocusReason.OtherFocusReason)
+    hook = getattr(widget, "arm_keyboard_ring", None)
+    if callable(hook):
+        hook()
+        return
+    widget.setProperty(KEYBOARD_FOCUS_PROPERTY, True)
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
+    widget.update()
+
+
+def reveal_within_scroll_area(widget) -> None:
+    """Scroll the nearest list host so a keyboard-driven target is on screen.
+
+    A row focused below its list's viewport is focus nobody can see: the arrow
+    walked, and it reads as if nothing happened. Only an ancestor scroll area
+    is scrolled, so a target in an ordinary window costs one parent walk.
+    """
+    parent = widget.parentWidget()
+    while parent is not None:
+        if isinstance(parent, QAbstractScrollArea):
+            parent.ensureWidgetVisible(widget)
+            return
+        parent = parent.parentWidget()
+
+
+def focus_next_within(root, forward: bool) -> bool:
+    """Keep a Tab walk inside a visible in-window overlay."""
+    current = QApplication.focusWidget()
+    start = current if current is not None and root.isAncestorOf(current) else root
+    candidate = start
+    while True:
+        candidate = (candidate.nextInFocusChain() if forward
+                     else candidate.previousInFocusChain())
+        if candidate is start:
+            return True
+        if (root.isAncestorOf(candidate) and candidate.isVisible()
+                and candidate.isEnabled()
+                and candidate.focusPolicy() & Qt.FocusPolicy.TabFocus):
+            reason = Qt.FocusReason.TabFocusReason if forward else Qt.FocusReason.BacktabFocusReason
+            candidate.setFocus(reason)
+            return True
+
+
 def keyboard_focus_ring_css(selector: str, palette: dict,
                             color: Optional[str] = None) -> str:
     """The ``:focus`` clause gated to keyboard focus: a mouse click never
     draws the ring. The widget carries a 1px base border (transparent when
     its resting look has none) so the ring swaps the border color without
     moving any geometry. ``color`` defaults to the theme accent."""
-    ink = color if color is not None else palette['ACCENT_COLOR']
+    ink = color if color is not None else legible_on(
+        palette['ACCENT_COLOR'], palette['BACKGROUND_COLOR'], 3.0)
+    native_outline = " outline: none;" if selector == "QPushButton" else ""
     return (f'{selector}[{KEYBOARD_FOCUS_PROPERTY}="true"]:focus '
-            f'{{ border-color: {ink}; }}')
+            f'{{ border-color: {ink};{native_outline} }}')
 
 
 def accent_button_stylesheet(palette: dict, *, padding: str = "8px 18px",
@@ -1014,13 +1483,16 @@ def accent_button_stylesheet(palette: dict, *, padding: str = "8px 18px",
     disabled_text = rgba_string(text_color, 0.43)
     font_rule = f" font-size: {font_size}px;" if font_size else ""
     return (
-        f"QPushButton {{ background-color: {base.name()}; color: {text_color}; border: 1px solid transparent; border-radius: {radius}px; padding: {padding};{font_rule} font-family: '{APP_CONFIG.FONT_FAMILY}'; font-weight: bold; }}"
+        f"QPushButton {{ background-color: {base.name()}; color: {text_color}; border: 2px solid transparent; border-radius: {radius}px; padding: {padding};{font_rule} font-family: '{APP_CONFIG.FONT_FAMILY}'; font-weight: bold; }}"
         f"QPushButton:hover {{ background-color: {hover_color.name()}; color: {hover_text}; }}"
         f"QPushButton:pressed {{ background-color: {pressed_color.name()}; }}"
         f"QPushButton:disabled {{ background-color: {disabled_bg.name()}; color: {disabled_text}; }}"
-        # The keyboard ring rides the label's own polarity color: on an
-        # accent fill, the accent itself is invisible.
-        + keyboard_focus_ring_css("QPushButton", palette, color=text_color))
+        # The border sits at the button's outside edge, against the window,
+        # not just against the button fill.
+        + keyboard_focus_ring_css(
+            "QPushButton", palette, color=max(
+                ("#000000", "#ffffff"),
+                key=lambda ink: contrast_ratio(QColor(ink), QColor(palette["BACKGROUND_COLOR"])))))
 
 
 def ghost_button_stylesheet(palette: dict, *, padding: str = "8px 18px") -> str:
@@ -1032,7 +1504,8 @@ def ghost_button_stylesheet(palette: dict, *, padding: str = "8px 18px") -> str:
     return (
         f"QPushButton {{ background-color: transparent; color: {palette['TEXT_COLOR']}; border: 1px solid {palette['CALENDAR_BORDER_COLOR']}; border-radius: 8px; padding: {padding}; font-family: '{APP_CONFIG.FONT_FAMILY}'; font-weight: bold; }}"
         f"QPushButton:hover {{ border-color: {palette['ACCENT_COLOR']}; color: {palette['ACCENT_COLOR']}; }}"
-        f"QPushButton:pressed {{ background-color: {palette['HOVER_BG']}; }}")
+        f"QPushButton:pressed {{ background-color: {palette['HOVER_BG']}; }}"
+        + keyboard_focus_ring_css("QPushButton", palette))
 
 
 def danger_button_stylesheet(palette: dict) -> str:
@@ -1042,7 +1515,8 @@ def danger_button_stylesheet(palette: dict) -> str:
         f"QPushButton {{ background-color: {base.darker(120).name()}; color: white; border: 1px solid transparent; border-radius: 8px; padding: 8px 18px; font-family: '{APP_CONFIG.FONT_FAMILY}'; font-weight: bold; }}"
         f"QPushButton:hover {{ background-color: {base.darker(110).name()}; }}"
         f"QPushButton:pressed {{ background-color: {base.darker(140).name()}; }}"
-        + keyboard_focus_ring_css("QPushButton", palette, color="white"))
+        + keyboard_focus_ring_css(
+            "QPushButton", palette, color=legible_on("white", base.darker(120).name(), 3.0)))
 
 
 # One value owns both bottom insets of a scrolled tool-window list: the
@@ -1165,12 +1639,14 @@ def nav_button_stylesheet(palette: dict, bg_color: str, *, is_today_button: bool
         hover_color = (base_color.darker(108) if light_accent
                        else base_color.lighter(120)).name()
         pressed_color = base_color.darker(120).name()
-        return (f"QPushButton {{ background-color: {base_color.name()}; color: {label_color}; border: none; border-radius: 8px; }}"
+        return (f"QPushButton {{ background-color: {base_color.name()}; color: {label_color}; border: 1px solid transparent; border-radius: 8px; }}"
                 f"QPushButton:hover {{ background-color: {hover_color}; }}"
-                f"QPushButton:pressed {{ background-color: {pressed_color}; }}")
+                f"QPushButton:pressed {{ background-color: {pressed_color}; }}"
+                + keyboard_focus_ring_css("QPushButton", palette, color=label_color))
     hover_color = QColor(bg_color).darker(120).name() if bg_color != "transparent" else palette['HOVER_BG']
-    return (f"QPushButton {{ background-color: {bg_color}; color: {text_color}; border: none; border-radius: 8px; }}"
-            f"QPushButton:hover {{ background-color: {hover_color}; }}")
+    return (f"QPushButton {{ background-color: {bg_color}; color: {text_color}; border: 1px solid transparent; border-radius: 8px; }}"
+            f"QPushButton:hover {{ background-color: {hover_color}; }}"
+            + keyboard_focus_ring_css("QPushButton", palette))
 
 
 def line_edit_stylesheet(palette: dict, *, padding: str = "8px", center_text: bool = False,
@@ -1214,11 +1690,13 @@ def window_title_button_stylesheets(palette: dict) -> tuple[str, str]:
     close_style = (
         f"QPushButton {{ background-color: transparent; border: 1px solid {palette['CALENDAR_BORDER_COLOR']}; border-radius: 8px; color: {palette['TEXT_COLOR']}; font-size: 13px; }}"
         f"QPushButton:hover {{ background-color: #E81123; border-color: #E81123; color: white; }}"
-        f"QPushButton:pressed {{ background-color: #C50F1F; border-color: #C50F1F; color: white; }}")
+        f"QPushButton:pressed {{ background-color: #C50F1F; border-color: #C50F1F; color: white; }}"
+        + keyboard_focus_ring_css("QPushButton", palette))
     minimize_style = (
         f"QPushButton {{ background-color: transparent; border: 1px solid {palette['CALENDAR_BORDER_COLOR']}; border-radius: 8px; color: {palette['TEXT_COLOR']}; font-size: 13px; }}"
         f"QPushButton:hover {{ background-color: {palette['HOVER_BG']}; }}"
-        f"QPushButton:pressed {{ background-color: {palette['HOVER_BG']}; }}")
+        f"QPushButton:pressed {{ background-color: {palette['HOVER_BG']}; }}"
+        + keyboard_focus_ring_css("QPushButton", palette))
     return close_style, minimize_style
 
 

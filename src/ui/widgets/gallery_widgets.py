@@ -35,7 +35,7 @@ from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from config import APP_CONFIG
 from utils.logger import setup_logging
-from utils.ui_helpers import contrast_ratio, on_accent_text_color
+from utils.ui_helpers import KeyboardFocusRingMixin, contrast_ratio, on_accent_text_color
 
 logger = setup_logging(__name__)
 
@@ -439,7 +439,7 @@ def _mix(base: QColor, other: QColor, amount: float) -> QColor:
         round(base.blue() + (other.blue() - base.blue()) * amount))
 
 
-class SegmentedFilter(QWidget):
+class SegmentedFilter(KeyboardFocusRingMixin, QWidget):
     """The همه / روشن / تاریک / ★ filter: ONE connected bar with a highlight
     that slides between the segments.
 
@@ -590,9 +590,11 @@ class SegmentedFilter(QWidget):
     # --- input -----------------------------------------------------------------
 
     def mousePressEvent(self, event):
+        self._apply_keyboard_focus(False)
         if event.button() == Qt.MouseButton.LeftButton:
             mode = self.segment_at(event.position().x())
             if mode is not None:
+                self.setFocus(Qt.FocusReason.MouseFocusReason)
                 self._choose(mode)
                 event.accept()
                 return
@@ -639,7 +641,8 @@ class SegmentedFilter(QWidget):
 
     def hideEvent(self, event):
         # Never leave a slide running against a hidden (or closing) widget.
-        self.settle()
+        if hasattr(self, "_animation"):
+            self.settle()
         super().hideEvent(event)
 
     # --- painting --------------------------------------------------------------
@@ -661,7 +664,7 @@ class SegmentedFilter(QWidget):
 
         # The track: one rounded bar behind every segment.
         track = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        painter.setPen(QPen(accent if self.hasFocus() else border, 1.0))
+        painter.setPen(QPen(accent if self._keyboard_focused else border, 1.0))
         painter.setBrush(QColor(palette["INPUT_BG_COLOR"]))
         painter.drawRoundedRect(track, self.TRACK_RADIUS, self.TRACK_RADIUS)
 

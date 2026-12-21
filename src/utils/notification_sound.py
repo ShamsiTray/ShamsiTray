@@ -352,6 +352,9 @@ def play_reminder_sound(probe: ReminderSoundProbe = None,
             if kind == "alias":
                 _play_alias(player, target)
             elif route == "mci":
+                # MCI hands winmm a path and lets the device open the file, so
+                # it would bypass the one read every other route goes through.
+                _wav_bytes(target)
                 player.play_mci(target)
             elif route == "memory":
                 _play_memory(player, target, probe)

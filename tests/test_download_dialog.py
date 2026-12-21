@@ -1,4 +1,5 @@
 """Tests for ui.widgets.download_dialog: the themed installer-download card."""
+import pytest
 from PySide6.QtCore import QRect, Qt
 from PySide6.QtWidgets import QApplication
 
@@ -7,6 +8,14 @@ from tests.qt_mousing import release
 from ui.widgets.download_dialog import DownloadUpdateDialog, _mb_str
 
 _MB = 1024 * 1024
+_DASHES = ("\u2014", "\u2013")
+
+
+def _card_texts(dialog):
+    """Every string the card shows the user, in whatever state it is in."""
+    return (dialog.windowTitle(), dialog.title_label.text(),
+            dialog.message_label.text(), dialog.status_label.text(),
+            dialog.cancel_button.text())
 
 
 def test_mb_str_persian_digits_one_decimal():
@@ -77,8 +86,8 @@ def test_set_progress_switches_to_determinate(qtbot):
     dialog.set_progress(50 * _MB, 100 * _MB)
     assert (dialog.progress.minimum(), dialog.progress.maximum()) == (0, 100)
     assert dialog.progress.value() == 50
-    # Persian percent + MB counters.
-    assert "۵۰٪" in dialog.status_label.text()
+    # The percent is in the progress bar; the status only names the sizes.
+    assert "٪" not in dialog.status_label.text()
     assert "۵۰.۰" in dialog.status_label.text() and "۱۰۰.۰" in dialog.status_label.text()
 
 
@@ -96,6 +105,42 @@ def test_set_progress_unknown_total_returns_to_busy(qtbot):
     dialog.set_progress(3 * _MB, -1)      # total became unknown
     assert dialog.progress.maximum() == 0  # back to the busy indicator
     assert "۳.۰" in dialog.status_label.text()
+
+
+def test_the_status_line_does_not_repeat_the_percentage(qtbot):
+    dialog = DownloadUpdateDialog("1.4.0")
+    qtbot.addWidget(dialog)
+    dialog.set_progress(14 * _MB, 25 * _MB)   # exactly 56%
+    assert dialog.status_label.text() == "۱۴.۰ از ۲۵.۰ مگابایت"
+    assert dialog.progress.value() == 56
+    assert dialog.progress.height() == 24
+
+
+@pytest.mark.parametrize("state", ["idle", "unknown_total", "0", "56", "100",
+                                   "done", "failure", "canceled"])
+def test_no_card_text_uses_an_em_or_en_dash(qtbot, state):
+    """G11: the card is Persian prose and counters, never a typographic dash -
+    in any state it can be put in. Success and failure both close the card
+    through `dismiss()` (the failure notice is a separate ConfirmDialog, not
+    card text); «لغو» is the card's own reject."""
+    dialog = DownloadUpdateDialog("1.4.0")
+    qtbot.addWidget(dialog)
+    if state == "unknown_total":
+        dialog.set_progress(3 * _MB, -1)
+    elif state == "done":
+        dialog.set_progress(100 * _MB, 100 * _MB)
+    elif state == "failure":
+        dialog.set_progress(14 * _MB, 25 * _MB)
+    elif state.isdigit():
+        dialog.set_progress(int(state) * _MB // 100, _MB)
+    if state in ("done", "failure"):
+        dialog.show()
+        dialog.dismiss()
+    elif state == "canceled":
+        dialog.reject()
+    for text in _card_texts(dialog):
+        for dash in _DASHES:
+            assert dash not in text, (state, text)
 
 
 def test_cancel_button_emits_canceled_once(qtbot):

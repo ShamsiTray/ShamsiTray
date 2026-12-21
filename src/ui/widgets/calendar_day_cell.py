@@ -9,9 +9,11 @@ cells to handle date selection and event management.
 from typing import Optional
 
 import jdatetime
-from PySide6.QtCore import QTimer, Signal, Qt
-from PySide6.QtGui import QAction, QContextMenuEvent, QKeyEvent, QMouseEvent, QCursor
-from PySide6.QtWidgets import QApplication, QLabel, QMenu, QWidget, QWidgetAction
+from PySide6.QtCore import QPointF, QRectF, QTimer, Signal, Qt
+from PySide6.QtGui import (QAccessible, QAction, QColor, QContextMenuEvent,
+                           QCursor, QKeyEvent, QMouseEvent, QPainter, QPen)
+from PySide6.QtWidgets import (QAccessibleWidget, QApplication, QLabel, QMenu,
+                               QWidget, QWidgetAction)
 
 from config import APP_CONFIG
 from utils.date_utils import (
@@ -20,9 +22,10 @@ from utils.date_utils import (
     format_jalali_long,
     format_jalali_numeric,
 )
-from utils.ui_helpers import clamp_popup_to_work_area
+from utils.event_io import events_on_date
+from utils.ui_helpers import KeyboardFocusRingMixin, clamp_popup_to_work_area, legible_on
 from .menu_widgets import (CenteredTextMenu, MenuActionWidget,
-                           attach_centered_submenu, centered_menu_stylesheet)
+                           attach_centered_submenu)
 from .tooltip import COPIED_TEXT, TOOLTIP_DELAY_MS, CustomTooltip
 
 # Clipboard payloads of the «کپی تاریخ» submenu entries, built from the
@@ -165,6 +168,12 @@ class ClickableLabel(QLabel):
         self._tooltip_timer.setSingleShot(True)
         self._tooltip_timer.timeout.connect(self._show_custom_tooltip)
         self._context_menu_open = False
+        # The Delete key opens the menu and lands on its delete submenu one
+        # turn later: the menu must be up before the submenu can pop over it.
+        self._delete_menu_timer = QTimer(self)
+        self._delete_menu_timer.setSingleShot(True)
+        self._delete_menu_timer.timeout.connect(self._open_delete_submenu)
+        self._delete_menu_target = None
 
     def mousePressEvent(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -222,15 +231,17 @@ class ClickableLabel(QLabel):
         CustomTooltip.instance().hide()
 
     def contextMenuEvent(self, event: QContextMenuEvent):
+        self._show_day_menu(event)
+
+    def _show_day_menu(self, event: QContextMenuEvent, *, open_delete=False):
         if not self.jalali_date or not self.text():
             return
 
+        menu_date = self.jalali_date
         self._context_menu_open = True
         CustomTooltip.instance().hide()
 
-        palette = APP_CONFIG.get_current_palette()
         menu = CenteredTextMenu(self)
-        menu.setStyleSheet(centered_menu_stylesheet(palette))
         # Persian app: the day menu presents RTL, and the copy submenu inherits
         # the direction below (Qt mirrors the popup side, the submenu arrow and
         # keyboard navigation from it). Layout direction changes which *side* a
@@ -240,13 +251,14 @@ class ClickableLabel(QLabel):
         # that change the day itself.
         menu.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
 
-        self._build_copy_date_menu(menu)
+        self._build_copy_date_menu(menu, menu_date)
 
         menu.addSeparator()
 
         distance_widget = MenuActionWidget(DISTANCE_ACTION_TEXT, menu)
         distance_action = QWidgetAction(menu)
         distance_action.setDefaultWidget(distance_widget)
+        distance_action.triggered.connect(distance_widget.triggered.emit)
         menu.addAction(distance_action)
 
         menu.addSeparator()
@@ -254,21 +266,22 @@ class ClickableLabel(QLabel):
         from utils.event_io import events_on_date, free_recurrences_on_date  # local import to avoid cycle
 
         events = getattr(self.window(), "user_events", {})
-        day_events = events_on_date(events, self.jalali_date) if self.jalali_date else []
+        day_events = events_on_date(events, menu_date)
         self._day_events_list = day_events
 
         # Add / edit / delete are three different acts. The single row this used
         # to carry both "add" and "edit" is what left a day holding a recurring
         # event with no way to add a second, different one: the label flipped to
         # «ویرایش» and the editor opened prefilled on the existing event.
-        if self.jalali_date and free_recurrences_on_date(events, self.jalali_date):
+        if free_recurrences_on_date(events, menu_date):
             add_event_widget = MenuActionWidget("افزودن رویداد", menu)
             add_action = QWidgetAction(menu)
             add_action.setDefaultWidget(add_event_widget)
+            add_action.triggered.connect(add_event_widget.triggered.emit)
             menu.addAction(add_action)
             add_event_widget.triggered.connect(
                 lambda: self._emit_after_menu_close(menu, self.add_event_requested,
-                                                    self.jalali_date))
+                                                    menu_date))
 
             if day_events:
                 menu.addSeparator()
@@ -278,38 +291,50 @@ class ClickableLabel(QLabel):
             edit_event_widget = MenuActionWidget("ویرایش رویداد", menu)
             edit_action = QWidgetAction(menu)
             edit_action.setDefaultWidget(edit_event_widget)
+            edit_action.triggered.connect(edit_event_widget.triggered.emit)
             menu.addAction(edit_action)
             edit_event_widget.triggered.connect(
                 lambda k=key, e=entry: self._emit_after_menu_close(
-                    menu, self.edit_event_requested_specific, self.jalali_date, k, e))
+                    menu, self.edit_event_requested_specific, menu_date, k, e))
 
             menu.addSeparator()
 
             remove_event_widget = MenuActionWidget("حذف رویداد", menu)
             remove_action = QWidgetAction(menu)
             remove_action.setDefaultWidget(remove_event_widget)
+            remove_action.triggered.connect(remove_event_widget.triggered.emit)
             menu.addAction(remove_action)
             remove_event_widget.triggered.connect(
                 lambda: self._emit_after_menu_close(menu, self.remove_event_requested,
-                                                    self.jalali_date))
+                                                    menu_date))
         elif day_events:
             self._add_event_rows_submenu(
                 menu, "ویرایش رویداد", day_events,
                 lambda key, entry: self._emit_after_menu_close(
-                    menu, self.edit_event_requested_specific, self.jalali_date, key, entry))
+                    menu, self.edit_event_requested_specific, menu_date, key, entry))
 
             menu.addSeparator()
 
-            self._add_event_rows_submenu(
+            delete_menu = self._add_event_rows_submenu(
                 menu, "حذف رویداد", day_events,
                 lambda key, _entry: self._emit_after_menu_close(
                     menu, self.remove_event_requested_specific, key))
+            if open_delete:
+                self._delete_menu_target = (menu, delete_menu)
+                self._delete_menu_timer.start(0)
 
         distance_widget.triggered.connect(
             lambda: self._emit_after_menu_close(menu, self.distance_requested,
-                                                self.jalali_date))
+                                                menu_date))
 
         menu.exec(clamp_popup_to_work_area(menu, self.mapToGlobal(event.pos())))
+        self._delete_menu_timer.stop()
+        self._delete_menu_target = None
+        # The menu and its submenus are parented on this cell, so without this
+        # every right-click leaves a whole menu tree behind. The
+        # feedback and deferred emissions outlive exec through their own child
+        # timers, which the menu pair does not carry.
+        menu.deleteLater()
 
         self._context_menu_open = False
         self.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, False)
@@ -321,7 +346,23 @@ class ClickableLabel(QLabel):
         if callable(normalize_hover):
             normalize_hover()
 
-    def _build_copy_date_menu(self, parent_menu: QMenu) -> QMenu:
+    def _open_delete_submenu(self):
+        if self._delete_menu_target is None:
+            return
+        menu, submenu = self._delete_menu_target
+        if not menu.isVisible():
+            return
+        action = submenu.menuAction()
+        menu.setActiveAction(action)
+        rect = menu.actionGeometry(action)
+        point = menu.mapToGlobal(rect.topLeft())
+        submenu.popup(clamp_popup_to_work_area(submenu, point))
+        first = next((item for item in submenu.actions()
+                      if item.isEnabled() and not item.isSeparator()), None)
+        if first is not None:
+            submenu.setActiveAction(first)
+
+    def _build_copy_date_menu(self, parent_menu: QMenu, jdate=None) -> QMenu:
         """Add the «کپی تاریخ» submenu as a plain Qt submenu of QActions.
 
         ``addMenu`` still gives Qt ownership of the row: hover-to-open, open/close,
@@ -340,6 +381,7 @@ class ClickableLabel(QLabel):
         so it can keep the submenu open briefly while the copied row is morphed.
         """
         copy_menu = attach_centered_submenu(parent_menu, CopyDateMenu(parent_menu), "کپی تاریخ")
+        menu_date = self.jalali_date if jdate is None else jdate
 
         for index, (mode, text) in enumerate(zip(_COPY_MODES, _COPY_ACTION_TEXTS)):
             if index:
@@ -347,7 +389,7 @@ class ClickableLabel(QLabel):
             action = copy_menu.add_copy_action(text, mode)
             action.triggered.connect(
                 lambda checked=False, mode=mode, action=action:
-                self._copy_date_and_close(copy_menu, mode, action))
+                self._copy_date_and_close(copy_menu, mode, action, menu_date))
         return copy_menu
 
     def _add_event_rows_submenu(self, parent_menu: QMenu, title: str, rows,
@@ -373,13 +415,13 @@ class ClickableLabel(QLabel):
         return submenu
 
     def _copy_date_and_close(self, copy_menu: CopyDateMenu, mode: str,
-                             action: QAction):
+                             action: QAction, jdate=None):
         """Copy the right-clicked day's date(s), then morph the triggered row.
 
-        The payload always comes from ``self.jalali_date`` - the day the user
-        actually right-clicked - never from today's date.
+        The payload belongs to the day the menu opened on, even if the grid
+        is refilled while the menu is open.
         """
-        jdate = self.jalali_date
+        jdate = self.jalali_date if jdate is None else jdate
         if not jdate:
             copy_menu.close()
             return
@@ -410,3 +452,179 @@ class ClickableLabel(QLabel):
         signal, args = self._deferred_emit
         self._deferred_emit = None
         signal.emit(*args)
+
+
+class CalendarGrid(QWidget):
+    """The named accessibility container for the calendar's day cells."""
+
+
+def _paint_action_focus(widget, ground):
+    if not widget.hasFocus() or not widget._keyboard_focused:
+        return
+    palette = APP_CONFIG.get_current_palette()
+    painter = QPainter(widget)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(QPen(QColor(legible_on(palette["ACCENT_COLOR"], ground, 3.0)), 1))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawRoundedRect(QRectF(widget.rect()).adjusted(1.5, 1.5, -1.5, -1.5), 6, 6)
+    painter.end()
+
+
+class CalendarHeaderAction(KeyboardFocusRingMixin, QWidget):
+    """Keyboard entry to the calendar's go-to-date control."""
+    activated = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+
+    def activate(self):
+        self.activated.emit()
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self.activate()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        _paint_action_focus(self, APP_CONFIG.get_current_palette()["BACKGROUND_COLOR"])
+
+
+class CalendarDateAction(KeyboardFocusRingMixin, ClickableLabel):
+    """The Gregorian date's existing format toggle, reachable from the keyboard."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+
+    def activate(self):
+        self.clicked.emit(None)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self.activate()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        _paint_action_focus(self, APP_CONFIG.get_current_palette()["BACKGROUND_COLOR"])
+
+
+class CalendarDayCell(KeyboardFocusRingMixin, ClickableLabel):
+    def set_holiday_dot(self, visible: bool, *, muted: bool = False) -> None:
+        state = (visible, muted)
+        if getattr(self, "_holiday_dot", None) != state:
+            self._holiday_dot = state
+            self.update()
+
+    def mousePressEvent(self, event: QMouseEvent):
+        day = self.jalali_date
+        if (event.button() == Qt.MouseButton.LeftButton
+                and isinstance(QApplication.focusWidget(), CalendarDayCell)):
+            self.window().setFocus(Qt.FocusReason.OtherFocusReason)
+        super().mousePressEvent(event)
+        calendar = self.window()
+        if (event.button() == Qt.MouseButton.LeftButton and day is not None
+                and getattr(calendar, "selected_date", None) == day):
+            target = next((cell for row in calendar.day_labels for cell in row
+                           if cell.jalali_date == day), None)
+            if target is not None:
+                target.setFocus(Qt.FocusReason.MouseFocusReason)
+
+    def keyPressEvent(self, event: QKeyEvent):
+        if (event.key() == Qt.Key.Key_Delete
+                and event.modifiers() == Qt.KeyboardModifier.NoModifier):
+            events = events_on_date(getattr(self.window(), "user_events", {}),
+                                    self.jalali_date) if self.jalali_date else []
+            if len(events) == 1:
+                self.remove_event_requested.emit(self.jalali_date)
+            elif len(events) > 1:
+                pos = self.rect().center()
+                self._show_day_menu(QContextMenuEvent(
+                    QContextMenuEvent.Reason.Keyboard, pos, self.mapToGlobal(pos)),
+                    open_delete=True)
+            event.accept()
+            return
+        if (event.key() == Qt.Key.Key_N
+                and event.modifiers() in (Qt.KeyboardModifier.NoModifier,
+                                          Qt.KeyboardModifier.ControlModifier)):
+            self.add_event_requested.emit(self.jalali_date)
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_Space:
+            self.clicked.emit(self.jalali_date)
+            event.accept()
+            return
+        if (event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Menu)
+                or (event.key() == Qt.Key.Key_F10
+                    and event.modifiers() == Qt.KeyboardModifier.ShiftModifier)):
+            pos = self.rect().center()
+            self.contextMenuEvent(QContextMenuEvent(
+                QContextMenuEvent.Reason.Keyboard, pos, self.mapToGlobal(pos)))
+            focused = QApplication.focusWidget()
+            if isinstance(focused, CalendarDayCell):
+                focused._apply_keyboard_focus(True)
+            event.accept()
+            return
+        navigate = getattr(self.window(), "navigate_day_focus", None)
+        if callable(navigate) and navigate(self, event):
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        visible, muted = getattr(self, "_holiday_dot", (False, False))
+        if visible:
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            color = QColor(APP_CONFIG.get_current_palette()["HOLIDAY_COLOR"])
+            if muted:
+                color.setAlphaF(0.45)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(color)
+            painter.drawEllipse(QPointF(self.width() / 2, self.height() - 6), 3, 3)
+            painter.end()
+        if self.hasFocus() and self._keyboard_focused:
+            painter = QPainter(self)
+            try:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                ring_color = getattr(self.window(), "day_focus_ring_color", None)
+                ink = ring_color(self) if callable(ring_color) else APP_CONFIG.get_current_palette()["ACCENT_COLOR"]
+                painter.setPen(QPen(QColor(ink), 1))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRoundedRect(QRectF(self.rect()).adjusted(2.5, 2.5, -2.5, -2.5), 6, 6)
+            finally:
+                painter.end()
+
+
+class _AccessibleCalendarAction(QAccessibleWidget):
+    def __init__(self, widget):
+        super().__init__(widget, QAccessible.Role.Button)
+
+    def actionNames(self):
+        return [self.pressAction(), self.setFocusAction()]
+
+    def doAction(self, action):
+        if action == self.pressAction():
+            self.object().activate()
+        else:
+            super().doAction(action)
+
+
+def _calendar_accessibility_factory(_name, obj):
+    if isinstance(obj, CalendarDayCell):
+        return QAccessibleWidget(obj, QAccessible.Role.Cell)
+    if isinstance(obj, CalendarGrid):
+        return QAccessibleWidget(obj, QAccessible.Role.Table)
+    if isinstance(obj, (CalendarHeaderAction, CalendarDateAction)):
+        return _AccessibleCalendarAction(obj)
+    return None
+
+
+QAccessible.installFactory(_calendar_accessibility_factory)

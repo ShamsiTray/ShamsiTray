@@ -8,8 +8,8 @@ from ui.windows.tutorial_window import TutorialWindow
 def test_tutorial_window_layout(qtbot):
     window = TutorialWindow()
     qtbot.addWidget(window)
-    assert window.width() == 500 and window.height() == 365
-    assert window.windowTitle() == "Welcome Guide"
+    assert window.width() == 500 and window.height() >= 365
+    assert window.windowTitle() == "خوش آمدید"
     assert "نوار وظیفه" in window.message_label.text()  # taskbar pinning hint
     assert window.message_label.wordWrap()
     assert window.close_button.text() == "بستن آموزش"
@@ -25,11 +25,21 @@ def test_tutorial_loads_real_gif(qtbot):
     window._close_tutorial()  # stop the movie before the widget is torn down
 
 
+def test_tutorial_keeps_the_full_gif_frame_visible(qtbot):
+    window = TutorialWindow()
+    qtbot.addWidget(window)
+    window.show()
+    qtbot.waitUntil(lambda: not window.movie.currentPixmap().isNull())
+    frame = window.movie.currentPixmap()
+    assert window.gif_label.width() >= frame.width()
+    assert window.gif_label.height() >= frame.height()
+
+
 def test_tutorial_gif_missing_falls_back_to_text(qtbot, tmp_path, monkeypatch):
     monkeypatch.setattr(APP_CONFIG, "TUTORIAL_GIF_PATH", tmp_path / "gone.gif")
     window = TutorialWindow()
     qtbot.addWidget(window)
-    assert "GIF file not found." in window.gif_label.text()
+    assert window.gif_label.text() == "تصویر آموزش پیدا نشد."
     assert not hasattr(window, "movie")
 
 

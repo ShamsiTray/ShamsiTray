@@ -652,7 +652,7 @@ def test_focused_copy_lines_paint_their_ring(window, qtbot):
         widget.clearFocus()
         QTest.qWait(50)
         at_rest = widget.grab().toImage()
-        widget.setFocus()
+        widget.setFocus(Qt.FocusReason.TabFocusReason)
         qtbot.waitUntil(lambda w=widget: w.grab().toImage() != at_rest)
         widget.clearFocus()
 

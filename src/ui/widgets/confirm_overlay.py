@@ -6,8 +6,8 @@ In-Calendar Confirm Overlay
 than in a top-level dialog. It looks identical to `ConfirmDialog` but belongs to
 its host: the calendar parents it, dims the grid behind it with
 ``overlay_blocker``, and hides it again. So a confirmation is part of the popup
-instead of a separate window floating over it - not draggable, not focusable, and
-gone the moment the calendar closes.
+instead of a separate window floating over it - not draggable, with focus
+contained in its buttons, and gone the moment the calendar closes.
 
 Design notes:
 - No drag, no window flags, no modality, no ``exec()``. The dialog's whole

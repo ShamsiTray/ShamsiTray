@@ -39,6 +39,7 @@ from ui.widgets.reminder_controls import (_CELL_BORDER_PX, _CELL_CARET_PX,
                                           CUSTOM_CHIP_NAME,
                                           CUSTOM_LEAD_CAPTION,
                                           DailySwitchRow, HEADING_GAP_PX,
+                                          LEAD_BOX_ACCESSIBLE_NAME,
                                           LEAD_PRESETS, LeadChipPicker,
                                           LIMIT_NOTICE_MS,
                                           ReminderPanel, SECTION_GAP_PX,
@@ -70,8 +71,8 @@ YEARLY_KEY = "0000-05-10"
 
 class _EscSpyHost(QWidget):
     """A parent that counts the Esc presses reaching it - the proof an
-    editor-level Esc propagated out of the editor instead of being eaten
-    (or closing the popup that hosts it)."""
+    editor-level Esc was consumed by the editor instead of closing the
+    popup that hosts it."""
 
     def __init__(self):
         super().__init__()
@@ -975,16 +976,20 @@ def test_the_span_ink_clears_4_5_to_1_on_every_registered_theme():
         assert ratio >= 4.5, f"palette #{index} reads {ratio:.2f}:1"
 
 
-def test_esc_on_the_home_page_still_propagates(qtbot):
-    """Both editor shapes leave Esc alone outside the sub-page: on the
-    compact home page and in the wide panel layout it propagates to the
-    host, as it did before the sub-page existed."""
+def test_esc_on_the_home_page_cancels_the_editor(qtbot):
+    """Both editor shapes cancel on Esc outside the sub-page: on the compact
+    home page and in the wide panel layout the press is the «لغو» button's
+    keyboard twin - the editor emits ``canceled`` and consumes the key, so
+    the popup hosting it is not closed under the user's unfinished input."""
     for reminder_single_line in (False, True):
         host = _EscSpyHost()
         editor = _editor_in_host(qtbot, host,
                                  reminder_single_line=reminder_single_line)
+        canceled = []
+        editor.canceled.connect(lambda: canceled.append(True))
         QTest.keyClick(editor, Qt.Key.Key_Escape)
-        assert host.escapes == 1
+        assert canceled == [True]
+        assert host.escapes == 0
 
 
 def test_the_summary_line_names_the_lead_then_the_clock():
@@ -1341,13 +1346,16 @@ def test_a_click_onto_a_keyboard_focused_control_clears_the_ring(qtbot, name, dp
 # The controls with no visible caption of their own: a text box and a combo
 # read their VALUE to a screen reader, never their purpose, so the accessible
 # name is the only thing that says what they are. One owner per control - the
-# same wording the editor's captions carry.
+# same wording the editor's captions carry (the stepper's box shows a bare
+# number while «روز قبل» rides the row beside it).
 _NAMED_CONTROLS = {
     "text box": (lambda e: e.text_edit, EVENT_TEXT_ACCESSIBLE_NAME),
     "recurrence": (lambda e: e.recurrence_combo, RECURRENCE_ACCESSIBLE_NAME),
     "year": (lambda e: e.year_input, YEAR_ACCESSIBLE_NAME),
     "month": (lambda e: e.month_combo, MONTH_ACCESSIBLE_NAME),
     "day": (lambda e: e.day_combo, DAY_ACCESSIBLE_NAME),
+    "lead stepper": (lambda e: e.lead_picker._value_edit,
+                     LEAD_BOX_ACCESSIBLE_NAME),
 }
 
 # What the tree walk meets that is not a control of its own lives in
@@ -1360,13 +1368,30 @@ def test_the_five_unnamed_controls_carry_one_wording_owner():
             DAY_ACCESSIBLE_NAME) == ("متن رویداد", "تکرار", "سال", "ماه", "روز")
 
 
+def test_the_stepper_box_is_named_by_its_purpose(qtbot):
+    """G10: the box shows a bare number («۱۵») and its caption «روز قبل» rides
+    the row beside it, so the purpose is the name a reader needs. The name
+    used to appear only once `_refresh_stepper` ran (a value had landed), so a
+    fresh editor's box answered nothing at all."""
+    editor = EventInputWidget()
+    qtbot.addWidget(editor)
+    box = editor.lead_picker._value_edit
+    assert box.accessibleName() == LEAD_BOX_ACCESSIBLE_NAME
+    assert LEAD_BOX_ACCESSIBLE_NAME == "تعداد روز قبل از رویداد"
+    # The name is the purpose; the digits stay the value the box holds.
+    editor.lead_picker.set_value(15)
+    assert box.text() == to_persian_digits("15")
+    assert box.accessibleName() == LEAD_BOX_ACCESSIBLE_NAME
+
+
 @pytest.mark.parametrize("wide", [True, False], ids=["wide", "compact"])
 def test_every_editor_control_has_a_name_a_reader_can_announce(qtbot, wide):
     """S5: walking the tree of either editor shape, every control that takes
     focus answers a name - the five the audit found (the text box, the
-    recurrence combo and the date row's year/month/day) through their
-    constants, everything else through its caption or the name it already
-    had. The names are the reader's layer only: no visible text moves."""
+    recurrence combo and the date row's year/month/day) and the reminder
+    stepper's number box, through their constants; everything else through
+    its caption or the name it already had. The names are the reader's layer
+    only: no visible text moves."""
     editor = EventInputWidget(reminder_single_line=wide)
     qtbot.addWidget(editor)
     editor.show()
@@ -5937,3 +5962,86 @@ def test_the_clock_cell_never_scrolls_a_full_pair(qtbot, cell_attr, values):
     width = image.width()
     assert left >= 6 and width - 1 - right >= 6, (left, right, width)
     assert abs(left - (width - 1 - right)) <= 3, (left, right, width)
+
+
+def test_the_reminder_pill_takes_focus_and_opens_the_page_from_the_keyboard(
+        qtbot):
+    """R12-1: the pill is the compact card's door to the reminder page, and it
+    was NoFocus - a keyboard user could not reach the page at all. Space and
+    Enter are the two keys a button answers."""
+    editor = _compact_editor_with_reminder(qtbot)
+    pill = editor._reminder_pill
+    assert pill.focusPolicy() & Qt.FocusPolicy.TabFocus
+
+    pill.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is pill
+    assert pill.property("keyboardFocused") is True, "no ring for the keyboard"
+
+    QTest.keyClick(pill, Qt.Key.Key_Space)
+    QApplication.processEvents()
+    assert editor._reminder_stack.currentWidget() is editor._reminder_scroll
+
+    QTest.mouseClick(editor.cancel_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert editor._reminder_stack.currentWidget() is editor._reminder_home_page
+
+    pill.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    QTest.keyClick(pill, Qt.Key.Key_Return)
+    QApplication.processEvents()
+    assert editor._reminder_stack.currentWidget() is editor._reminder_scroll
+
+
+def test_tab_walks_from_the_reminder_tick_into_the_pill(qtbot):
+    """R12-1: the pill sits beside the reminder tick, so Tab must step from the
+    tick onto the pill - the focus policy alone would leave it out of reach."""
+    editor = _compact_editor_with_reminder(qtbot)
+    tick = editor.reminder_checkbox
+    tick.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is tick
+    QTest.keyClick(tick, Qt.Key.Key_Tab)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is editor._reminder_pill
+
+
+def test_tab_leaves_the_text_box_instead_of_typing_a_tab(qtbot):
+    """R12-2: the event text box swallowed Tab (it inserted a tab character),
+    so the keyboard could not leave it forward or back."""
+    editor = _compact_editor_with_reminder(qtbot)
+    box = editor.text_edit
+    box.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is box
+
+    QTest.keyClick(box, Qt.Key.Key_Tab)
+    QApplication.processEvents()
+    assert "\t" not in box.toPlainText()
+    moved = QApplication.focusWidget()
+    assert moved is not None and moved is not box
+
+    QTest.keyClick(moved, Qt.Key.Key_Backtab)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is box
+
+
+def test_the_late_reminder_verdict_reads_the_day_from_the_editor_clock(
+        qtbot, monkeypatch):
+    """R12-4: `_reminder_late` took `now` from the editor's clock seam but
+    `today` from the wall clock, so a recurring event measured its next round
+    from a day the verdict was not standing on. Here the seam's clock sits
+    past the occurrence, so the yearly event's next round is next year's and
+    nothing is late; the wall day still points at this year's round, whose
+    fire time is behind that clock, so the old read calls it late."""
+    occurrence = jdatetime.date(1404, 10, 10)
+    _freeze_editor_clock(monkeypatch, datetime.datetime(2026, 1, 10, 10, 0),
+                         today=jdatetime.date(1404, 10, 1))
+    editor = _make_editor(qtbot)
+    editor.set_data("متن", RECURRENCE_YEARLY, False,
+                    anchor=occurrence,
+                    reminder={"days_before": 2, "time": "09:00"})
+    editor.date_row.set_date(occurrence)
+    QApplication.processEvents()
+    assert editor._reminder_late() is False
+    assert editor.save_button.isEnabled()

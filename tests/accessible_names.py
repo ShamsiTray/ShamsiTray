@@ -5,6 +5,8 @@ control itself, and a text box's or a combo's VALUE is not its purpose.
 Buttons answer through the caption they show, so the walk reads the
 accessible name first and falls back to the text.
 """
+import unicodedata
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView,
                                QScrollArea, QWidget)
@@ -19,11 +21,9 @@ def reader_name(widget) -> str:
     """What a screen reader announces for ``widget``: its accessible name,
     or - for a button - the caption it shows."""
     name = widget.accessibleName().strip()
-    if name:
-        return name
-    if isinstance(widget, QAbstractButton):
-        return widget.text().strip()
-    return ""
+    if not name and isinstance(widget, QAbstractButton):
+        name = widget.text().strip()
+    return name if any(unicodedata.category(char)[0] in ("L", "N") for char in name) else ""
 
 
 def unnamed_controls(root) -> list:

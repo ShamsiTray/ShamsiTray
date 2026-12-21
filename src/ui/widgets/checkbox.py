@@ -7,15 +7,26 @@ instead of native controls, allowing for consistent styling across platforms
 and themes.
 """
 import math
-from typing import Optional
+from typing import Callable, Optional
 
 from PySide6.QtCore import QEvent, QRect, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QWidget
 
 from config import APP_CONFIG
-from utils.ui_helpers import KeyboardFocusRingMixin
+from utils.ui_helpers import KeyboardFocusRingMixin, legible_on
 from .menu_widgets import HoverWidget
+
+_BOX_SLOT_PX = 22
+
+
+def _checkbox_slot_width(label: QLabel) -> int:
+    metrics = label.fontMetrics()
+    guard = max(1, math.ceil(1.0 / label.devicePixelRatioF()))
+    advance = max(metrics.horizontalAdvance(glyph) for glyph in (
+        APP_CONFIG.FAS.FA_SQUARE_CHECK_SOLID, APP_CONFIG.FAS.FA_SQUARE_REGULAR))
+    return max(_BOX_SLOT_PX, advance + 2 * guard)
+
 
 class CustomCheckbox(KeyboardFocusRingMixin, QWidget):
     """A custom checkbox widget using a FontAwesome icon and a label.
@@ -33,11 +44,12 @@ class CustomCheckbox(KeyboardFocusRingMixin, QWidget):
     #: The room a captioned row reserves for the state box, so the boxes of a
     #: form column line up whatever glyph each one paints. A captionless box
     #: has nothing to line up with and shrinks to the glyph instead.
-    BOX_SLOT_PX = 22
+    BOX_SLOT_PX = _BOX_SLOT_PX
 
     def __init__(self, text: str, is_checked: bool = False, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._is_checked = is_checked
+        self.mouse_toggle_in_progress = False
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAccessibleName(text)
         self.setMouseTracking(True)
@@ -74,11 +86,12 @@ class CustomCheckbox(KeyboardFocusRingMixin, QWidget):
         with nothing cut. The guard is a whole logical pixel at least, since
         a contents margin cannot express a fraction of one."""
         caption = self.text_label.text()
+        self.layout().setContentsMargins(*(3, 1, 3, 1) if caption else (0, 0, 0, 0))
         self.text_label.setVisible(bool(caption))
         if caption:
             self.icon_label.setAlignment(
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-            self.icon_label.setFixedWidth(self.BOX_SLOT_PX)
+            self.icon_label.setFixedWidth(_checkbox_slot_width(self.icon_label))
             self.icon_label.setContentsMargins(0, 0, 0, 0)
             return
         rtl = self.layoutDirection() == Qt.LayoutDirection.RightToLeft
@@ -107,7 +120,11 @@ class CustomCheckbox(KeyboardFocusRingMixin, QWidget):
             # setChecked emits `toggled` exactly once on an actual change;
             # emitting here as well would fire every connected handler twice per
             # click (e.g. the manager rebuilding its list twice).
-            self.setChecked(not self._is_checked)
+            self.mouse_toggle_in_progress = True
+            try:
+                self.setChecked(not self._is_checked)
+            finally:
+                self.mouse_toggle_in_progress = False
         super().mousePressEvent(event)
 
     def keyPressEvent(self, event):
@@ -127,14 +144,16 @@ class CustomCheckbox(KeyboardFocusRingMixin, QWidget):
         caption - the inputs' ``:focus`` border, on a widget whose children
         paint its state. Paint-only, so no row's width budget moves, and
         keyboard-only per the shared ring mixin's reason verdict."""
-        if not (self.hasFocus() and self._keyboard_focused):
+        if self.property("externalFocusOutline") or not (self.hasFocus() and self._keyboard_focused):
             return
         palette = APP_CONFIG.get_current_palette()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        color = palette['ACCENT_COLOR'] if self.isEnabled() else palette['GREY_COLOR']
+        color = legible_on(palette['ACCENT_COLOR'] if self.isEnabled() else palette['GREY_COLOR'],
+                           palette['BACKGROUND_COLOR'], 3.0)
         painter.setPen(QPen(QColor(color)))
         painter.drawRoundedRect(self._focus_ring_rect(), 6, 6)
+        painter.end()
 
     def _focus_ring_rect(self) -> QRect:
         # The row gives the widget exactly the labels' height, so the 3px
@@ -191,15 +210,20 @@ class IconCheckboxActionWidget(HoverWidget):
     """A context menu checkbox using FontAwesome icons."""
     toggled = Signal(bool)
 
-    def __init__(self, text: str, is_checked: bool, parent: Optional[QWidget] = None):
+    def __init__(self, text: str, is_checked: bool, parent: Optional[QWidget] = None,
+                 state_source: Optional[Callable[[], bool]] = None):
         super().__init__(parent)
         self._is_checked = is_checked
+        # For a row whose tick is a claim about something outside this widget
+        # (Windows' Run key): the truth the row re-reads after a handler that
+        # may have refused the change (see ``toggle``).
+        self.state_source = state_source
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 5, 10, 5)
         layout.setSpacing(8)
         self.icon_label = QLabel()
         self.icon_label.setFont(QFont(APP_CONFIG.FONT_AWESOME_FAMILY, 14))
-        self.icon_label.setFixedWidth(22)
+        self.icon_label.setFixedWidth(_BOX_SLOT_PX)
         self.text_label = QLabel(text)
         layout.addStretch()
         layout.addWidget(self.icon_label)
@@ -209,15 +233,31 @@ class IconCheckboxActionWidget(HoverWidget):
 
     def mousePressEvent(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.LeftButton and self.isEnabled():
-            new_state = not self._is_checked
-            self.setChecked(new_state)
-            self.toggled.emit(new_state)
+            self._press_armed = True
+            event.accept()
+            return
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent):
-        # Swallow the release so the menu does not activate the action and
-        # close: toggling the checkbox must keep the context menu open.
-        event.accept()
+        if event.button() == Qt.MouseButton.LeftButton:
+            armed, self._press_armed = self._press_armed, False
+            if armed and self.isEnabled() and self.rect().contains(event.position().toPoint()):
+                self.toggle()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def toggle(self):
+        new_state = not self._is_checked
+        self.setChecked(new_state)
+        self.toggled.emit(new_state)
+        if self.state_source is not None:
+            # The handler may have refused the change (a failed registry write
+            # leaves the application setting where it was), and a tick the
+            # outside world never agreed to is the one thing this row must not
+            # show: read the truth back after the handler ran, exactly the way
+            # the setting itself is persisted only once the write succeeded.
+            self.setChecked(bool(self.state_source()))
 
     def setChecked(self, checked: bool):
         if self._is_checked != checked:
@@ -230,6 +270,13 @@ class IconCheckboxActionWidget(HoverWidget):
     def update_visuals(self):
         icon = APP_CONFIG.FAS.FA_SQUARE_CHECK_SOLID if self._is_checked else APP_CONFIG.FAS.FA_SQUARE_REGULAR
         self.icon_label.setText(icon)
+        self.icon_label.setFixedWidth(_checkbox_slot_width(self.icon_label))
         color = APP_CONFIG.current_palette['TEXT_COLOR']
         self.icon_label.setStyleSheet(f"color: {color}; background: transparent;")
         self.text_label.setStyleSheet(f"color: {color}; font-family: '{APP_CONFIG.FONT_FAMILY}'; font-size: 14px; font-weight: bold; background: transparent;")
+
+    def restyle_for_theme(self) -> None:
+        # The row's two inks are baked here, so a menu restyle hands the
+        # palette verdict down to them.
+        self.update_visuals()
+        self.update()

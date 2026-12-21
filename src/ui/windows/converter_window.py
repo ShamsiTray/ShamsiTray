@@ -9,14 +9,18 @@ dynamic day/month population, and calculates elapsed time from the present.
 import datetime
 
 import jdatetime
-from PySide6.QtCore import QPoint, Qt, QRegularExpression
-from PySide6.QtGui import QColor, QFont, QPalette, QRegularExpressionValidator, QCursor
+from PySide6.QtCore import QPoint, QRectF, Qt, QRegularExpression
+from PySide6.QtGui import (QColor, QCursor, QFont, QPainter, QPalette,
+                           QPen, QRegularExpressionValidator)
 from PySide6.QtWidgets import (QComboBox, QFrame, QGridLayout,
-                            QApplication, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+                            QApplication, QHBoxLayout, QLabel, QLineEdit,
                             QVBoxLayout, QWidget, QGraphicsOpacityEffect)
 
 from config import APP_CONFIG
 from ui.widgets.calendar_switch import CALENDAR_JALALI, CalendarSwitch
+from ui.widgets.copy_accessibility import AccessibleCopyMixin
+from ui.widgets.event_input import (DAY_ACCESSIBLE_NAME, MONTH_ACCESSIBLE_NAME,
+                                    YEAR_ACCESSIBLE_NAME)
 from utils.date_utils import (describe_date_distance, distance_status_word,
                               format_distance_units, format_gregorian_long,
                               format_gregorian_numeric, format_jalali_long,
@@ -26,14 +30,38 @@ from utils.date_utils import (describe_date_distance, distance_status_word,
                               days_in_gregorian_month, validate_year_range,
                               gregorian_weekday_name, persian_weekday_name)
 from utils.logger import setup_logging
-from utils.ui_helpers import (DigitsFirstCombo, YearRangeValidationMixin,
+from utils.ui_helpers import (DigitsFirstCombo, FocusRingButton, KeyboardFocusRingMixin, WorkAreaCombo, YearRangeValidationMixin,
                               accent_button_stylesheet, combo_stylesheet,
-                              error_color, set_popup_pixel_scroll)
+                              error_color, legible_on, set_popup_pixel_scroll)
 from ui.widgets.window_chrome import WindowTitleBar, apply_windows_styles
 from .base_window import BaseFramelessWindow
 from ui.widgets.tooltip import CustomTooltip
 
 logger = setup_logging(__name__)
+
+
+class _CopyLabel(AccessibleCopyMixin, KeyboardFocusRingMixin, QLabel):
+    """A converter result with keyboard-only focus feedback."""
+
+    focus_ground = "INPUT_BG_COLOR"
+
+    def accessible_copy_text(self):
+        return self.text()
+
+    def accessible_copy(self):
+        self._copy_action(self.mapToGlobal(self.rect().center()))
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._keyboard_focused and self.property("copyable") is not False:
+            palette = APP_CONFIG.get_current_palette()
+            color = legible_on(palette["ACCENT_COLOR"], palette[self.focus_ground])
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(QPen(QColor(color), 1))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6)
+
 
 class DateConverterWindow(YearRangeValidationMixin, BaseFramelessWindow):
     """A window for converting dates between Jalali and Gregorian calendars."""
@@ -73,6 +101,23 @@ class DateConverterWindow(YearRangeValidationMixin, BaseFramelessWindow):
 
         self._initialize_date_inputs()
         self._apply_windows_styles()
+        self.set_keyboard_entry_seat(self.calendar_switch.jalali_button)
+        self.chain_tab_order(
+            self.calendar_switch.jalali_button, self.calendar_switch.gregorian_button,
+            self.day_combo, self.month_combo, self.year_input, self.convert_button,
+            self.gregorian_date_value_1, self.gregorian_date_value_2,
+            self.jalali_date_value_1, self.jalali_date_value_2, self.elapsed_text,
+            self.title_bar.minimize_button, self.title_bar.exit_button)
+        self.add_keyboard_shortcut("Ctrl+Shift+C", self._copy_results_shortcut)
+
+    def _copy_results_shortcut(self):
+        if not self.output_widget.isVisible():
+            return
+        rows = (self.gregorian_date_value_1, self.gregorian_date_value_2,
+                self.jalali_date_value_1, self.jalali_date_value_2)
+        payload = "\n".join(self._copy_payloads[id(row)] for row in rows)
+        QApplication.clipboard().setText(payload)
+        CustomTooltip.instance().flash_copied(self.mapToGlobal(self.rect().center()))
 
     def _input_is_jalali(self) -> bool:
         """The pill's verdict: which calendar the input row speaks."""
@@ -122,7 +167,7 @@ class DateConverterWindow(YearRangeValidationMixin, BaseFramelessWindow):
         main_layout.addLayout(self._create_input_section())
         main_layout.addSpacing(10)
 
-        self.convert_button = QPushButton("تبدیل")
+        self.convert_button = FocusRingButton("تبدیل")
         main_layout.addWidget(self.convert_button)
         main_layout.addSpacing(10)
 
@@ -161,13 +206,16 @@ class DateConverterWindow(YearRangeValidationMixin, BaseFramelessWindow):
         grid.setHorizontalSpacing(15)
         grid.setVerticalSpacing(5)
 
-        self.day_combo = QComboBox()
+        self.day_combo = WorkAreaCombo()
         # «۰۶ - شهریور» mixes digits with Persian text, which is bidi-ambiguous:
         # DigitsFirstCombo pins the digits-first order on every platform.
         self.month_combo = DigitsFirstCombo()
         self.year_input = QLineEdit()
+        self.day_combo.setAccessibleName(DAY_ACCESSIBLE_NAME)
+        self.month_combo.setAccessibleName(MONTH_ACCESSIBLE_NAME)
+        self.year_input.setAccessibleName(YEAR_ACCESSIBLE_NAME)
         self.year_input.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        regex = QRegularExpression("^[0-9۰-۹]{0,4}$")
+        regex = QRegularExpression("^[0-9۰-۹٠-٩]{0,4}$")
         validator = QRegularExpressionValidator(regex)
         self.year_input.setValidator(validator)
 
@@ -186,10 +234,10 @@ class DateConverterWindow(YearRangeValidationMixin, BaseFramelessWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
 
-        self.gregorian_date_value_1 = QLabel("...")
-        self.gregorian_date_value_2 = QLabel("...")
-        self.jalali_date_value_1 = QLabel("...")
-        self.jalali_date_value_2 = QLabel("...")
+        self.gregorian_date_value_1 = _CopyLabel("...")
+        self.gregorian_date_value_2 = _CopyLabel("...")
+        self.jalali_date_value_1 = _CopyLabel("...")
+        self.jalali_date_value_2 = _CopyLabel("...")
         self.gregorian_weekday_label = QLabel("...")
         self.jalali_weekday_label = QLabel("...")
 
@@ -258,7 +306,8 @@ class DateConverterWindow(YearRangeValidationMixin, BaseFramelessWindow):
         # caption, span, direction - the sentence on screen in reading order.
         self.elapsed_caption = QLabel("فاصله زمانی:")
         self.elapsed_direction = QLabel("...")
-        self.elapsed_text = QLabel("...")
+        self.elapsed_text = _CopyLabel("...")
+        self.elapsed_text.focus_ground = "BACKGROUND_COLOR"
         self.elapsed_text.setObjectName("CopyRow")
         # A copy row like the date values; its payload and cursor are
         # stamped per conversion (_update_elapsed_time), so «تاریخ امروز
@@ -430,7 +479,13 @@ class DateConverterWindow(YearRangeValidationMixin, BaseFramelessWindow):
         label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         label.setWordWrap(False)
         label.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        label.mousePressEvent = (lambda event, label=label: self._copy_to_clipboard(label) if event.button() == Qt.MouseButton.LeftButton else None)
+        label._copy_action = lambda at: self._copy_to_clipboard(label, at)
+        def copy_on_press(event):
+            label._apply_keyboard_focus(False)
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._copy_to_clipboard(label)
+
+        label.mousePressEvent = copy_on_press
         label.keyPressEvent = (lambda event, label=label: self._copy_to_clipboard(label, label.mapToGlobal(label.rect().center())) if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space) else QLabel.keyPressEvent(label, event))
 
     def _copy_to_clipboard(self, label: QLabel, at: QPoint | None = None):
@@ -463,7 +518,11 @@ class DateConverterWindow(YearRangeValidationMixin, BaseFramelessWindow):
             self.day_combo.view().setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         else:
             self.year_input.setText(str(today.year))
-            months = [f"{i+1:02d} - {name}" for i, name in enumerate(APP_CONFIG.GREGORIAN_MONTHS)]
+            # A numbered label reads left-to-right, like the date row's
+            # Gregorian month list (`GregorianDateSelectorRow._month_label`):
+            # under an RTL base «08 - August» comes out as «August - 08».
+            months = [f"\u200e{i+1:02d} - {name}"
+                      for i, name in enumerate(APP_CONFIG.GREGORIAN_MONTHS)]
             self.day_combo.view().setLayoutDirection(Qt.LayoutDirection.LeftToRight)
 
         self._set_combo_items(self.month_combo, months)
@@ -531,7 +590,7 @@ class DateConverterWindow(YearRangeValidationMixin, BaseFramelessWindow):
             self.output_widget.hide()
             self.middle_divider.hide()
 
-        if self.height() != self._initial_height:
+        if self.width() != self.WINDOW_WIDTH or self.height() != self._initial_height:
             self.setFixedSize(self.WINDOW_WIDTH, self._initial_height)
 
     def _show_error(self, message: str):
@@ -552,10 +611,6 @@ class DateConverterWindow(YearRangeValidationMixin, BaseFramelessWindow):
 
         try:
             year_text = self.year_input.text().strip()
-            if not year_text:
-                self._show_error("لطفاً سال را وارد کنید.")
-                return
-
             day_text = self.day_combo.currentText().strip()
             year = int(from_persian_digits(year_text))
             month = self.month_combo.currentIndex() + 1
@@ -622,8 +677,9 @@ class DateConverterWindow(YearRangeValidationMixin, BaseFramelessWindow):
         # guessed constant: a height cut wrong either way reads broken - the
         # last line on the floor when tight, dead space when generous.
         self.layout().activate()
-        height = max(self._initial_height, self.layout().totalMinimumSize().height())
-        self.setFixedSize(self.WINDOW_WIDTH, height)
+        minimum = self.layout().totalMinimumSize()
+        height = max(self._initial_height, minimum.height())
+        self.setFixedSize(max(self.WINDOW_WIDTH, minimum.width()), height)
 
     def _update_elapsed_time(self, target_date: datetime.date):
         """Show the gap between the converted date and today.
@@ -670,5 +726,7 @@ class DateConverterWindow(YearRangeValidationMixin, BaseFramelessWindow):
         caches property selectors, so the flip needs an explicit re-polish.
         """
         self.elapsed_text.setProperty("copyable", copyable)
+        self.elapsed_text.setFocusPolicy(Qt.FocusPolicy.TabFocus if copyable
+                                         else Qt.FocusPolicy.NoFocus)
         self.elapsed_text.style().unpolish(self.elapsed_text)
         self.elapsed_text.style().polish(self.elapsed_text)

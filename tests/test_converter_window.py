@@ -73,16 +73,38 @@ def test_convert_known_gregorian_date(window):
     assert window.gregorian_date_value_1.text() == "2024/03/20"
 
 
+def test_long_elapsed_span_fits_after_conversion(window, qtbot):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    QTest.mouseClick(window.calendar_switch.gregorian_button, Qt.MouseButton.LeftButton)
+    window.month_combo.setCurrentIndex(0)
+    window.day_combo.setCurrentIndex(0)
+    window.year_input.selectAll()
+    QTest.keyClicks(window.year_input, "623")
+    QTest.mouseClick(window.convert_button, Qt.MouseButton.LeftButton)
+    qtbot.wait(30)
+    span = window.elapsed_text
+    assert span.isVisible()
+    assert span.contentsRect().width() >= span.fontMetrics().horizontalAdvance(span.text())
+    window.year_input.selectAll()
+    QTest.keyClicks(window.year_input, "2024")
+    assert window.width() == window.WINDOW_WIDTH
+
+
 def test_convert_today_shows_is_today_message(window):
     window._convert_date()
     assert window.elapsed_text.text() == "تاریخ امروز است."
 
 
-def test_empty_year_shows_error(window):
+def test_empty_year_disables_convert_and_shows_no_prompt(window):
+    """R13-41: the empty state's affordance is the greyed button. The old
+    «لطفاً سال را وارد کنید.» branch was unreachable (nothing enables the
+    button with an empty year), so it is gone rather than re-worded."""
     window.year_input.clear()
-    window._convert_date()
-    assert window.status_message.isVisible()
-    assert "سال" in window.status_message.text()
+    assert not window.convert_button.isEnabled()
+    window._convert_date()  # the forced backstop path
+    assert "لطفاً سال" not in window.status_message.text()
 
 
 def test_out_of_range_jalali_year_shows_error(window):
