@@ -327,42 +327,39 @@ def _play_memory(player: ReminderSoundPlayer, path: str,
     _play_alias_step(player, probe)
 
 
-def _play_mci_off_thread(player: ReminderSoundPlayer, path: str) -> None:
-    """Run the blocking MCI route on a short-lived worker thread."""
+def play_reminder_sound(probe: ReminderSoundProbe = None,
+                        player: ReminderSoundPlayer = None,
+                        method: str = None, exists=None):
+    """One ping, honoring the user's assignment and the chosen playback route.
+
+    The whole ping - the registry reads, the wav probe and read, and the
+    playback call - runs on one short-lived daemon worker, so a slow or
+    unavailable assignment location can never stall the GUI thread that
+    asks. The three winsound routes are SND_ASYNC and the MCI route blocks
+    only its own worker. A muted event plays nothing at all. Any failure is
+    a debug line: the card is the reminder, the ping is garnish. Returns the
+    worker thread (None off Windows)."""
+    if not sys.platform == 'win32':
+        return None
+    probe = probe or default_probe
+    player = player or default_player
 
     def run() -> None:
         try:
-            player.play_mci(path)
-        except (RuntimeError, OSError) as exc:
-            logger.debug(f"Reminder sound (mci) skipped: {exc}")
+            kind, target, route = reminder_plan(probe, method, exists)
+            if kind == "silent":
+                return
+            if kind == "alias":
+                _play_alias(player, target)
+            elif route == "mci":
+                player.play_mci(target)
+            elif route == "memory":
+                _play_memory(player, target, probe)
+            else:
+                player.play_wav(target)
+        except (RuntimeError, OSError) as e:
+            logger.debug(f"Reminder sound skipped: {e}")
 
-    threading.Thread(target=run, name="reminder-sound", daemon=True).start()
-
-
-def play_reminder_sound(probe: ReminderSoundProbe = None,
-                        player: ReminderSoundPlayer = None,
-                        method: str = None, exists=None) -> None:
-    """One ping, honoring the user's assignment and the chosen playback route.
-
-    Nothing here waits on the audio: the three winsound routes are SND_ASYNC,
-    and the MCI route runs on its own thread. A muted event plays nothing at
-    all. Any failure is a debug line: the card is the reminder, the ping is
-    garnish."""
-    if not sys.platform == 'win32':
-        return
-    probe = probe or default_probe
-    player = player or default_player
-    kind, target, route = reminder_plan(probe, method, exists)
-    if kind == "silent":
-        return
-    try:
-        if kind == "alias":
-            _play_alias(player, target)
-        elif route == "mci":
-            _play_mci_off_thread(player, target)
-        elif route == "memory":
-            _play_memory(player, target, probe)
-        else:
-            player.play_wav(target)
-    except (RuntimeError, OSError) as e:
-        logger.debug(f"Reminder sound skipped: {e}")
+    worker = threading.Thread(target=run, name="reminder-sound", daemon=True)
+    worker.start()
+    return worker

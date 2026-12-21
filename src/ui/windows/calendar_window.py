@@ -143,7 +143,8 @@ class PersianCalendarWidget(BaseFramelessWindow):
         return (self.event_input_widget.isVisible()
                 or (self.go_to_window is not None
                     and self.go_to_window.isVisible())
-                or self._active_overlay is not None)
+                or (self._active_overlay is not None
+                    and self._active_overlay.isVisible()))
 
     # --- the band an open sub-window needs (F1a) -----------------------------------
 
@@ -346,6 +347,9 @@ class PersianCalendarWidget(BaseFramelessWindow):
         if overlay is not None:
             overlay.hide()
             self.overlay_blocker.hide()
+        # Re-derive after clearing the pointer: an already-hidden overlay
+        # fires no Hide event, and the band must not outlive the surface.
+        self._sync_sub_window_topmost()
 
     def _present_overlay(self, overlay: ConfirmOverlay):
         """Dim the grid and raise ``overlay`` in the middle of the popup."""
@@ -763,7 +767,11 @@ class PersianCalendarWidget(BaseFramelessWindow):
             self.fill_calendar_grid()
         except (ValueError, TypeError):
             pass
-        self.overlay_blocker.hide()
+        # Only the go-to-date dialog's dimmer belongs to this navigation: a
+        # reminder jump can land while the event editor or a confirm card
+        # still owns the blocker, and it must stay up with its surface.
+        if not self.event_input_widget.isVisible() and self._active_overlay is None:
+            self.overlay_blocker.hide()
 
     def _on_day_clicked(self, jdate: Optional[jdatetime.date]):
         # A trailing cell of month 12 belongs to the following year, so a click

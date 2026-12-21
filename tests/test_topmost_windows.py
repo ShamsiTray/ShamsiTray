@@ -137,7 +137,12 @@ def test_the_ordering_under_the_calendar_keeps_the_card_above_a_full_size_window
 
 
 def _windows_of(pid: int) -> list:
-    """Every top-level HWND the given process owns."""
+    """Every visible top-level HWND the given process owns.
+
+    Hidden windows are skipped: a Python process also owns its IME/TSF
+    helper windows, and an enum can return one of those before the helper's
+    real window, leaving the cover test with a handle that cannot cover
+    anything."""
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     found = []
     callback_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p,
@@ -146,11 +151,13 @@ def _windows_of(pid: int) -> list:
     user32.EnumWindows.restype = ctypes.c_bool
     user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p,
                                                 ctypes.POINTER(ctypes.c_ulong)]
+    user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    user32.IsWindowVisible.restype = ctypes.c_bool
 
     def callback(hwnd, _lparam):
         owner = ctypes.c_ulong()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
-        if owner.value == pid:
+        if owner.value == pid and user32.IsWindowVisible(hwnd):
             found.append(hwnd)
         return True
 
@@ -178,9 +185,39 @@ def foreign_window(qtbot):
 
     if sys.platform != "win32":
         pytest.skip("Win32 only")
+    script = (
+        "import ctypes\n"
+        "from ctypes import wintypes\n"
+        "u = ctypes.WinDLL('user32', use_last_error=True)\n"
+        "u.CreateWindowExW.argtypes = [ctypes.c_ulong, ctypes.c_wchar_p,"
+        " ctypes.c_wchar_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,"
+        " ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,"
+        " ctypes.c_void_p, ctypes.c_void_p]\n"
+        "u.CreateWindowExW.restype = ctypes.c_void_p\n"
+        "u.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]\n"
+        "h = u.CreateWindowExW(0, 'STATIC', 'ShamsiTrayTestHelper',"
+        " 0x10CF0000, 60, 60, 240, 140, None, None, None, None)\n"
+        "u.ShowWindow(h, 5)\n"
+        # Pump messages: the cover's cross-process SetWindowPos waits for
+        # this thread to process the window-position message, so a sleeping
+        # helper hangs the parent (and one that wakes and exits early
+        # leaves nothing to cover the card).
+        "u.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG),"
+        " ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint]\n"
+        "u.GetMessageW.restype = ctypes.c_int\n"
+        "u.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]\n"
+        "u.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]\n"
+        "msg = wintypes.MSG()\n"
+        "while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:\n"
+        "    u.TranslateMessage(ctypes.byref(msg))\n"
+        "    u.DispatchMessageW(ctypes.byref(msg))\n"
+    )
+    # A helper that owns its own top-level window: a console child's HWND can
+    # belong to the host's terminal process instead of the child, leaving
+    # this fixture with nothing to find and silently skipping the cover test.
     process = subprocess.Popen(
-        ["cmd.exe", "/c", "timeout /t 25 /nobreak > nul"],
-        creationflags=0x00000010)  # CREATE_NEW_CONSOLE
+        [sys.executable, "-c", script],
+        creationflags=0x08000000)  # CREATE_NO_WINDOW
     try:
         hwnd = None
         for _ in range(100):
@@ -190,7 +227,8 @@ def foreign_window(qtbot):
                 break
             QTest.qWait(20)
         if hwnd is None:
-            pytest.skip("the helper console window never appeared")
+            pytest.fail("the helper process never created its window",
+                        pytrace=False)
         yield hwnd
     finally:
         process.kill()

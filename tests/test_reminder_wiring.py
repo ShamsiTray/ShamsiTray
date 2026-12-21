@@ -198,6 +198,38 @@ def test_an_ack_write_refreshes_the_open_manager_only_on_change(make_tray,
     assert calls == [1]
 
 
+def test_a_failed_ack_write_is_retried_while_the_value_stays_unchanged(
+        clock, monkeypatch):
+    """The ack store writes only on change, but a failed flush leaves the
+    value in memory and on disk stale. An unchanged retry must still reach
+    setValue - and it must not re-render the manager, because nothing the
+    rows read changed."""
+    import os as os_module
+
+    from utils.json_settings import JsonSettings
+
+    real_replace = os_module.replace
+    ack = engine.ack_id(DUE_KEY, FAKE_TODAY, DUE_REMINDER)
+    key = APP_CONFIG.REMINDERS_ACKED_SETTING_KEY
+    refreshes = []
+    monkeypatch.setattr(clock, "_refresh_event_manager",
+                        lambda: refreshes.append(1))
+    monkeypatch.setattr(
+        os_module, "replace",
+        lambda a, b: (_ for _ in ()).throw(OSError("disk full")))
+
+    clock._write_acked_reminders([ack])
+    assert clock.settings.has_pending_write(key)
+    assert clock._read_acked_reminders() == [ack]
+    assert refreshes == [1]
+
+    monkeypatch.setattr(os_module, "replace", real_replace)
+    clock._write_acked_reminders([ack])   # unchanged: the retry writes
+    assert not clock.settings.has_pending_write(key)
+    assert JsonSettings(APP_CONFIG.SETTINGS_FILE_PATH).value(key, None) == [ack]
+    assert refreshes == [1]               # no real change, no re-render
+
+
 # --- born-ack over store changes ---------------------------------------------------
 
 def test_imported_past_reminder_is_born_acked_silently(clock):
@@ -676,6 +708,33 @@ def test_card_reconcile_relabel_only_reports_no_change(qtbot):
     assert card.reconcile([moved], FAKE_NOW) is False
     assert card._rows[0] is row
     assert row.days_remaining == 0
+
+
+def test_card_reconcile_replaces_a_row_whose_text_was_reworded(qtbot):
+    """An edited event re-enters the card under the same identity and the
+    same id group: the row must take the fresh text over, not keep reading
+    the old wording. The text label is plain text so a pasted markup token
+    shows literally rather than rendering as rich text."""
+    card = ReminderCard()
+    qtbot.addWidget(card)
+    item = _due(DUE_KEY, FAKE_TODAY, text="Doctor",
+                fire_at=FAKE_NOW - datetime.timedelta(hours=3))
+    card.reconcile([item], FAKE_NOW)
+    row = card._rows[0]
+    assert row.raw_text == "Doctor"
+    assert row.text_label.textFormat() == Qt.TextFormat.PlainText
+    assert row.late_row.parentWidget() is row
+    assert not row.late_row.isWindow()
+
+    reworded = _due(item.key, item.occurrence, text="Dentist <b>",
+                    fire_at=item.fire_at)
+    assert card.reconcile([reworded], FAKE_NOW) is True
+    fresh = card._rows[0]
+    assert fresh is not row
+    assert fresh.raw_text == "Dentist <b>"
+    assert fresh.text_label.textFormat() == Qt.TextFormat.PlainText
+    assert "<b>" in fresh.text_label.text()
+    assert card.reconcile([reworded], FAKE_NOW) is False
 
 
 def test_a_plain_tick_never_relayouts_the_card(qtbot, monkeypatch):
@@ -1342,6 +1401,29 @@ def _topmost_flags():
     return (reminder_card_module._SWP_NOMOVE
             | reminder_card_module._SWP_NOSIZE
             | reminder_card_module._SWP_NOACTIVATE)
+
+
+def test_claim_topmost_stands_down_under_the_calendar_and_while_a_popup_is_open(
+        qtbot, monkeypatch):
+    """The card yields the band to the open calendar, and it must not climb
+    over its own «بعداً» popup either: both states make a claim an order
+    violation, not a repair."""
+    card, seam = _shown_card(qtbot, monkeypatch)
+    seam.calls.clear()
+
+    card._below_calendar = True
+    card._claim_topmost()
+    assert seam.calls == []
+
+    card._below_calendar = False
+    card._popup_open = True
+    card._claim_topmost()
+    assert seam.calls == []
+
+    card._popup_open = False
+    card._claim_topmost()
+    assert len(seam.calls) == 1
+    assert seam.calls[0][1] == reminder_card_module.HWND_TOPMOST
 
 
 def test_the_card_reasserts_topmost_on_show_and_on_a_new_row(qtbot, monkeypatch):
@@ -2106,6 +2188,9 @@ def test_the_snooze_map_is_shape_cleaned_on_read(clock):
         "not-an-id": "2025-10-10T13:00:00",
         "1404-07-18|1404-07-18|0|10:00": 42,
         "1404-07-18|1404-07-18|0|11:00": "not-a-date",
+        # A hand-edited aware timestamp cannot be compared with the naive
+        # local clock the engine passes, so it is no stored snooze.
+        "1404-07-18|1404-07-18|0|12:00": "2025-10-10T13:00:00+00:00",
     })
     assert clock._read_snoozes() == {
         good: datetime.datetime(2025, 10, 10, 13, 0)}
@@ -2139,6 +2224,35 @@ def test_snooze_writes_only_on_change(make_tray, monkeypatch):
     icon._evaluate_reminders()
     icon._evaluate_reminders()
     assert writes == []  # nothing to prune; no write at all
+
+
+def test_a_failed_snooze_write_is_retried_while_the_map_stays_unchanged(
+        due_tray, monkeypatch):
+    """The snooze map's write-if-changed has the same retry duty as the ack
+    store: a failed flush must not be swallowed by the equal-value skip on
+    the next evaluate, or the deferral would live only in memory."""
+    import os as os_module
+
+    from utils.json_settings import JsonSettings
+
+    row = _boot_due(due_tray)
+    key = APP_CONFIG.REMINDERS_SNOOZE_SETTING_KEY
+    until = FAKE_NOW + datetime.timedelta(minutes=10)
+    snoozes = {row.ids[0]: until}
+    real_replace = os_module.replace
+    monkeypatch.setattr(
+        os_module, "replace",
+        lambda a, b: (_ for _ in ()).throw(OSError("disk full")))
+
+    due_tray._write_snoozes(snoozes)
+    assert due_tray.settings.has_pending_write(key)
+    assert due_tray._read_snoozes() == snoozes
+
+    monkeypatch.setattr(os_module, "replace", real_replace)
+    due_tray._write_snoozes(snoozes)      # unchanged: the retry writes
+    assert not due_tray.settings.has_pending_write(key)
+    assert JsonSettings(APP_CONFIG.SETTINGS_FILE_PATH).value(key, None) == {
+        row.ids[0]: until.isoformat()}
 
 
 def test_the_row_snooze_button_says_what_it_does(qtbot):
@@ -2309,20 +2423,37 @@ def _grab_menu(menu: QMenu):
     """Render the popup offscreen: grab() paints synchronously, so no
     event-loop wait is needed."""
     menu.popup(QPoint(30, 30))
-    image = menu.grab().toImage()
+    pixmap = menu.grab()
+    image = pixmap.toImage()
+    image.setDevicePixelRatio(pixmap.devicePixelRatio())
     menu.close()
     return image
 
 
+def _image_point(image, x: float, y: float) -> QColor:
+    """Sample the grabbed image at a LOGICAL point.
+
+    A grab under an externally supplied ``QT_SCALE_FACTOR`` carries physical
+    pixels while actionGeometry() answers logical coordinates; the ratio maps
+    one onto the other."""
+    dpr = image.devicePixelRatio() or 1.0
+    return image.pixelColor(int(round(x * dpr)), int(round(y * dpr)))
+
+
 def _ink_bounds(image, rect, ink: QColor, tol: int = 40):
-    """The caption ink's bounding box inside one action row.
+    """The caption ink's bounding box inside one action row, in logical px.
 
     The row's frame and its 5px menu padding are outside the action rect, so
     the scan sees only the row ground, the (absent) hover wash and the glyphs.
     Antialiased edge pixels are excluded by the colour tolerance; the core
-    glyph pixels define the box the centering is judged on."""
-    left, right = rect.left() + 2, rect.right() - 2
-    top, bottom = rect.top() + 2, rect.bottom() - 2
+    glyph pixels define the box the centering is judged on. The scan runs in
+    the image's physical pixels and converts the bounds back to logical
+    coordinates, so it matches actionGeometry() at any scale."""
+    dpr = image.devicePixelRatio() or 1.0
+    left = int(round((rect.left() + 2) * dpr))
+    right = int(round((rect.right() - 2) * dpr))
+    top = int(round((rect.top() + 2) * dpr))
+    bottom = int(round((rect.bottom() - 2) * dpr))
     xs, ys = [], []
     for y in range(top, bottom + 1):
         for x in range(left, right + 1):
@@ -2330,7 +2461,7 @@ def _ink_bounds(image, rect, ink: QColor, tol: int = 40):
                 xs.append(x)
                 ys.append(y)
     assert xs, f"no caption ink inside row {rect}"
-    return min(xs), max(xs), min(ys), max(ys)
+    return (min(xs) / dpr, max(xs) / dpr, min(ys) / dpr, max(ys) / dpr)
 
 
 @pytest.mark.parametrize("theme", ("dark", "catppuccin_latte"))
@@ -2376,12 +2507,12 @@ def test_the_snooze_menu_separator_is_a_full_width_painted_hairline(qtbot):
             assert rect.height() == 11, "separator row lost the shared 11px inset"
             ink_y = rect.top() + round(rect.height() / 2.0 - 0.5)
             for x in (rect.left() + 1, rect.center().x(), rect.right() - 1):
-                pixel = image.pixelColor(x, ink_y)
+                pixel = _image_point(image, x, ink_y)
                 assert _close_color(pixel, divider), \
                     f"separator ink at x={x} is {pixel.name()}, not the divider colour"
             # The transparent spacing row shows the frame's background above
             # the painted line - the line is the row's only ink.
-            pixel = image.pixelColor(rect.center().x(), rect.top() + 1)
+            pixel = _image_point(image, rect.center().x(), rect.top() + 1)
             assert _close_color(pixel, background), \
                 f"separator row is not spacing-only: {pixel.name()} above the line"
     finally:
@@ -2396,7 +2527,7 @@ def test_the_snooze_menu_separator_is_a_full_width_painted_hairline(qtbot):
             rect = menu.actionGeometry(sep)
             ink_y = rect.top() + round(rect.height() / 2.0 - 0.5)
             for x in (rect.left() + 1, rect.center().x(), rect.right() - 1):
-                pixel = image.pixelColor(x, ink_y)
+                pixel = _image_point(image, x, ink_y)
                 assert _close_color(pixel, divider), \
                     f"light separator ink at x={x} is {pixel.name()}, not the divider colour"
     finally:

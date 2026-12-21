@@ -501,6 +501,20 @@ class _HoldStepButton(_ChipButton):
     hold_stopped = Signal()
     commit_requested = Signal()
 
+    def _cancel_hold(self) -> None:
+        """End a hold whose release will no longer reach this button."""
+        if self.isDown():
+            self.setDown(False)
+            self.hold_stopped.emit()
+
+    def focusOutEvent(self, event):
+        self._cancel_hold()
+        super().focusOutEvent(event)
+
+    def hideEvent(self, event):
+        self._cancel_hold()
+        super().hideEvent(event)
+
     def mousePressEvent(self, event):
         # A press on a button that already holds keyboard focus never
         # re-enters focusInEvent; the mixin's clear rides here because the
@@ -1967,6 +1981,46 @@ class TimeField(QWidget):
         if hour > 23 or minute > 59:
             return None
         return f"{hour:02d}:{minute:02d}"
+
+    def raw_cells(self):
+        """The displayed cell texts and the restore seed, for a draft.
+
+        ``time()`` only answers a complete clock, so a half-typed draft
+        needs this raw form to come back torn instead of inheriting whatever
+        the next load happened to leave in the field."""
+        return (self._hour_cell.text(), self._minute_cell.text(),
+                self._last_valid)
+
+    def restore_raw_cells(self, raw) -> None:
+        """Put a captured :meth:`raw_cells` state back, silently.
+
+        Unlike ``set_time`` this keeps a torn draft torn - the cells hold
+        exactly the digits the user left, and focus-out restores an empty
+        cell from the captured seed, not from a stored event's clock."""
+        if not (isinstance(raw, (tuple, list)) and len(raw) == 3):
+            return
+        hour_text, minute_text, last_valid = raw
+        if not (isinstance(hour_text, str) and isinstance(minute_text, str)
+                and isinstance(last_valid, str)):
+            return
+        self._writing = True
+        try:
+            self._hour_cell.setText(hour_text)
+            self._minute_cell.setText(minute_text)
+        finally:
+            self._writing = False
+        self._last_valid = self._canonical_seed(last_valid)
+        self._emitted = self.time()
+
+    @staticmethod
+    def _canonical_seed(value: str) -> str:
+        parts = _latin_digits(str(value)).split(":")
+        hour = minute = None
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            hour, minute = int(parts[0]), int(parts[1])
+        if hour is not None and hour <= 23 and minute <= 59:
+            return f"{hour:02d}:{minute:02d}"
+        return "09:00"
 
     def focus(self) -> None:
         """Put the cursor where a torn value lives: the first incomplete

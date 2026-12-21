@@ -548,6 +548,10 @@ class SystemTrayIcon(QSystemTrayIcon):
         # evaluate re-reads the clock through the same seam the firing and
         # born-ack verdicts use, so all three agree on the new time.
         self._evaluate_reminders()
+        # A jumped clock also moves the row-level day verdicts (countdown,
+        # expired/spent) an open manager shows, and an ack/snooze write only
+        # refreshes on change.
+        self._refresh_event_manager()
         if self.calendar_widget:
             self.calendar_widget.go_to_today()
         self.update_tray_icon(force=True)
@@ -1470,10 +1474,13 @@ class SystemTrayIcon(QSystemTrayIcon):
         read the store reflect: the manager row's greying rides this list,
         so an ack or a prune re-renders an open manager the same way a
         store change would."""
-        if acked == self._read_acked_reminders():
+        key = APP_CONFIG.REMINDERS_ACKED_SETTING_KEY
+        changed = acked != self._read_acked_reminders()
+        if not changed and not self.settings.has_pending_write(key):
             return
-        self.settings.setValue(APP_CONFIG.REMINDERS_ACKED_SETTING_KEY, acked)
-        self._refresh_event_manager()
+        self.settings.setValue(key, acked)
+        if changed:
+            self._refresh_event_manager()
 
     def reminder_acked_ids(self) -> List[str]:
         """The stored ack ids for surfaces that read them (the manager
@@ -1533,6 +1540,10 @@ class SystemTrayIcon(QSystemTrayIcon):
                 until = datetime.datetime.fromisoformat(raw_until)
             except ValueError:
                 continue
+            if until.tzinfo is not None:
+                # Reminder clocks are naive local datetimes; an aware value
+                # (a hand-edited file) cannot be compared with ``now``.
+                continue
             cleaned[id_text] = until
         return cleaned
 
@@ -1544,10 +1555,12 @@ class SystemTrayIcon(QSystemTrayIcon):
         list's reason verbatim. The comparison is against the same
         shape-cleaned read the map came from, so a pristine store stays
         silent and a dirty one converges with its first real change."""
-        if snoozes == self._read_snoozes():
+        key = APP_CONFIG.REMINDERS_SNOOZE_SETTING_KEY
+        if snoozes == self._read_snoozes() \
+                and not self.settings.has_pending_write(key):
             return
         self.settings.setValue(
-            APP_CONFIG.REMINDERS_SNOOZE_SETTING_KEY,
+            key,
             {value: until.isoformat() for value, until in snoozes.items()})
 
     def _snooze_reminder(self, ack_ids: list, kind: str) -> None:

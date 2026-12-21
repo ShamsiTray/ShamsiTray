@@ -1374,6 +1374,15 @@ def test_system_time_change_refreshes_and_reschedules(tray):
     assert tray._midnight_timer.isActive()
 
 
+def test_system_time_change_refreshes_the_open_manager(tray):
+    """A jumped clock moves the manager's day verdicts (the countdown and
+    the expired/spent greying) even when no reminder changed, so the
+    coalesced refresh rebuilds its rows beside the calendar and tray."""
+    calls, _ = _spy(tray, "_refresh_event_manager")
+    tray._handle_system_time_change()
+    assert len(calls) == 1
+
+
 def test_minute_timer_exists(tray):
     """A single shot aimed at the next wall-clock minute, not a 60 s interval:
     the interval counted from launch and left a reminder up to a minute late

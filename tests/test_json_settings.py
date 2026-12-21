@@ -312,6 +312,37 @@ def test_dirty_key_is_healed_by_a_successful_write_of_any_key(tmp_path, monkeypa
     assert fresh.value("A/B") == 2 and fresh.value("C/D") == 3
 
 
+def test_has_pending_write_follows_the_dirty_key(tmp_path, monkeypatch):
+    """The equal-value skip is only safe while the key is clean: a caller
+    that writes an unchanged value consults this to know a failed flush is
+    still owed, and any later successful flush clears the verdict."""
+    p = tmp_path / "settings.json"
+    s = JsonSettings(p)
+    real_replace = os.replace
+
+    assert s.has_pending_write("A/B") is False
+
+    monkeypatch.setattr(os, "replace",
+                        lambda a, b: (_ for _ in ()).throw(OSError("disk full")))
+    s.setValue("A/B", 1)
+    assert s.has_pending_write("A/B") is True
+    assert s.has_pending_write("C/D") is False
+
+    monkeypatch.setattr(os, "replace", real_replace)
+    s.setValue("A/B", 1)          # same value: the retry must still write
+    assert s.has_pending_write("A/B") is False
+    assert JsonSettings(p).value("A/B") == 1
+
+    monkeypatch.setattr(os, "replace",
+                        lambda a, b: (_ for _ in ()).throw(OSError("disk full")))
+    s.setValue("A/B", 2)
+    assert s.has_pending_write("A/B") is True
+    monkeypatch.setattr(os, "replace", real_replace)
+    s.setValue("C/D", 3)          # one flush rewrites the whole file
+    assert s.has_pending_write("A/B") is False
+    assert JsonSettings(p).value("A/B") == 2
+
+
 def test_sync_retries_a_failed_flush(tmp_path, monkeypatch):
     p = tmp_path / "settings.json"
     s = JsonSettings(p)
