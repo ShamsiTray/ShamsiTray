@@ -21,13 +21,15 @@ def test_schedule_next_midnight_check_plans_until_midnight(tray):
     assert abs(timer.remainingTime() - expected) <= 1500
 
 
-def test_rescheduling_stops_the_previous_timer(tray):
+def test_rescheduling_rearms_the_one_timer(tray):
+    """R13-78: a reschedule re-aims the session's one timer - the old arm is
+    stopped, not left behind as an orphaned child."""
     tray.schedule_next_midnight_check()
-    first = tray._midnight_timer
+    timer = tray._midnight_timer
     tray.schedule_next_midnight_check()
-    assert not first.isActive()
-    assert tray._midnight_timer is not first
-    assert tray._midnight_timer.isActive()
+    assert tray._midnight_timer is timer
+    assert timer.isActive()
+    assert timer.isSingleShot()
 
 
 def test_midnight_trigger_updates_icon_and_reschedules(tray, monkeypatch):

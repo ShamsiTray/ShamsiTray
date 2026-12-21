@@ -339,6 +339,22 @@ def test_context_menu_builds_copy_date_submenu(qtbot, cell, open_menu):
         assert isinstance(row, QAction) and not isinstance(row, QWidgetAction)
 
 
+def test_day_menu_actions_and_custom_rows_have_reader_names(qtbot, cell, open_menu):
+    cell.setText("۵")
+    menu = open_menu(cell)
+    for action in menu.actions():
+        if action.isSeparator():
+            continue
+        if isinstance(action, QWidgetAction):
+            widget = action.defaultWidget()
+            assert widget.accessibleName() == widget.label.text()
+        else:
+            assert action.text().strip()
+            if action.menu():
+                assert all(child.text().strip() for child in action.menu().actions()
+                           if not child.isSeparator())
+
+
 def _menu_rows(menu: QMenu):
     """The day menu as the user reads it: separators and rows in order.
 

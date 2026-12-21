@@ -7,16 +7,19 @@ in a QMenu. This allows for more complex and better-styled menu items than
 the default QAction, such as items with icons, hover effects, and custom text.
 """
 import math
+import weakref
 from typing import Optional
 
-from PySide6.QtCore import QRect, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFontMetrics, QMouseEvent, QPainter, QPainterPath
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu, QWidget
+from PySide6.QtCore import QEvent, QRect, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFontMetrics, QKeyEvent, QMouseEvent, QPainter, QPainterPath
+from PySide6.QtWidgets import (QHBoxLayout, QLabel, QMenu, QWidget,
+                               QWidgetAction)
 
 from config import APP_CONFIG
 from utils.ui_helpers import (PLAIN_MENU_ITEM_PADDING_H, PLAIN_MENU_ITEM_PADDING_V,
                               copied_pill_ground, legible_on,
-                              nudge_popup_inside_work_area)
+                              nudge_popup_inside_work_area,
+                              plain_menu_stylesheet)
 
 from .tooltip import TONE_MIN_CONTRAST
 
@@ -40,6 +43,11 @@ MENU_ITEM_PADDING_V = 6
 # column's slack beyond it, and the row's leading edge the same stretch before.
 SUBMENU_ARROW_TUCK = 8
 SUBMENU_ARROW_SIZE = 12
+
+# Every app menu, weakly - the registry ``restyle_open_menus`` walks. Weak on
+# purpose: a menu that is gone or whose wrapper died must not be reached (and
+# must not be kept alive by this list either).
+_OPEN_MENUS: "weakref.WeakSet[QMenu]" = weakref.WeakSet()
 
 
 def paint_device_snapped_hairline(painter: QPainter, rect: QRect, color: QColor,
@@ -95,12 +103,35 @@ class HoverWidget(QWidget):
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._is_hovered = False
+        self.activate_on_release = False
+        self._press_armed = False
         self.setMouseTracking(True)
         self.setStyleSheet("background-color: transparent; border-radius: 6px;")
+        if isinstance(parent, QMenu):
+            parent.hovered.connect(self._menu_selection_changed)
+
+    def _menu_selection_changed(self, _action):
+        self.update()
+
+    def _is_menu_active(self):
+        menu = self.parentWidget()
+        if not isinstance(menu, QMenu):
+            return False
+        action = menu.activeAction()
+        return isinstance(action, QWidgetAction) and action.defaultWidget() is self
+
+    def restyle_for_theme(self) -> None:
+        """Re-read the palette after a theme change.
+
+        A row widget bakes its inks into child labels when it is built, so a
+        menu restyle has to hand the verdict down to them; the classes that
+        own labels override this.
+        """
+        self.update()
 
     def paintEvent(self, event):
         # Disabled items show no hover feedback, like native menus.
-        if self._is_hovered and self.isEnabled():
+        if (self._is_hovered or self._is_menu_active()) and self.isEnabled():
             painter = QPainter(self)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             path = QPainterPath()
@@ -123,19 +154,33 @@ class HoverWidget(QWidget):
         # background survives the close and re-appears on the previously
         # hovered item the next time the menu opens.
         self._is_hovered = False
+        self._press_armed = False
         super().hideEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.LeftButton and self.isEnabled():
-            self.triggered.emit()
+            if self.activate_on_release:
+                self._press_armed = True
+            else:
+                self.triggered.emit()
             event.accept()
             return
         super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent):
+        if self.activate_on_release and event.button() == Qt.MouseButton.LeftButton:
+            armed, self._press_armed = self._press_armed, False
+            if armed and self.isEnabled() and self.rect().contains(event.position().toPoint()):
+                self.triggered.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
 class MenuActionWidget(HoverWidget):
     """Custom widget for a simple text-based menu action."""
     def __init__(self, text: str, parent: Optional[QWidget] = None):
         super().__init__(parent)
+        self.setAccessibleName(text)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(15, 6, 15, 6)
         self.label = QLabel(text)
@@ -155,7 +200,72 @@ class MenuActionWidget(HoverWidget):
         text_color = palette['TEXT_COLOR'] if self.isEnabled() else palette['GREY_COLOR']
         self.label.setStyleSheet(f"color: {text_color}; font-family: '{APP_CONFIG.FONT_FAMILY}'; font-size: 14px; font-weight: bold; background: transparent; border: none;")
 
-class TrayMenu(QMenu):
+    def restyle_for_theme(self) -> None:
+        self._update_style()
+
+
+class _ThemeAwareMenu(QMenu):
+    """A menu whose stylesheet is rebuilt from the live palette.
+
+    Every menu here bakes its sheet when it is built (the tray menu once per
+    composition rebuild, a day menu on each open), so a theme flip while one
+    is open repainted only what the menu paints itself - its dividers read the
+    palette live - while the frame and the baked rows kept the old pack.
+    ``restyle_open_menus`` reaches the ones still on screen through
+    this module's own weak registry; the QSS-side subclass supplies the one
+    thing that differs between them.
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        _OPEN_MENUS.add(self)
+
+    def theme_stylesheet(self) -> str:
+        raise NotImplementedError
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Space and event.modifiers() == Qt.KeyboardModifier.NoModifier:
+            enter = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return, event.modifiers())
+            super().keyPressEvent(enter)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def restyle_for_theme(self) -> None:
+        """Re-apply the sheet, then let every baked row re-read the palette."""
+        self.setStyleSheet(self.theme_stylesheet())
+        for action in self.actions():
+            if not isinstance(action, QWidgetAction):
+                continue
+            row = action.defaultWidget()
+            restyle = getattr(row, "restyle_for_theme", None)
+            if callable(restyle):
+                restyle()
+        self.update()
+
+
+def restyle_open_menus() -> None:
+    """Re-style every app menu still on screen, after a theme change.
+
+    The tray menu and the day menus are built for one open and styled once, so
+    they are invisible to the window sweep ``_apply_theme`` runs; this is the
+    hook that reaches them instead. A menu is found through the registry every
+    ``_ThemeAwareMenu`` signs on construction - deliberately NOT through
+    ``QApplication.allWidgets()``: that sweep also hands Qt a fresh,
+    uninitialized Python instance for any C++ widget whose wrapper is already
+    gone, and the next event delivered to such a shell raises from the Python
+    override (a gallery tree that outlived its wrapper did exactly that: its
+    filter's ``hideEvent`` hit a shell with no ``_animation``).
+    """
+    for menu in list(_OPEN_MENUS):
+        try:
+            if menu.isVisible():
+                menu.restyle_for_theme()
+        except RuntimeError:
+            continue  # the menu's C++ side went away
+
+
+class TrayMenu(_ThemeAwareMenu):
     """QMenu that paints its own divider lines on the device-pixel grid.
 
     Native QMenu::separator lines sit at fractional device positions, so at
@@ -173,6 +283,12 @@ class TrayMenu(QMenu):
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._divider_actions = []
+        self.setStyleSheet(self.theme_stylesheet())
+
+    def theme_stylesheet(self) -> str:
+        # The spacing rows exist for the dividers this menu paints itself.
+        return plain_menu_stylesheet(APP_CONFIG.get_current_palette(),
+                                     dividers=True)
 
     def add_divider(self):
         """Add a divider row and remember it for device-snapped painting."""
@@ -185,6 +301,18 @@ class TrayMenu(QMenu):
         # The tray icon lives on the screen edge, so Qt places this menu flush
         # against it; nudge it back inside now that it has a real geometry.
         nudge_popup_inside_work_area(self)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            action = self.activeAction()
+            if action is not None and action.isEnabled():
+                if action.property("keepMenuOpen"):
+                    action.defaultWidget().toggle()
+                else:
+                    action.trigger()
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -202,7 +330,7 @@ class TrayMenu(QMenu):
                                       self.devicePixelRatioF() or 1.0, horizontal)
 
 
-class PaintedSeparatorMenu(QMenu):
+class PaintedSeparatorMenu(_ThemeAwareMenu):
     """QMenu that paints its own separator lines on the device-pixel grid.
 
     For plain-action menus (the reminder card's «بعداً» menu): the rows are
@@ -221,6 +349,16 @@ class PaintedSeparatorMenu(QMenu):
     horizontally centered in the row's content rect - the padding constants
     are shared with the stylesheet, so box and glyphs cannot drift.
     """
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setStyleSheet(self.theme_stylesheet())
+
+    def theme_stylesheet(self) -> str:
+        # Plain action rows: no row widget paints the box, so the sheet owns
+        # the item box and the menu paints the captions (see the class note).
+        return plain_menu_stylesheet(APP_CONFIG.get_current_palette(),
+                                     items=True)
 
     def paintEvent(self, event):
         super().paintEvent(event)  # QSS paints frame, boxes, hover, blank rows
@@ -254,6 +392,24 @@ class PaintedSeparatorMenu(QMenu):
             painter.setPen(color if action.isEnabled() else disabled)
             painter.drawText(content, align, text)
             painter.restore()
+
+
+class PlainMenu(_ThemeAwareMenu):
+    """A widget-row menu with the shared plain frame.
+
+    The calendar's header menu is one ``MenuActionWidget`` row - no dividers
+    and no plain action rows - so its sheet is the frame-only one. It is built
+    for one open and styled once, so as a stock ``QMenu`` it was invisible to
+    ``restyle_open_menus``: a theme flip while it was up left its frame and
+    caption on the old pack.
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setStyleSheet(self.theme_stylesheet())
+
+    def theme_stylesheet(self) -> str:
+        return plain_menu_stylesheet(APP_CONFIG.get_current_palette())
 
 
 def centered_menu_stylesheet(palette: dict) -> str:
@@ -360,17 +516,16 @@ def copied_row_parts(text: str, row: QRect,
 
 def attach_centered_submenu(parent_menu: QMenu, submenu: QMenu, title: str) -> QMenu:
     """Attach a ``CenteredTextMenu`` popup under a day menu with the shared
-    chrome: take the centered stylesheet (so a submenu never falls back to the
-    stock Qt popup look) and pin the direction to the parent's (top-level
+    chrome: it brings the centered stylesheet itself (so a submenu never falls
+    back to the stock Qt popup look) and takes the parent's direction (top-level
     popup windows do not reliably inherit it on every platform)."""
     submenu.setTitle(title)
     parent_menu.addMenu(submenu)
-    submenu.setStyleSheet(centered_menu_stylesheet(APP_CONFIG.get_current_palette()))
     submenu.setLayoutDirection(parent_menu.layoutDirection())
     return submenu
 
 
-class CenteredTextMenu(QMenu):
+class CenteredTextMenu(_ThemeAwareMenu):
     """QMenu whose NATIVE rows draw their text horizontally centered.
 
     Why a painter rather than QSS or a QProxyStyle: Qt's stylesheet engine has no
@@ -400,10 +555,16 @@ class CenteredTextMenu(QMenu):
     row-filling caption keeps the arrow column's slack clear of the indicator
     by construction (the constants' note carries the full rationale).
 
-    Behavior is untouched by construction: no mouse handling, no hover state, no
-    custom rows - hover-to-open, hover background, keyboard navigation, RTL
-    mirroring and submenu opening/closing are all still Qt's own.
+    Hover, navigation and submenu behavior remain Qt's own; Space follows
+    the same activation path as Enter.
     """
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setStyleSheet(self.theme_stylesheet())
+
+    def theme_stylesheet(self) -> str:
+        return centered_menu_stylesheet(APP_CONFIG.get_current_palette())
 
     def paintEvent(self, event):
         """Paint what the stylesheet deliberately cannot: after the QSS pass

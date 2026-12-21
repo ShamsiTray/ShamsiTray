@@ -49,6 +49,7 @@ from ui.windows.holiday_viewer_window import HolidayViewerWindow
 from ui.windows.theme_gallery_window import ThemeGalleryWindow
 from ui.widgets.reminder_card import ReminderCard
 from ui.widgets.tray_menu import build_tray_menu
+from ui.widgets.menu_widgets import restyle_open_menus
 from ui.widgets.confirm_dialog import ConfirmDialog, pin_dialog_wrappers
 from ui.widgets.download_dialog import DownloadUpdateDialog
 from core.update_checker import (
@@ -99,6 +100,11 @@ AUTO_CHECK_MAX_RETRIES = 3
 # a machine that sleeps instead of rebooting would never check again after launch.
 AUTO_CHECK_REARM_INTERVAL_MS = 60 * 60 * 1000
 
+# The session's first automatic check. Armed as the tray's own single-shot (a
+# child timer, never a static QTimer.singleShot): the boot grace exists so the
+# tray comes up before network work, and the deferral must die with the tray.
+AUTO_CHECK_KICKOFF_MS = 30 * 1000
+
 # A failed HOLIDAY fetch is retried quietly on its own cadence, separate from the
 # app verdict: it must never re-pop the update popup or stamp "last checked".
 HOLIDAY_RETRY_DELAY_MS = 10 * 60 * 1000
@@ -108,6 +114,12 @@ HOLIDAY_RETRY_MAX_ATTEMPTS = 3
 # rewrites the open notice (and raises it) instead of stacking a second window.
 # The update popup outranks these notices and dismisses only this key's notice.
 UPDATE_CHECK_NOTICE_KEY = "update-check"
+
+# Failure notices get the same single-instance treatment: a second failed
+# download (or a second refused apply) re-words the notice already on screen
+# rather than stacking another window.
+DOWNLOAD_FAILED_NOTICE_KEY = "download-failed"
+PORTABLE_APPLY_NOTICE_KEY = "portable-apply"
 
 # Windows broadcasts WM_TIMECHANGE to every top-level window, and the time
 # service can emit a burst of them while re-syncing. Coalescing them makes a
@@ -122,10 +134,22 @@ TIME_CHANGE_COALESCE_MS = 300
 # exact minute-late behavior the alignment exists to remove.
 MINUTE_TICK_BUFFER_MS = 250
 
+# How long a prewarm round waits before asking again while one of the app's own
+# windows holds the keyboard. The prewarm shows the hidden popup to touch its
+# first paint, and a show takes the keyboard, so a round that arrives mid-typing
+# stands down (see SystemTrayIcon._prewarm_calendar) and retries on this beat
+# instead of taking the caret.
+PREWARM_RETRY_MS = 5000
+
 # Windows silently truncates tray tooltips at ~128 characters. Build the tooltip
 # by priority (weekday, date, holidays, then the event text) and trim the
 # lowest-priority content ourselves instead of losing the tail mid-line.
 WINDOWS_TOOLTIP_MAX_CHARS = 127
+
+# A section header only means something with the text under it: the trimmer
+# drops a header together with the section's last content line, because a
+# dangling «رویداد:» reads as if the event had no text at all.
+TOOLTIP_SECTION_HEADERS = ("تعطیلی:", "رویداد:", "رویدادها:")
 
 # The reminder card's inset: its air from the work area's edges at the
 # bottom-right anchor.
@@ -430,8 +454,15 @@ class SystemTrayIcon(QSystemTrayIcon):
                        self.holiday_viewer_window, self.tutorial_window):
             if window and window.isVisible():
                 window.update_styles()
-        if self.reminder_card is not None and self.reminder_card.isVisible():
+        if self.reminder_card is not None:
             self.reminder_card.update_styles()
+        for dialog in QApplication.topLevelWidgets():
+            if isinstance(dialog, (ConfirmDialog, DownloadUpdateDialog)) and dialog.isVisible():
+                dialog.update_styles()
+        # The tray menu and the day menus are built and styled per open, so the
+        # window sweep above never sees one that is still on screen: a flip
+        # with a menu open used to repaint only what the menu paints itself.
+        restyle_open_menus()
 
     def _setup_timers(self):
         self.minute_timer = QTimer(self)
@@ -487,6 +518,9 @@ class SystemTrayIcon(QSystemTrayIcon):
         # previous day: an open window must rebuild its rows even when the
         # cleanup above found nothing to remove.
         self._refresh_event_manager()
+        # The viewer's tags, its past dimming and its nearest holiday are the
+        # same kind of verdict, so an open one re-derives them on the new day.
+        self._refresh_holiday_viewer()
         if self.calendar_widget:
             self.calendar_widget.go_to_today()
         self.update_tray_icon(force=True)
@@ -498,12 +532,15 @@ class SystemTrayIcon(QSystemTrayIcon):
     def schedule_next_midnight_check(self):
         millis_until_midnight = ms_until_midnight(datetime.datetime.now())
         buffer_ms = 500 # Small buffer to ensure we pass midnight even if the timer fires slightly early
-        if hasattr(self, '_midnight_timer') and self._midnight_timer.isActive():
+        # One timer for the session, re-aimed here: stop-then-del left the
+        # QTimer child alive on every reschedule, so a clock change plus a
+        # resume piled up orphaned timers.
+        if not hasattr(self, '_midnight_timer'):
+            self._midnight_timer = QTimer(self)
+            self._midnight_timer.setSingleShot(True)
+            self._midnight_timer.timeout.connect(self._on_midnight_timer_triggered)
+        else:
             self._midnight_timer.stop()
-            del self._midnight_timer
-        self._midnight_timer = QTimer(self)
-        self._midnight_timer.setSingleShot(True)
-        self._midnight_timer.timeout.connect(self._on_midnight_timer_triggered)
         self._midnight_timer.start(millis_until_midnight + buffer_ms)
         logger.debug(f"Next midnight check scheduled in {millis_until_midnight + buffer_ms} ms.")
 
@@ -642,7 +679,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         self.update_checker.download_progress.connect(self._on_download_progress)
         self.update_checker.update_downloaded.connect(self._on_update_downloaded)
         self.update_checker.download_failed.connect(self._on_download_failed)
-        QTimer.singleShot(30000, self._auto_check_updates)
+        self._schedule_auto_check_kickoff()
         # Re-arm the auto check hourly. The method still enforces the enabled
         # flag and the 24h gate itself, and check() refuses to overlap a running
         # round, so the timer only ever re-ASKS the gate.
@@ -654,6 +691,28 @@ class SystemTrayIcon(QSystemTrayIcon):
     def _auto_check_enabled(self) -> bool:
         """The Updates/CheckEnabled preference; default ON when never set."""
         return self.settings.value(APP_CONFIG.UPDATE_CHECK_ENABLED_SETTING_KEY, True, type=bool)
+
+    def _defer(self, attr: str, delay_ms: int, slot) -> QTimer:
+        """Arm one receiver-aware deferral and park it under ``attr``.
+
+        A single-shot CHILD timer slotted to a bound method of this tray: it
+        dies with the tray, and a re-arm replaces the previous attempt instead
+        of stacking a second one. A static ``QTimer.singleShot`` has no owner
+        and fires inside some later event loop.
+        """
+        previous = getattr(self, attr, None)
+        if previous is not None:
+            previous.stop()
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(slot)
+        setattr(self, attr, timer)
+        timer.start(delay_ms)
+        return timer
+
+    def _schedule_auto_check_kickoff(self):
+        self._defer("_auto_check_kickoff_timer", AUTO_CHECK_KICKOFF_MS,
+                    self._auto_check_updates)
 
     def _auto_check_updates(self):
         if not self._auto_check_enabled():
@@ -705,7 +764,8 @@ class SystemTrayIcon(QSystemTrayIcon):
             logger.warning(
                 f"Automatic update check failed; retry "
                 f"{self._auto_check_retries}/{AUTO_CHECK_MAX_RETRIES} in {AUTO_CHECK_RETRY_DELAY_MS // 60000} minutes.")
-            QTimer.singleShot(AUTO_CHECK_RETRY_DELAY_MS, self._auto_check_updates)
+            self._defer("_auto_check_retry_timer", AUTO_CHECK_RETRY_DELAY_MS,
+                        self._auto_check_updates)
 
     def _on_app_update_available(self, version: str, asset_url: str, sha256: str):
         if not self._manual_update_check:
@@ -797,9 +857,12 @@ class SystemTrayIcon(QSystemTrayIcon):
                 None, "بروزرسانی جدید",
                 f"نسخه جدید {APP_CONFIG.APP_NAME} ({version}) موجود است.",
                 detail=detail, glyph=APP_CONFIG.FAS.FA_ARROWS_ROTATE,
+                # The badge takes the accent: this is an offer, not a warning.
+                # «نادیده گرفتن» stays the one red button on the card.
+                danger=False,
                 actions=[("دانلود", "accent"),
                          ("نادیده گرفتن", "danger"),
-                         ("بعداً یادآوری کن", "ghost")])
+                         ("فردا دوباره بپرس", "ghost")])
             pin_dialog_wrappers(dialog)
             self._active_update_popup = dialog
             # The shared present-tail; the reference above is what lets a
@@ -972,11 +1035,14 @@ class SystemTrayIcon(QSystemTrayIcon):
                 Path(APP_CONFIG.APP_DIR), Path(zip_path), target_version,
                 expected_sha256)
         except portable_update.PortableApplyError as e:
-            logger.error(f"Portable update apply refused: {e}")
+            # The log keeps the technical fact (paths, errno text); the user
+            # hears only the Persian sentence the module owns.
+            logger.error(f"Portable update apply refused: {e.technical}")
             ConfirmDialog.notify(
                 None, "بروزرسانی", "بروزرسانی اعمال نشد.",
                 detail=e.user_message, danger=True,
                 glyph=APP_CONFIG.FAS.FA_CIRCLE_EXCLAMATION,
+                key=PORTABLE_APPLY_NOTICE_KEY,
                 screen=self._tray_screen())
             return
         logger.info("Update staged and updater launched; quitting this copy.")
@@ -1002,6 +1068,7 @@ class SystemTrayIcon(QSystemTrayIcon):
             "دانلود بروزرسانی ناموفق بود.",
             detail="می‌توانید فایل بروزرسانی را به‌صورت دستی از صفحه Releases دریافت کنید.",
             danger=True, glyph=APP_CONFIG.FAS.FA_CIRCLE_EXCLAMATION,
+            key=DOWNLOAD_FAILED_NOTICE_KEY,
             screen=self._tray_screen())
 
     def _on_holidays_updated(self):
@@ -1164,7 +1231,8 @@ class SystemTrayIcon(QSystemTrayIcon):
         logger.warning(
             f"Holiday refresh failed; quiet retry "
             f"{self._holiday_retries}/{HOLIDAY_RETRY_MAX_ATTEMPTS} in {delay_min} minutes.")
-        QTimer.singleShot(HOLIDAY_RETRY_DELAY_MS, self._retry_holiday_check)
+        self._defer("_holiday_retry_timer", HOLIDAY_RETRY_DELAY_MS,
+                    self._retry_holiday_check)
 
     def _retry_holiday_check(self):
         """The quiet holidays-only refetch; reports via round_finished(skipped).
@@ -1372,7 +1440,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         self._reminder_rows_snapshot = new_map
         self._evaluate_reminders()
 
-    def _evaluate_reminders(self):
+    def _evaluate_reminders(self, *, silent_ids=()):
         """The one idempotent reminder step: prune the acks, prune the
         snoozes, match the card.
 
@@ -1403,7 +1471,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         # The card sees one row per event: the per-day truth above feeds the
         # stores and the re-checks, the fold below is presentation only.
         new_rows, ping = self._reconcile_reminder_card(
-            collapse_due(due), now, resurfaced)
+            collapse_due(due), now, resurfaced, silent_ids=silent_ids)
         if logger.isEnabledFor(logging.DEBUG):
             self._log_reminder_round(due, pruned, snoozed, resurfaced, now,
                                      today, new_rows, ping)
@@ -1622,8 +1690,9 @@ class SystemTrayIcon(QSystemTrayIcon):
         writes the resurface time AS now: the evaluate's own prune then
         releases the ids and hands them to the card as resurfaced rows, so
         the walk-back is the same user's-own-act presentation a spent
-        snooze gets - no «گذشته» tag - and the row pings again like any
-        resurface. A deleted event's lift is pure cleanup: the entry
+        snooze gets - no «گذشته» tag. The restored row is silent because
+        the user asked for it; other newly due rows still ping. A deleted
+        event's lift is pure cleanup: the entry
         leaves the store and no row walks back."""
         if not ack_ids or self.reminder_card is None:
             return
@@ -1638,7 +1707,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         for value in liftable:
             stored[value] = now
         self._write_snoozes(stored)
-        self._evaluate_reminders()
+        self._evaluate_reminders(silent_ids=liftable)
         # The live case ends the line inside the reconcile (the returning row
         # is the card's content again); this only closes a line whose event
         # the walk-back found gone.
@@ -1723,7 +1792,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         if self.reminder_card is not None and self.reminder_card.isVisible():
             self._position_reminder_card()
 
-    def _reconcile_reminder_card(self, due, now, resurfaced_ids=()) -> None:
+    def _reconcile_reminder_card(self, due, now, resurfaced_ids=(), *, silent_ids=()) -> None:
         """Match the card to ``due``; build it on the first rows it holds.
 
         Positioning re-runs whenever the card appeared or its row list
@@ -1782,7 +1851,7 @@ class SystemTrayIcon(QSystemTrayIcon):
                      for id_text in row.ids}
         new_ids = after_ids - before_ids
         ping = "none"
-        if new_ids:
+        if new_ids - set(silent_ids):
             self._ping_reminder()
             ping = "played"
         return len(new_ids), ping
@@ -1898,6 +1967,16 @@ class SystemTrayIcon(QSystemTrayIcon):
         if self.event_manager_window is not None and self.event_manager_window.isVisible():
             self.event_manager_window.refresh_list()
 
+    def _refresh_holiday_viewer(self):
+        """Re-derive an open holiday viewer's day verdicts at the rollover.
+
+        Only a visible viewer is rebuilt: a closed one re-reads the day when it
+        is next opened, and rebuilding it behind the user's back would only
+        discard the scroll position it is not showing."""
+        viewer = self.holiday_viewer_window
+        if viewer is not None and viewer.isVisible():
+            viewer.refresh_day_verdicts()
+
     def update_tray_icon(self, force: bool = False):
         new_date = jdatetime.date.today()
         last_date = getattr(self, '_last_tray_date', None)
@@ -1976,16 +2055,20 @@ class SystemTrayIcon(QSystemTrayIcon):
 
         Lines are already built highest-priority-first (weekday, date, holiday
         reasons, then the event text), so dropping from the end sacrifices the
-        event before it ever touches the identity lines; if even the identity
-        lines overflow, the last one is ellipsis-trimmed instead - and if even
-        THAT cannot shrink the total (pathological first lines), the joined
-        text is hard-cut rather than looping forever: the fallback branch only
-        ever trims the last line, so overflow coming from the earlier lines
-        alone would otherwise never terminate.
+        event before it ever touches the identity lines; a section header is
+        dropped with the last content line it owned, so no dangling «رویداد:»
+        survives. If even the identity lines overflow, the last one is
+        ellipsis-trimmed instead - and if even THAT cannot shrink the total
+        (pathological first lines), the joined text is hard-cut rather than
+        looping forever: the fallback branch only ever trims the last line, so
+        overflow coming from the earlier lines alone would otherwise never
+        terminate.
         """
         while len("\n".join(lines)) > WINDOWS_TOOLTIP_MAX_CHARS:
             if len(lines) > 3:
                 lines.pop()
+                if len(lines) > 3 and lines[-1] in TOOLTIP_SECTION_HEADERS:
+                    lines.pop()
             else:
                 trimmed = lines[-1][:max(WINDOWS_TOOLTIP_MAX_CHARS - 1, 0)].rstrip() + "…"
                 if trimmed == lines[-1]:
@@ -1998,7 +2081,17 @@ class SystemTrayIcon(QSystemTrayIcon):
     def _setup_context_menu(self):
         # The menu's composition lives beside the menu widgets (tray_menu.py);
         # the state its rows drive stays owned here (the _toggle_* callbacks).
+        # The tray does not own the menu it is handed, so replacing it retires
+        # the previous one explicitly rather than leaving a whole menu tree
+        # alive; a menu still open is deleted only after it closes,
+        # never out from under its own loop.
+        previous = self.contextMenu()
         self.setContextMenu(build_tray_menu(self))
+        if previous is not None:
+            if previous.isVisible():
+                previous.aboutToHide.connect(previous.deleteLater)
+            else:
+                previous.deleteLater()
 
     def _toggle_always_on_top(self, checked: bool):
         self.always_on_top = checked
@@ -2025,7 +2118,7 @@ class SystemTrayIcon(QSystemTrayIcon):
                 if self.calendar_widget.is_covered_by_another_program():
                     # A popup behind another program reads as closed, and the
                     # click that follows is the user looking for it: bring it
-                    # back instead of throwing away what it holds (F1a).
+                    # back instead of throwing away what it holds.
                     self.calendar_widget.bring_to_front()
                     return
                 self.calendar_widget.hide()
@@ -2052,6 +2145,9 @@ class SystemTrayIcon(QSystemTrayIcon):
         click inside that window has the cursor over the icon just the same.
         A dismissal recorded away from the icon leaves the marker False, so
         dismissing the popup elsewhere and then clicking the icon still opens.
+        A tray icon in the hidden-icons overflow is reached through that flyout,
+        whose own press is the dismissal - the marker knows that reach and
+        holds long enough for it (base_window's two marker windows).
         """
         return self.calendar_widget.consume_outside_click_dismissal()
 
@@ -2095,16 +2191,37 @@ class SystemTrayIcon(QSystemTrayIcon):
         # must not be yanked off-screen.
         if self.calendar_widget.isVisible():
             return
-        self.calendar_widget.move(-10000, -10000)
-        self.calendar_widget.show()
-        # A bare processEvents() dispatches USER INPUT too, so a tray click
-        # landing inside this tick saw the (hidden, off-screen) calendar as
-        # visible and only hid it again - the first click after launch was
-        # swallowed. Excluding input events keeps the prewarm to paint/layout
-        # delivery; the click is handled after the calendar is hidden and the
-        # toggle logic sees the real state.
-        QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
-        self.calendar_widget.hide()
+        popup = self.calendar_widget
+        # Prewarming is an OPTIMIZATION: it needs the popup shown to touch its
+        # first paint, and a show takes the keyboard (the popup's showEvent
+        # makes the body the date view's seat). A round that lands while one of
+        # the app's own windows holds the caret - the manager's editor a second
+        # after launch - would take the focus from the user's own typing, and
+        # hiding an activated window leaves the app with no active window at
+        # all. So the round waits instead.
+        owner = QApplication.focusWidget()
+        if owner is not None and owner.window() is not popup:
+            self._prewarm_timer.start(PREWARM_RETRY_MS)
+            return
+        # Idle app, but the show still must not take the foreground from
+        # whatever other program the user is working in.
+        without_activating = Qt.WidgetAttribute.WA_ShowWithoutActivating
+        was_set = popup.testAttribute(without_activating)
+        with popup.suspend_outside_dismissal():
+            popup.setAttribute(without_activating, True)
+            try:
+                popup.move(-10000, -10000)
+                popup.show()
+                # A bare processEvents() dispatches USER INPUT too, so a tray click
+                # landing inside this tick saw the (hidden, off-screen) calendar as
+                # visible and only hid it again - the first click after launch was
+                # swallowed. Excluding input events keeps the prewarm to paint/layout
+                # delivery; the click is handled after the calendar is hidden and the
+                # toggle logic sees the real state.
+                QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+            finally:
+                popup.hide()
+                popup.setAttribute(without_activating, was_set)
 
     def _set_startup_registry(self, enable: bool,
                               wait_s: Optional[float] = None,
@@ -2180,8 +2297,11 @@ class SystemTrayIcon(QSystemTrayIcon):
         # failed write left settings.json saying "enabled" while Windows never
         # started the app.
         if not self._set_startup_registry(checked):
+            # The menu row is still on screen (the click that asked for this
+            # lives in its own loop) and re-reads the unchanged setting after
+            # this returns - rebuilding the menu would retire the very row the
+            # user is looking at, and could only ever show the same tick.
             logger.error("Autostart registry update failed; application setting left unchanged.")
-            self._setup_context_menu()  # rebuild so the checkbox shows the real state
             return
         self.is_open_at_login = checked
         self.settings.setValue(APP_CONFIG.AUTO_START_SETTING_KEY, checked)

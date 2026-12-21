@@ -64,6 +64,66 @@ def test_custom_checkbox_initial_state(qtbot):
     assert box2.isChecked()
 
 
+@pytest.mark.parametrize("kind", [CustomCheckbox, IconCheckboxActionWidget])
+def test_checkbox_glyph_slot_fits_larger_point_font(qtbot, kind):
+    box = kind("گزینه", False)
+    qtbot.addWidget(box)
+    font = QFont(box.icon_label.font())
+    font.setPointSize(30)
+    box.icon_label.setFont(font)
+    box.update_visuals()
+    box.show()
+    for _ in range(2):
+        assert box.icon_label.width() >= box.icon_label.fontMetrics().horizontalAdvance(
+            box.icon_label.text()) + 2
+        QTest.mouseClick(box, Qt.MouseButton.LeftButton)
+
+
+@pytest.mark.parametrize("kind", [CustomCheckbox, IconCheckboxActionWidget])
+def test_checkbox_glyph_slot_fits_its_configured_font(qtbot, kind):
+    box = kind("گزینه", False)
+    qtbot.addWidget(box)
+    box.show()
+    for _ in range(2):
+        assert box.icon_label.width() >= box.icon_label.fontMetrics().horizontalAdvance(
+            box.icon_label.text()) + 2
+        QTest.mouseClick(box, Qt.MouseButton.LeftButton)
+
+
+def test_tray_checkbox_and_caption_are_centered_as_a_group(tray, qtbot):
+    menu = tray.contextMenu()
+    menu.popup(QPoint(100, 100))
+    qtbot.waitUntil(menu.isVisible)
+    qtbot.wait(30)
+    try:
+        checks = [action.defaultWidget() for action in menu.actions()
+                  if hasattr(action, "defaultWidget")
+                  and isinstance(action.defaultWidget(), IconCheckboxActionWidget)]
+        assert len(checks) >= 3
+        for row in checks:
+            icon = row.icon_label.geometry()
+            caption = row.text_label.geometry()
+            group = icon.united(caption)
+            assert abs(group.center().x() - row.rect().center().x()) <= 1
+    finally:
+        menu.close()
+
+
+def test_tray_checkbox_positions_follow_their_centered_captions(tray, qtbot):
+    menu = tray.contextMenu()
+    menu.popup(QPoint(100, 100))
+    qtbot.waitUntil(menu.isVisible)
+    qtbot.wait(30)
+    try:
+        rows = [action.defaultWidget() for action in menu.actions()
+                if hasattr(action, "defaultWidget") and action.defaultWidget() is not None]
+        checks = [row for row in rows if isinstance(row, IconCheckboxActionWidget)]
+        assert len(checks) >= 3
+        assert len({row.icon_label.mapTo(menu, QPoint()).x() for row in checks}) > 1
+    finally:
+        menu.close()
+
+
 def test_custom_checkbox_left_click_toggles_and_emits(qtbot):
     box = CustomCheckbox("toggle me")
     qtbot.addWidget(box)
@@ -140,21 +200,38 @@ def test_custom_checkbox_checked_glyph_is_accent(qtbot):
     assert palette["ACCENT_COLOR"] in box.icon_label.styleSheet()
 
 
-def test_icon_checkbox_action_toggles_and_keeps_menu_open(qtbot):
-    """The release must be swallowed: toggling a tray-menu checkbox may not
-    activate-and-close the containing context menu."""
+def test_icon_checkbox_action_toggles_on_release_and_keeps_menu_open(qtbot):
+    """Press arms, the release over the row toggles, and the release is
+    swallowed: toggling a tray-menu checkbox may not activate-and-close the
+    containing context menu."""
     widget = IconCheckboxActionWidget("menu item", is_checked=False)
     qtbot.addWidget(widget)
     seen = []
     widget.toggled.connect(seen.append)
 
     widget.mousePressEvent(_left_press(widget))
-    assert widget.isChecked()
-    assert seen == [True]
+    assert not widget.isChecked()
+    assert seen == []
 
     release_event = release(widget)
     widget.mouseReleaseEvent(release_event)
     assert release_event.isAccepted()  # swallowed, never propagated to the menu
+    assert widget.isChecked()
+    assert seen == [True]
+
+
+def test_icon_checkbox_action_release_outside_cancels(qtbot):
+    """A press dragged off the row before release must not toggle it."""
+    widget = IconCheckboxActionWidget("menu item", is_checked=False)
+    qtbot.addWidget(widget)
+    seen = []
+    widget.toggled.connect(seen.append)
+
+    widget.mousePressEvent(_left_press(widget))
+    release_event = release(widget, (-5, -5))
+    widget.mouseReleaseEvent(release_event)
+    assert not widget.isChecked()
+    assert seen == []
 
 
 def test_icon_checkbox_action_set_checked_does_not_emit(qtbot):

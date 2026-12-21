@@ -8,6 +8,7 @@ import pytest
 from PySide6.QtCore import QPoint, QRect, QSize, Qt
 from PySide6.QtGui import QCursor
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
 
 import core.app_controller as controller_module
 import core.event_service as event_service_module
@@ -168,24 +169,20 @@ def test_successful_conclusion_stamps_last_check(tray):
     assert tray._auto_check_retries == 0
 
 
-def test_failed_auto_check_schedules_retry(tray, monkeypatch):
-    scheduled = []
-    monkeypatch.setattr(controller_module.QTimer, "singleShot",
-                        lambda ms, cb: scheduled.append((ms, cb)))
+def test_failed_auto_check_schedules_retry(tray):
     tray._manual_update_check = False
     tray._auto_check_retries = 0
     tray._on_round_finished(controller_module.APP_STATE_FAILED,
                             controller_module.HOLIDAYS_STATE_CURRENT)
     tray._on_check_concluded(True)
     assert tray._auto_check_retries == 1
-    assert scheduled and scheduled[0][0] == AUTO_CHECK_RETRY_DELAY_MS
-    assert scheduled[0][1] == tray._auto_check_updates
+    retry = tray._auto_check_retry_timer
+    assert retry.parent() is tray
+    assert retry.isSingleShot() and retry.isActive()
+    assert retry.interval() == AUTO_CHECK_RETRY_DELAY_MS
 
 
 def test_failed_manual_check_does_not_retry(tray, monkeypatch):
-    scheduled = []
-    monkeypatch.setattr(controller_module.QTimer, "singleShot",
-                        lambda ms, cb: scheduled.append((ms, cb)))
     monkeypatch.setattr(controller_module.ConfirmDialog, "notify",
                         staticmethod(lambda *a, **k: None))  # modal guard
     tray._manual_update_check = True
@@ -193,18 +190,15 @@ def test_failed_manual_check_does_not_retry(tray, monkeypatch):
                             controller_module.HOLIDAYS_STATE_CURRENT)
     tray._on_check_concluded(True)  # reads the snapshot, not the live flag
     assert tray._auto_check_retries == 0
-    assert scheduled == []
+    assert getattr(tray, "_auto_check_retry_timer", None) is None
 
 
-def test_retries_stop_at_the_cap(tray, monkeypatch):
-    scheduled = []
-    monkeypatch.setattr(controller_module.QTimer, "singleShot",
-                        lambda ms, cb: scheduled.append((ms, cb)))
+def test_retries_stop_at_the_cap(tray):
     tray._manual_update_check = False
     tray._auto_check_retries = AUTO_CHECK_MAX_RETRIES
     tray._on_check_concluded(True)
     assert tray._auto_check_retries == AUTO_CHECK_MAX_RETRIES  # no increment
-    assert scheduled == []
+    assert getattr(tray, "_auto_check_retry_timer", None) is None
 
 
 # --- update notification flow --------------------------------------------------------
@@ -759,7 +753,8 @@ def test_update_downloaded_portable_decline_never_stages(tray, monkeypatch):
 def test_update_downloaded_portable_failure_notifies_and_stays(
         tray, monkeypatch):
     """A refused staging never kills the app: the themed notice carries the
-    reason and quit is never reached."""
+    reason and quit is never reached. The user hears the module's Persian
+    sentence; the technical fact (paths, errno text) stays in the log."""
     monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
     monkeypatch.setattr(APP_CONFIG, "APP_DIR", r"D:\ShamsiTrayPortable")
     monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
@@ -792,6 +787,7 @@ def test_update_downloaded_portable_failure_notifies_and_stays(
     assert detail == user_message
     assert "locked file" not in detail
     assert kwargs.get("danger") is True
+    assert kwargs.get("key") == controller_module.PORTABLE_APPLY_NOTICE_KEY
     assert quits == []
 
 
@@ -1006,72 +1002,72 @@ def test_manual_check_flag_not_set_when_check_is_noop(tray, monkeypatch):
 # --- quiet holiday retry and round bookkeeping --------------------------------------
 
 
-def _capture_single_shots(monkeypatch):
-    """Record (ms, callback) instead of arming real timers; the rounds under
-    test schedule their retries through QTimer.singleShot."""
-    scheduled = []
-    monkeypatch.setattr(controller_module.QTimer, "singleShot",
-                        lambda ms, cb: scheduled.append((ms, cb)))
-    return scheduled
+def _armed_deferrals(tray):
+    """The tray's own deferral timers that are counting down right now.
+
+    The retries ride ``_defer`` (a single-shot CHILD timer parked on the
+    tray), so a round that schedules nothing leaves this empty - a static
+    ``QTimer.singleShot`` would leave nothing to look at at all."""
+    names = ("_auto_check_retry_timer", "_holiday_retry_timer")
+    timers = {name: getattr(tray, name, None) for name in names}
+    return {name: timer for name, timer in timers.items()
+            if timer is not None and timer.isActive()}
 
 
-def test_round_finished_holiday_failure_schedules_quiet_retry(tray, monkeypatch):
+def test_round_finished_holiday_failure_schedules_quiet_retry(tray):
     """A failed holiday fetch arms its own quiet retry (holidays only - it
     never re-runs the app check, re-pops the popup or stamps)."""
-    scheduled = _capture_single_shots(monkeypatch)
     tray._manual_update_check = False
     tray._holiday_retries = 0
     tray._on_round_finished(controller_module.APP_STATE_CURRENT,
                             controller_module.HOLIDAYS_STATE_FAILED)
     assert tray._holiday_retries == 1
-    assert scheduled and scheduled[0][0] == HOLIDAY_RETRY_DELAY_MS
-    assert scheduled[0][1] == tray._retry_holiday_check
+    quiet = tray._holiday_retry_timer
+    assert quiet.parent() is tray
+    assert quiet.isSingleShot() and quiet.isActive()
+    assert quiet.interval() == HOLIDAY_RETRY_DELAY_MS
 
 
-def test_holiday_retry_cap_is_respected(tray, monkeypatch):
-    scheduled = _capture_single_shots(monkeypatch)
+def test_holiday_retry_cap_is_respected(tray):
     tray._manual_update_check = False
     tray._holiday_retries = HOLIDAY_RETRY_MAX_ATTEMPTS
     tray._on_round_finished(controller_module.APP_STATE_FAILED,
                             controller_module.HOLIDAYS_STATE_FAILED)
     assert tray._holiday_retries == HOLIDAY_RETRY_MAX_ATTEMPTS
-    assert scheduled == []
+    assert _armed_deferrals(tray) == {}
 
 
 def test_holiday_retry_not_armed_after_manual_round(tray, monkeypatch):
     """The user already saw the «ناموفق بود» message and can press again; no
     quiet retry runs behind their back."""
-    scheduled = _capture_single_shots(monkeypatch)
     notified = _notify_recorder(monkeypatch)
     tray._manual_update_check = True
     tray._holiday_retries = 0
     tray._on_round_finished(controller_module.APP_STATE_CURRENT,
                             controller_module.HOLIDAYS_STATE_FAILED)
     assert tray._holiday_retries == 0
-    assert scheduled == []
+    assert _armed_deferrals(tray) == {}
     assert len(notified) == 1  # the failure was reported as usual
 
 
-def test_holiday_retry_success_resets_counter(tray, monkeypatch):
-    _capture_single_shots(monkeypatch)
+def test_holiday_retry_success_resets_counter(tray):
     tray._holiday_retries = 2
     tray._on_round_finished(controller_module.APP_STATE_SKIPPED,
                             controller_module.HOLIDAYS_STATE_UPDATED)
     assert tray._holiday_retries == 0
 
 
-def test_holiday_retry_suppressed_when_auto_check_disabled(tray, monkeypatch):
+def test_holiday_retry_suppressed_when_auto_check_disabled(tray):
     """The quiet retry is background network traffic - a user who switched
     «بررسی خودکار بروزرسانی» off must not get up to three retries per session
     behind their back."""
-    scheduled = _capture_single_shots(monkeypatch)
     tray.settings.setValue(APP_CONFIG.UPDATE_CHECK_ENABLED_SETTING_KEY, False)
     tray._manual_update_check = False
     tray._holiday_retries = 0
     tray._on_round_finished(controller_module.APP_STATE_SKIPPED,
                             controller_module.HOLIDAYS_STATE_FAILED)
     assert tray._holiday_retries == 0
-    assert scheduled == []
+    assert _armed_deferrals(tray) == {}
 
 
 def test_retry_holiday_check_dropped_when_auto_check_disabled(tray, monkeypatch):
@@ -1098,18 +1094,18 @@ def test_skipped_round_without_queued_manual_starts_nothing(tray):
     assert check_calls == []
 
 
-def test_unavailable_round_never_stamps_last_check(tray, monkeypatch):
+def test_unavailable_round_never_stamps_last_check(tray):
     """An UNAVAILABLE round concludes as failed for bookkeeping: no clean
     «last checked» stamp, so the release is re-checked instead of waiting out
     the 24h gate."""
-    scheduled = _capture_single_shots(monkeypatch)
     tray._auto_check_retries = 0
     _drive_round(tray, controller_module.APP_STATE_UNAVAILABLE,
                  controller_module.HOLIDAYS_STATE_CURRENT, manual=False)
     stamped = tray.settings.value(APP_CONFIG.LAST_UPDATE_CHECK_SETTING_KEY, 0, type=int)
     assert stamped == 0
     assert tray._auto_check_retries == 1  # bounded retry, like a failed round
-    assert scheduled and scheduled[0][0] == AUTO_CHECK_RETRY_DELAY_MS
+    assert tray._auto_check_retry_timer.isActive()
+    assert tray._auto_check_retry_timer.interval() == AUTO_CHECK_RETRY_DELAY_MS
 
 
 # --- tray icon rendering --------------------------------------------------------------
@@ -1339,12 +1335,12 @@ def test_tray_tooltip_plain_day_has_no_sections(tray, monkeypatch):
 
 def test_midnight_timer_scheduled_and_rescheduled(tray):
     tray.schedule_next_midnight_check()
-    assert tray._midnight_timer.isActive()
-    assert tray._midnight_timer.isSingleShot()
-    first = tray._midnight_timer
+    timer = tray._midnight_timer
+    assert timer.isActive()
+    assert timer.isSingleShot()
     tray.schedule_next_midnight_check()
-    assert tray._midnight_timer is not first
-    assert not first.isActive()  # the old timer was replaced
+    assert tray._midnight_timer is timer  # re-aimed, never replaced
+    assert timer.isActive()
 
 
 def test_midnight_trigger_refreshes_everything(tray):
@@ -2450,6 +2446,23 @@ def test_toggle_always_on_top_applies_and_persists(tray):
     assert tray.settings.value(APP_CONFIG.ALWAYS_ON_TOP_SETTING_KEY, None, type=bool) is True
 
 
+def test_a_hidden_popup_re_pins_its_own_window_record(tray):
+    """The band is recorded on the widget, not only on the native window.
+
+    A hidden popup can still own the handle its last show created, and that
+    handle keeps the bit its last show had - so reading it back let an
+    unpin-then-pin cycle end with the widget's own record unpinned, the stale
+    state the next show and every later reader would have acted on.
+    """
+    calendar = tray.calendar_widget
+    calendar.winId()  # the handle exists while the popup stays hidden
+    tray._toggle_always_on_top(False)
+    tray._toggle_always_on_top(True)
+
+    assert not calendar.isVisible()
+    assert calendar.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+
+
 def test_saved_unpinned_preference_applies_on_boot(user_data, qtbot, fake_startup_registry):
     from utils.json_settings import JsonSettings
 
@@ -2630,6 +2643,69 @@ def test_tray_click_still_closes_an_uncovered_popup(tray, monkeypatch):
     assert not cal.isVisible()
 
 
+def test_a_calendar_opened_from_the_hidden_icons_flyout_still_closes(
+        tray, monkeypatch):
+    """The reported bug: with the tray icon in the overflow, reaching for it
+    meant opening the hidden-icons flyout first, and that press dismissed the
+    unpinned popup while the cursor sat on the flyout's chevron. The icon's own
+    click then read as "open", so the calendar could never be closed."""
+    import ui.windows.base_window as base_window_module
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QSystemTrayIcon
+
+    cal = tray.calendar_widget
+    cal.set_always_on_top(False)   # hidden: only the band is recorded
+    cal.show()
+    # The cursor is on the flyout's chevron, nowhere near the hidden icon...
+    monkeypatch.setattr(tray, "geometry",
+                        lambda: QRect(QCursor.pos() + QPoint(400, 400), QSize(8, 8)))
+    # ...and the flyout is what the press handed the foreground to.
+    monkeypatch.setattr(base_window_module, "win32_foreground_is_tray_flyout",
+                        lambda: True)
+    shown = []
+    monkeypatch.setattr(tray, "show_calendar", lambda: shown.append(1))
+
+    class _NoActiveWindow:
+        @staticmethod
+        def activeWindow():
+            return None
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(base_window_module, "QApplication", _NoActiveWindow)
+        scoped.setattr(cal, "isActiveWindow", lambda: False)
+        cal.changeEvent(QEvent(QEvent.Type.ActivationChange))
+
+    assert not cal.isVisible()
+
+    tray.on_tray_icon_activated(QSystemTrayIcon.ActivationReason.Trigger)
+
+    assert shown == []   # the icon's click completes the toggle, no reopen
+
+
+def test_the_hidden_icons_flyout_above_the_popup_is_not_a_cover(tray, monkeypatch):
+    """A pinned popup never loses activation, so the flyout simply sits above it.
+    That is not another program covering the calendar: the tray click closes it
+    instead of raising the popup over the flyout the user is standing in."""
+    import utils.ui_helpers as ui_helpers_module
+    from PySide6.QtWidgets import QSystemTrayIcon
+    from utils.ui_helpers import CoverVerdict
+
+    cal = tray.calendar_widget
+    cal.show()
+    monkeypatch.setattr(
+        ui_helpers_module, "win32_cover_verdict",
+        lambda hwnd: CoverVerdict(
+            foreign_cover=True,
+            shell_popups=("TopLevelWindowForOverflowXamlIsland",)))
+    raised = []
+    monkeypatch.setattr(cal, "bring_to_front", lambda: raised.append(1))
+
+    tray.on_tray_icon_activated(QSystemTrayIcon.ActivationReason.Trigger)
+
+    assert raised == []
+    assert not cal.isVisible()
+
+
 def test_tray_click_completes_a_just_dismissed_popup(tray, monkeypatch):
     """Unpinned: the press half of a tray click already dismissed the popup, so
     the release must finish the toggle instead of reopening it."""
@@ -2705,6 +2781,52 @@ def test_prewarm_runs_when_calendar_is_hidden(tray, qtbot):
     assert not tray.calendar_widget.isVisible()
     tray._prewarm_calendar()
     assert not tray.calendar_widget.isVisible()  # parked off-screen again
+
+
+def test_prewarm_does_not_swallow_the_next_tray_click(tray, monkeypatch):
+    """The off-screen warm-up show is not a user dismissal: its activation
+    change must not arm the tray-click marker and consume the first click."""
+    from PySide6.QtWidgets import QSystemTrayIcon
+
+    tray._prewarm_calendar()
+    shown = []
+    monkeypatch.setattr(tray, "show_calendar", lambda: shown.append(1))
+
+    tray.on_tray_icon_activated(QSystemTrayIcon.ActivationReason.Trigger)
+
+    assert shown == [1]
+
+
+def test_prewarm_waits_while_one_of_our_windows_holds_the_keyboard(tray, qtbot):
+    """The prewarm shows the hidden popup so its first open is cheap, and that
+    show takes the keyboard (the popup's showEvent seats the date view). A
+    round that arrives while the user is typing in one of the app's own
+    windows - the manager's editor a second after launch - must not take the
+    caret; hiding an activated window would even leave the app with no active
+    window at all."""
+    tray._open_event_manager()
+    manager = tray.event_manager_window
+    manager.activateWindow()
+    qtbot.wait(20)
+    if (QApplication.platformName() == "offscreen"
+            and QApplication.activeWindow() is not manager):
+        QApplication.setActiveWindow(manager)
+    qtbot.wait(20)
+    QTest.mouseClick(manager.add_button, Qt.MouseButton.LeftButton)
+    qtbot.wait(20)
+    editor = manager.event_input_widget
+    QTest.mouseClick(editor.text_edit, Qt.MouseButton.LeftButton)
+    QTest.keyClicks(editor.text_edit, "milk")
+    qtbot.wait(10)
+    assert editor.text_edit.hasFocus()
+
+    tray._prewarm_timer.stop()
+    tray._prewarm_calendar()
+    qtbot.wait(20)
+
+    assert not tray.calendar_widget.isVisible(), "nothing was shown over the user"
+    assert QApplication.focusWidget() is editor.text_edit
+    assert tray._prewarm_timer.isActive(), "the round asks again once it is idle"
 
 
 def test_update_tray_icon_tracks_last_tray_date_and_cleans_expiry(tray):

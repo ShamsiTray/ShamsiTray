@@ -1,11 +1,12 @@
 """The muted grey clears its floor on the ground it actually prints on.
 
 Every pack ships ONE quiet grey, tuned for some other ground. The surfaces
-that read it as ink - a spent reminder chip, a day counter, an expired date,
+that read it as ink - a day counter, an expired date,
 a section heading, a card row's date - print it on fills the pack never
 judged it against, and the measured ratio fell as low as 1.63:1. The floor
 is applied where the ink is CHOSEN (``muted_ink``), and measured here off the
-painted pixels wherever a widget owns the ink alone.
+painted pixels wherever a widget owns the ink alone. Spent reminder chips
+deliberately fade below that floor after choosing their source ink.
 """
 import datetime
 
@@ -22,7 +23,7 @@ from core import reminder_engine as engine
 from ui.widgets.reminder_card import ReminderCard, ReminderRow
 from ui.widgets.reminder_controls import (LeadChipPicker, ReminderPanel,
                                           reminder_span_color)
-from ui.windows.event_manager_window import EventRow
+from ui.windows.event_manager_window import SPENT_REMINDER_OPACITY, EventRow
 from utils.event_io import REMINDER_FIELD
 from utils.ui_helpers import (MUTED_MIN_CONTRAST, contrast_ratio, mix_colors,
                               muted_ink)
@@ -118,10 +119,8 @@ def test_the_manager_day_counter_reads_on_its_row(key):
 
 
 @pytest.mark.parametrize("key", ["dark", "nord", "catppuccin_latte"])
-def test_a_spent_reminder_chip_reads_on_its_own_washes(key):
-    """An expired chip greys its whole self against a grey wash and an acked
-    occurrence greys its ink against the lifted fill: both inks clear their
-    floors on the fill the chip actually paints."""
+def test_a_spent_reminder_chip_paints_the_chosen_fade(key):
+    """Spent chips fade as a whole; their final contrast is intentionally lower."""
     palette = _use_theme(key)
     expired = EventRow("1404-01-05", {"text": "Doctor", "recurrence": "none",
                                       REMINDER_FIELD: dict(REMINDER)}, True)
@@ -136,13 +135,16 @@ def test_a_spent_reminder_chip_reads_on_its_own_washes(key):
                                   palette["GREY_COLOR"], 0.12)
         acked_lift = mix_colors(palette["INPUT_BG_COLOR"],
                                 palette["TEXT_COLOR"], 0.07)
-        for row, fill in ((expired, expired_wash), (acked, acked_lift)):
-            # The clock (12px bold) and the lead (12px regular) are the
-            # chip's readable ink: the normal-text 4.5:1 floor applies.
-            assert _ink_contrast(row.clock_label, fill) >= MUTED_MIN_CONTRAST
-            assert _ink_contrast(row.lead_label, fill) >= MUTED_MIN_CONTRAST
-            # The bell is a glyph, not text: the large-text 3:1 floor.
-            assert _ink_contrast(row.bell_label, fill) >= 3.0
+        row_fill = palette["INPUT_BG_COLOR"]
+        for row, source_fill in ((expired, expired_wash), (acked, acked_lift)):
+            fill = mix_colors(row_fill, source_fill, SPENT_REMINDER_OPACITY)
+            for label, minimum in ((row.clock_label, 4.5),
+                                   (row.lead_label, 4.5),
+                                   (row.bell_label, 3.0)):
+                source = muted_ink(palette, source_fill, minimum=minimum)
+                ink = mix_colors(row_fill, source, SPENT_REMINDER_OPACITY)
+                expected = contrast_ratio(QColor(ink), QColor(fill))
+                assert _ink_contrast(label, fill) == pytest.approx(expected, abs=0.3)
     finally:
         for row in (expired, acked):
             row.close()

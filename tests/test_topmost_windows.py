@@ -315,3 +315,42 @@ def test_the_raised_card_sits_above_a_topmost_and_a_full_size_window(qtbot):
     assert ui_helpers.win32_has_topmost_style(_hwnd(card)) is True
     assert card_index < order.index(_hwnd(peer))
     assert card_index < order.index(_hwnd(browser))
+
+
+def test_the_real_verdict_treats_an_ordinary_cover_as_no_shell_popup(
+        qtbot, foreign_window):
+    """G7's real half: another program's ordinary window is still a cover - the
+    verdict excludes only the shell's own surfaces - so the keep-alive still
+    beats it. The flyout classes themselves cannot be opened headless;
+    ``test_round15_g7_shell_popups`` pins them over a fake window list."""
+    card = _card(qtbot)
+    _cover_with(foreign_window, card)
+    QTest.qWait(120)
+    verdict = ui_helpers.win32_cover_verdict(_hwnd(card))
+    assert verdict.foreign_cover is True
+    assert ui_helpers.win32_covered_by_foreign(_hwnd(card)) is True
+    assert verdict.shell_popups == ()
+
+
+def test_the_shell_process_and_its_classes_resolve_on_a_real_desktop():
+    """The flyout catch-all keys on the process that owns the taskbar, so it
+    must resolve on a real desktop - and the taskbar's own class is a shell
+    popup under it, while a File Explorer window of that same process is an
+    ordinary app window, not a flyout."""
+    shell_pid = ui_helpers._shell_process_id()
+    assert isinstance(shell_pid, int) and shell_pid > 0
+    taskbar = ui_helpers.AboveWindow(
+        hwnd=0, class_name="Shell_TrayWnd", pid=shell_pid, rect=(0, 0, 10, 10),
+        visible=True, cloaked=False, foreground=False, topmost=True,
+        tool_window=True, has_owner=False, app_window=False)
+    assert ui_helpers._is_shell_popup(taskbar, shell_pid) is True
+    explorer = ui_helpers.AboveWindow(
+        hwnd=0, class_name="CabinetWClass", pid=shell_pid,
+        rect=(0, 0, 10, 10), visible=True, cloaked=False, foreground=True,
+        topmost=False, tool_window=False, has_owner=False, app_window=True)
+    assert ui_helpers._is_shell_popup(explorer, shell_pid) is False
+    overflow = ui_helpers.AboveWindow(
+        hwnd=0, class_name="TopLevelWindowForOverflowXamlIsland", pid=shell_pid,
+        rect=(0, 0, 10, 10), visible=True, cloaked=False, foreground=False,
+        topmost=True, tool_window=True, has_owner=False, app_window=False)
+    assert ui_helpers._is_shell_popup(overflow, shell_pid) is True

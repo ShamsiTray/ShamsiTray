@@ -147,6 +147,32 @@ def test_main_happy_path_wires_everything(stubbed):
     # wrong; first run SHOWS it. Checked in the dedicated test below.
 
 
+def test_main_installs_the_stylesheet_guard_before_the_tray(stubbed, monkeypatch):
+    """The guard precedes every widget the boot builds.
+
+    The tray is the first surface with widgets, so the patch must be in place
+    by the time it is constructed - a later install would leave the tray's own
+    sheets unguarded.
+    """
+    calls = []
+    monkeypatch.setattr(main_module, "install_stylesheet_guard",
+                        lambda: calls.append("install"))
+    seen = {}
+    real_init = FakeTray.__init__
+
+    def recording_init(self, *args, **kwargs):
+        seen["at_tray_boot"] = list(calls)
+        real_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(FakeTray, "__init__", recording_init)
+
+    with pytest.raises(SystemExit) as exit_info:
+        main_module.main()
+    assert exit_info.value.code == 0
+    assert calls == ["install"]
+    assert seen["at_tray_boot"] == ["install"]
+
+
 def test_main_first_run_shows_tutorial(stubbed):
     with pytest.raises(SystemExit):
         main_module.main()

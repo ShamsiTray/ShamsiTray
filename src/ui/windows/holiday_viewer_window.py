@@ -23,20 +23,21 @@ from typing import Dict, List, Optional, Tuple
 import jdatetime
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import (QComboBox, QFrame, QGraphicsOpacityEffect,
-                             QHBoxLayout, QLabel, QPushButton, QVBoxLayout,
+from PySide6.QtWidgets import (QFrame, QGraphicsOpacityEffect,
+                             QHBoxLayout, QLabel, QVBoxLayout,
                              QWidget)
 
 from config import APP_CONFIG
+from ui.widgets.tooltip import FocusTooltipButton
 from ui.widgets.window_chrome import WindowTitleBar, apply_windows_styles
 from utils.date_utils import (describe_date_distance, persian_month_name,
                               persian_weekday_name, to_persian_digits)
 from utils.logger import setup_logging
-from utils.ui_helpers import (ReservedRailScrollArea, SCROLL_BOTTOM_PAD_PX,
+from utils.ui_helpers import (ReservedRailScrollArea, SCROLL_BOTTOM_PAD_PX, WorkAreaCombo,
                               center_combo_items, combo_stylesheet,
-                              fit_combo_width, legible_on, on_accent_text_color,
+                              fit_combo_width, keyboard_focus_ring_css, legible_on, on_accent_text_color,
                               rgba_string, scrollbar_stylesheet,
-                              set_popup_pixel_scroll)
+                              set_popup_pixel_scroll, window_height_for_screen)
 from .base_window import BaseFramelessWindow
 
 logger = setup_logging(__name__)
@@ -56,7 +57,14 @@ MONTH_GAP_ABOVE_LINE_PX = 8
 
 
 def split_lunar_date(text: str) -> Tuple[str, str]:
-    """Split «تاسوعای حسینی [ ۹ محرم ]» into ("تاسوعای حسینی", "۹ محرم")."""
+    """Split «تاسوعای حسینی [ ۹ محرم ]» into ("تاسوعای حسینی", "۹ محرم").
+
+    Every digit system is normalized to Persian here, at the one seam every
+    row's title goes through: the bundled store is normalized too, but a
+    downloaded or older copy can still carry Arabic-Indic or ASCII numerals,
+    and the viewer's one convention is Persian.
+    """
+    text = to_persian_digits(text)
     subs = [m.strip() for m in _LUNAR_RE.findall(text)]
     return _LUNAR_RE.sub("", text).strip(), " · ".join(subs)
 
@@ -109,12 +117,15 @@ class HolidayRowWidget(QFrame):
     """One holiday: day badge (number + full weekday), title line(s) — each
     with its lunar date inline and muted — and optional tag."""
 
-    def __init__(self, day: int, weekday: Optional[int], title: str,
+    def __init__(self, day: int, weekday: Optional[int], parts: List[Tuple[str, str]],
                  tag: str = "", is_past: bool = False, is_next: bool = False):
         super().__init__()
         self.setObjectName("HolidayRow")
         self.setProperty("next", is_next)
         self.is_past = is_past
+        # The lunar date's muted ink is baked into the title's HTML; the raw
+        # parts are kept so a theme change can re-bake it.
+        self._title_parts = [(title, lunar) for title, lunar in parts]
         lay = QHBoxLayout(self)
         lay.setContentsMargins(6, 5, 6, 5)
         lay.setSpacing(10)
@@ -138,10 +149,10 @@ class HolidayRowWidget(QFrame):
 
         text_col = QVBoxLayout()
         text_col.setSpacing(0)
-        self.title_label = QLabel(title)
+        self.title_label = QLabel(self._title_html())
         self.title_label.setObjectName("RowTitle")
         self.title_label.setWordWrap(True)
-        # The title arrives as muted spans joined with <br> (see _fill_year);
+        # The title arrives as muted spans joined with <br> (see _title_html);
         # the payload can start with plain text, so the format is set
         # explicitly instead of left to auto-detection.
         self.title_label.setTextFormat(Qt.TextFormat.RichText)
@@ -159,6 +170,24 @@ class HolidayRowWidget(QFrame):
             effect.setOpacity(0.45)
             self.setGraphicsEffect(effect)
 
+    def _title_html(self) -> str:
+        """One line per holiday, its lunar date (if any) trailing the title
+        muted and 11px, so single- and multi-holiday days share one
+        presentation. The tone shift plus a hairline gap
+        (_LUNAR_GAP_FONT_PX) separates it from the title — no separator
+        glyph. The muted ink comes from the live palette, which is what makes
+        this re-runnable after a theme change."""
+        muted = APP_CONFIG.get_current_palette()["GREY_COLOR"]
+        return "<br>".join(
+            escape(title) + (f' <span style="font-size:{_LUNAR_GAP_FONT_PX}px;">&nbsp;</span>'
+                             f'<span style="color:{muted}; font-size:11px;">'
+                             f'{escape(lunar)}</span>' if lunar else "")
+            for title, lunar in self._title_parts)
+
+    def apply_theme(self) -> None:
+        """Re-bake the title's baked ink from the live palette."""
+        self.title_label.setText(self._title_html())
+
 
 class HolidayViewerWindow(BaseFramelessWindow):
     """Read-only list of official holidays grouped by Persian month."""
@@ -170,12 +199,20 @@ class HolidayViewerWindow(BaseFramelessWindow):
         super().__init__()
         self.holidays_cache = holidays_cache
         self.setWindowTitle("مشاهده تعطیلات")
-        self.setFixedSize(self.WIDTH, self.HEIGHT)
+        self.setFixedSize(self.WIDTH, window_height_for_screen(self, self.HEIGHT))
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
 
         self._setup_ui()
         self.update_styles()
         apply_windows_styles(self)
+        self.set_keyboard_entry_seat(self.prev_year_btn)
+        self.chain_tab_order(self.prev_year_btn, self.year_combo, self.next_year_btn,
+                             self.scroll_area, self.title_bar.minimize_button,
+                             self.title_bar.exit_button)
+        for sequence in ("Ctrl+Right", "PgUp"):
+            self.add_keyboard_shortcut(sequence, self._go_to_prev_year)
+        for sequence in ("Ctrl+Left", "PgDown"):
+            self.add_keyboard_shortcut(sequence, self._go_to_next_year)
 
     def set_holidays(self, holidays_cache: Dict[int, Dict[Tuple[int, int], List[str]]]):
         """Swap the holiday cache and rebuild the visible year.
@@ -191,6 +228,16 @@ class HolidayViewerWindow(BaseFramelessWindow):
             index = self.year_combo.findData(previous_year)
             if index >= 0:
                 self.year_combo.setCurrentIndex(index)
+        self._fill_year()
+
+    def refresh_day_verdicts(self) -> None:
+        """Re-derive every day-dependent verdict of the browsed year.
+
+        The rows are judged against ``today``: the «امروز/فردا» tags, the past
+        dimming and which holiday is nearest. A viewer left open across midnight
+        kept yesterday's answers, so the controller re-fills it at the rollover -
+        the same rebuild a year switch runs, against the new day.
+        """
         self._fill_year()
 
     def _setup_ui(self):
@@ -212,13 +259,18 @@ class HolidayViewerWindow(BaseFramelessWindow):
         # The caption bar IS the header row: its far edge carries the stepper,
         # and the content keeps no headline of its own (the window is titled
         # by the taskbar/Alt-Tab native title and the tray menu row).
-        self.prev_year_btn = QPushButton("❯")
+        self.prev_year_btn = FocusTooltipButton("❯")
+        self.prev_year_btn.setAccessibleName("سال قبل")
+        self.prev_year_btn.setToolTip("سال قبل")
         self.prev_year_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.prev_year_btn.clicked.connect(self._go_to_prev_year)
-        self.next_year_btn = QPushButton("❮")
+        self.next_year_btn = FocusTooltipButton("❮")
+        self.next_year_btn.setAccessibleName("سال بعد")
+        self.next_year_btn.setToolTip("سال بعد")
         self.next_year_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.next_year_btn.clicked.connect(self._go_to_next_year)
-        self.year_combo = QComboBox()
+        self.year_combo = WorkAreaCombo()
+        self.year_combo.setAccessibleName("سال")
         self.year_combo.currentIndexChanged.connect(self._fill_year)
         self.title_bar.addWidget(self.prev_year_btn)
         self.title_bar.addWidget(self.year_combo)
@@ -391,17 +443,9 @@ class HolidayViewerWindow(BaseFramelessWindow):
             for (month_no, day), descriptions in month_days:
                 date = dates[(month_no, day)]
                 parts = [split_lunar_date(d) for d in descriptions]
-                # Every row reads the same way: one line per holiday, its
-                # lunar date (if any) trailing the title muted and 11px, so
-                # single- and multi-holiday days share one presentation. The
-                # tone shift plus a hairline gap (_LUNAR_GAP_FONT_PX) separates
-                # it from the title — no separator glyph.
-                muted = APP_CONFIG.get_current_palette()["GREY_COLOR"]
-                title = "<br>".join(
-                    escape(t) + (f' <span style="font-size:{_LUNAR_GAP_FONT_PX}px;">&nbsp;</span>'
-                                 f'<span style="color:{muted}; font-size:11px;">'
-                                 f'{escape(x)}</span>' if x else "")
-                    for t, x in parts) or "<br>".join(escape(d) for d in descriptions)
+                # Every row reads the same way: one line per holiday with its
+                # lunar date; the row bakes that line itself so a theme change
+                # can re-bake it (see HolidayRowWidget._title_html).
                 is_next = (month_no, day) == next_md
                 # Every upcoming holiday of the current year carries its
                 # countdown; the nearest one's tag is filled (see the QSS),
@@ -411,7 +455,7 @@ class HolidayViewerWindow(BaseFramelessWindow):
                 if date is not None and date >= today and (is_current or is_next):
                     tag = format_countdown(date, today)
                 row = HolidayRowWidget(
-                    day, date.weekday() if date is not None else None, title, tag,
+                    day, date.weekday() if date is not None else None, parts, tag,
                     is_past=is_current and date is not None and date < today,
                     is_next=is_next)
                 if is_next:
@@ -498,6 +542,10 @@ class HolidayViewerWindow(BaseFramelessWindow):
             QLabel#MonthName {{ color: {accent}; font-size: 15px; font-weight: bold; }}
             QLabel#MonthCount {{ background: {rgba_string(accent, 0.16, channel_max=1)}; color: {accent}; border-radius: 9px; padding: 0 9px; font-size: 11px; font-weight: bold; }}
         """)
+        # The rows bake the lunar date's muted ink into their own rich text,
+        # which QSS cannot reach, so a palette flip re-bakes every built row.
+        for row in self.list_container.findChildren(HolidayRowWidget):
+            row.apply_theme()
 
     def update_styles(self):
         palette = APP_CONFIG.get_current_palette()
@@ -524,7 +572,8 @@ class HolidayViewerWindow(BaseFramelessWindow):
             f"QPushButton {{ background-color: {palette['INPUT_BG_COLOR']}; color: {palette['TEXT_COLOR']}; border: 1px solid {palette['CALENDAR_BORDER_COLOR']}; border-radius: 8px; font-family: '{APP_CONFIG.FONT_FAMILY}'; font-size: 14px; font-weight: bold; }}"
             f"QPushButton:hover {{ border-color: {palette['ACCENT_COLOR']}; color: {palette['ACCENT_COLOR']}; }}"
             f"QPushButton:pressed {{ background-color: {palette['HOVER_BG']}; }}"
-            f"QPushButton:disabled {{ background-color: transparent; color: {palette['GREY_COLOR']}; border-color: {palette['CALENDAR_BORDER_COLOR']}; }}")
+            f"QPushButton:disabled {{ background-color: transparent; color: {palette['GREY_COLOR']}; border-color: {palette['CALENDAR_BORDER_COLOR']}; }}"
+            + keyboard_focus_ring_css("QPushButton", palette))
         for button in (self.prev_year_btn, self.next_year_btn):
             button.setStyleSheet(nav_style)
             button.setFixedSize(32, 36)

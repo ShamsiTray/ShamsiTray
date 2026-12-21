@@ -26,6 +26,7 @@ from utils.asset_loader import verify_assets, load_fonts
 from utils.json_settings import JsonSettings
 from utils.logger import install_qt_message_handler, setup_logging
 from utils.settings_migration import migrate_from_registry
+from utils.stylesheet_guard import install_stylesheet_guard
 from core.app_controller import SystemTrayIcon
 from ui.widgets.confirm_dialog import ConfirmDialog
 from ui.windows.tutorial_window import TutorialWindow
@@ -60,6 +61,13 @@ def _ensure_qapp(app):
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+
+    # One seam for the styling churn, installed before any widget exists so
+    # every surface is covered: Qt re-parses and re-polishes on every
+    # ``setStyleSheet``, even for the sheet the widget already carries, and
+    # the app re-applies identical sheets per window open (a calendar open
+    # measured 179 calls, all identical). See utils.stylesheet_guard.
+    install_stylesheet_guard()
     return app
 
 

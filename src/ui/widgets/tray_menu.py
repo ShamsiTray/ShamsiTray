@@ -18,10 +18,8 @@ import sys
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QWidgetAction
 
-from config import APP_CONFIG
 from ui.widgets.checkbox import IconCheckboxActionWidget
 from ui.widgets.menu_widgets import MenuActionWidget, TrayMenu
-from utils.ui_helpers import plain_menu_stylesheet
 
 
 def close_menu_then(tray, callback):
@@ -45,9 +43,11 @@ def close_menu_then(tray, callback):
 
 
 def add_menu_action(tray, menu, text, slot):
-    action = QWidgetAction(tray)
+    action = QWidgetAction(menu)
     widget = MenuActionWidget(text, parent=menu)
+    widget.activate_on_release = True
     widget.triggered.connect(slot)
+    action.triggered.connect(slot)
     action.setDefaultWidget(widget)
     menu.addAction(action)
 
@@ -66,17 +66,27 @@ def add_theme_gallery_action(tray, menu):
 def add_startup_action(tray, menu):
     if not sys.platform.startswith('win'):
         return
-    action = QWidgetAction(tray)
-    widget = IconCheckboxActionWidget("راه اندازی همراه با سیستم", tray.is_open_at_login, parent=menu)
+    action = QWidgetAction(menu)
+    # The tick is a claim about Windows' Run key, and the write behind it can be
+    # refused (a locked-down hive, an access-denied delete): the row re-reads
+    # the application setting after the handler ran, so a refusal leaves the
+    # tick showing what is actually true.
+    widget = IconCheckboxActionWidget("راه اندازی همراه با سیستم", tray.is_open_at_login,
+                                      parent=menu,
+                                      state_source=lambda: tray.is_open_at_login)
+    action.setProperty("keepMenuOpen", True)
     widget.toggled.connect(tray._toggle_open_at_boot)
+    action.triggered.connect(widget.toggle)
     action.setDefaultWidget(widget)
     menu.addAction(action)
 
 
 def add_always_on_top_action(tray, menu):
-    action = QWidgetAction(tray)
+    action = QWidgetAction(menu)
     widget = IconCheckboxActionWidget("تقویم همیشه در بالا", tray.always_on_top, parent=menu)
+    action.setProperty("keepMenuOpen", True)
     widget.toggled.connect(tray._toggle_always_on_top)
+    action.triggered.connect(widget.toggle)
     action.setDefaultWidget(widget)
     menu.addAction(action)
 
@@ -89,9 +99,11 @@ def add_reminder_sound_action(tray, menu):
     the other checkbox rows, the widget keeps the menu open on click and
     paints its own new state.
     """
-    action = QWidgetAction(tray)
+    action = QWidgetAction(menu)
     widget = IconCheckboxActionWidget("صدای یادآوری", tray._reminder_sound_enabled(), parent=menu)
+    action.setProperty("keepMenuOpen", True)
     widget.toggled.connect(tray._toggle_reminder_sound)
+    action.triggered.connect(widget.toggle)
     action.setDefaultWidget(widget)
     menu.addAction(action)
 
@@ -103,9 +115,11 @@ def add_auto_check_action(tray, menu):
     complements. Like the other checkbox rows, the widget keeps the menu
     open on click and paints its own new state.
     """
-    action = QWidgetAction(tray)
+    action = QWidgetAction(menu)
     widget = IconCheckboxActionWidget("بررسی خودکار بروزرسانی", tray._auto_check_enabled(), parent=menu)
+    action.setProperty("keepMenuOpen", True)
     widget.toggled.connect(tray._toggle_auto_update_check)
+    action.triggered.connect(widget.toggle)
     action.setDefaultWidget(widget)
     menu.addAction(action)
 
@@ -115,11 +129,6 @@ def build_tray_menu(tray):
     The reading order is deliberate - opener rows, then the settings block
     with exit last - and pinned verbatim by test_app_controller."""
     menu = TrayMenu()
-    # Separator rows only provide spacing; TrayMenu paints the actual divider
-    # lines with the same thickness everywhere: ceil(scale) full device rows,
-    # matching how a native separator renders on a well-aligned position.
-    menu.setStyleSheet(plain_menu_stylesheet(APP_CONFIG.get_current_palette(),
-                                            dividers=True))
     add_menu_action(tray, menu, "تبدیل تاریخ",
                     lambda: close_menu_then(tray, tray._open_date_converter))
     menu.add_divider()

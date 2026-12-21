@@ -14,7 +14,7 @@ from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import QLabel, QPushButton, QWidget, QVBoxLayout, QApplication
 
 from config import APP_CONFIG
-from utils.ui_helpers import copied_pill_ground, legible_on
+from utils.ui_helpers import FocusRingButton, copied_pill_ground, legible_on
 
 # The one hover delay every custom tooltip waits - the day cell reads it too, so
 # the grid and the event manager cannot drift apart. It sits near Qt's own native
@@ -279,6 +279,10 @@ class TooltipButton(HoverTooltipMixin, QPushButton):
     def __init__(self, text: str = "", parent=None):
         super().__init__(text, parent)
         self._init_hover_tooltip()
+
+
+class FocusTooltipButton(TooltipButton, FocusRingButton):
+    """Tooltip button with keyboard-only focus feedback."""
 
 
 class TooltipLabel(HoverTooltipMixin, QLabel):

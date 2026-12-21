@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
 
 from config import APP_CONFIG
 from ui.widgets.calendar_switch import CALENDAR_GREGORIAN, CalendarSwitch
+from ui.widgets.copy_accessibility import AccessibleCopyMixin
 from ui.widgets.event_input import DateSelectorRow, GregorianDateSelectorRow
 from ui.widgets.tooltip import COPIED_TEXT, CustomTooltip, TooltipButton
 from ui.widgets.window_chrome import WindowTitleBar, apply_windows_styles
@@ -54,7 +55,7 @@ from utils.date_utils import (describe_date_distance, describe_gregorian_distanc
                               format_distance_weeks, from_persian_digits,
                               to_persian_digits, year_range_hint)
 from utils.logger import setup_logging
-from utils.ui_helpers import error_color, legible_on, mix_colors
+from utils.ui_helpers import KeyboardFocusRingMixin, error_color, legible_on, mix_colors
 from .base_window import BaseFramelessWindow
 
 logger = setup_logging(__name__)
@@ -126,7 +127,7 @@ def copy_with_flash(text: str, at: QPoint | None = None) -> None:
     CustomTooltip.instance().flash_copied(anchor)
 
 
-class CopyLabel(QLabel):
+class CopyLabel(AccessibleCopyMixin, KeyboardFocusRingMixin, QLabel):
     """A result line that copies its own text: clicked, or tabbed to and
     launched with Enter or Space."""
 
@@ -137,6 +138,7 @@ class CopyLabel(QLabel):
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
 
     def mousePressEvent(self, event):
+        self._apply_keyboard_focus(False)
         if event.button() == Qt.MouseButton.LeftButton:
             copy_with_flash(self.text())
         else:
@@ -148,8 +150,14 @@ class CopyLabel(QLabel):
         else:
             super().keyPressEvent(event)
 
+    def accessible_copy_text(self):
+        return self.text()
 
-class CopyRow(QWidget):
+    def accessible_copy(self):
+        copy_with_flash(self.text(), self.mapToGlobal(self.rect().center()))
+
+
+class CopyRow(AccessibleCopyMixin, KeyboardFocusRingMixin, QWidget):
     """The hero line: the number and its unit are two labels (two sizes), but
     one copy target - clicked, or tabbed to and launched with Enter or Space -
     that copies them as the sentence they form. Clicks on the child labels
@@ -184,6 +192,7 @@ class CopyRow(QWidget):
         return f"{days} {self.unit_label.text()}" if days else ""
 
     def mousePressEvent(self, event):
+        self._apply_keyboard_focus(False)
         if event.button() == Qt.MouseButton.LeftButton:
             copy_with_flash(self.copy_text())
         else:
@@ -194,6 +203,12 @@ class CopyRow(QWidget):
             copy_with_flash(self.copy_text(), self.mapToGlobal(self.rect().center()))
         else:
             super().keyPressEvent(event)
+
+    def accessible_copy_text(self):
+        return self.copy_text()
+
+    def accessible_copy(self):
+        copy_with_flash(self.copy_text(), self.mapToGlobal(self.rect().center()))
 
 
 class ResultCard(QFrame):
@@ -270,6 +285,9 @@ class DateDistanceWindow(BaseFramelessWindow):
                 page_layout.addWidget(row)
             self.rows_stack.addWidget(page)
         main_layout.addWidget(self.rows_stack)
+        for row in (self.from_row, self.to_row, self.greg_from_row, self.greg_to_row):
+            QWidget.setTabOrder(row.day_combo, row.month_combo)
+            QWidget.setTabOrder(row.month_combo, row.year_input)
 
         # --- result card ---
         self.result_card = ResultCard()
@@ -341,6 +359,19 @@ class DateDistanceWindow(BaseFramelessWindow):
         self.update_styles()
         self._recompute()
         self._apply_windows_styles()
+        self.set_keyboard_entry_seat(self.calendar_switch.jalali_button)
+        self.chain_tab_order(
+            self.calendar_switch.jalali_button, self.calendar_switch.gregorian_button,
+            *(field for row in self._all_rows()
+              for field in (row.day_combo, row.month_combo, row.year_input)),
+            self.copy_all_button, self.hero_row, self.result_breakdown,
+            self.result_months, self.result_weeks,
+            self.title_bar.minimize_button, self.title_bar.exit_button)
+        self.add_keyboard_shortcut("Ctrl+Shift+C", self._copy_results_shortcut)
+
+    def _copy_results_shortcut(self):
+        if self.copy_all_button.isVisible():
+            self._copy_all()
 
     # --- shared chrome (same shape as the converter) ---
 
@@ -408,7 +439,7 @@ class DateDistanceWindow(BaseFramelessWindow):
         self.hero_row.setStyleSheet(
             "QWidget#CopyRow { border-radius: 6px; background: transparent; }"
             f"QWidget#CopyRow:hover {{ background: {hover}; }}"
-            f"QWidget#CopyRow:focus {{ {focus_ring} }}")
+            f"QWidget#CopyRow[keyboardFocused=\"true\"]:focus {{ {focus_ring} }}")
         self.result_message.setStyleSheet(
             f"color: {palette['TEXT_COLOR']}; {font} font-size: 20px; font-weight: bold; {plain}")
         self.result_divider.setStyleSheet(
@@ -420,17 +451,17 @@ class DateDistanceWindow(BaseFramelessWindow):
             f"CopyLabel {{ color: {palette['TEXT_COLOR']}; {font} font-size: 16px; "
             f"font-weight: bold; {plain} border-radius: 6px; padding: 2px 6px; }}"
             f"CopyLabel:hover {{ background: {hover}; }}"
-            f"CopyLabel:focus {{ {focus_ring} }}")
+            f"CopyLabel[keyboardFocused=\"true\"]:focus {{ {focus_ring} }}")
         self.result_months.setStyleSheet(
             f"CopyLabel {{ color: {palette['TEXT_COLOR']}; {font} font-size: 14px; "
             f"{plain} border-radius: 6px; padding: 2px 6px; }}"
             f"CopyLabel:hover {{ background: {hover}; }}"
-            f"CopyLabel:focus {{ {focus_ring} }}")
+            f"CopyLabel[keyboardFocused=\"true\"]:focus {{ {focus_ring} }}")
         self.result_weeks.setStyleSheet(
             f"CopyLabel {{ color: {muted}; {font} font-size: 13px; "
             f"{plain} border-radius: 6px; padding: 2px 6px; }}"
             f"CopyLabel:hover {{ background: {hover}; }}"
-            f"CopyLabel:focus {{ {focus_ring} }}")
+            f"CopyLabel[keyboardFocused=\"true\"]:focus {{ {focus_ring} }}")
         # The button's text is a Font Awesome glyph, so it carries that family:
         # the card's text font (Vazirmatn) lacks U+F0C5, and the glyph fallback
         # search for it walks legacy raster fonts (Fixedsys and friends), each

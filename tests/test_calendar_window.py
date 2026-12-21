@@ -4,7 +4,7 @@ import datetime
 
 import jdatetime
 import pytest
-from PySide6.QtCore import QEvent, QObject, QPoint, Qt
+from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -18,6 +18,7 @@ from ui.widgets import confirm_dialog as confirm_dialog_module
 from ui.widgets.calendar_day_cell import ClickableLabel
 from ui.widgets.go_to_date import GoToDateWindow
 from utils.date_utils import to_persian_digits
+from utils.ui_helpers import mix_colors
 from utils.event_io import REMINDER_DAILY_FIELD, REMINDER_FIELD
 
 
@@ -37,6 +38,152 @@ def test_window_sized_to_config(calendar):
     assert calendar.height() == APP_CONFIG.CALENDAR_HEIGHT
 
 
+@pytest.mark.parametrize("kind", ["holiday", "event", "both"])
+@pytest.mark.parametrize("selected", [True, False])
+def test_today_special_keeps_palette_ink_and_v1_wash(calendar, kind, selected):
+    day = jdatetime.date(1405, 9, 9)
+    calendar.current_date = day
+    calendar.selected_date = day if selected else day + datetime.timedelta(days=1)
+    calendar.holidays_cache = ({day.year: {(day.month, day.day): ["Holiday"]}}
+                               if kind in ("holiday", "both") else {})
+    calendar.user_events = ({day.strftime("%Y-%m-%d"): {
+        "text": "Event", "recurrence": "none", "remove_after_finish": False}}
+        if kind in ("event", "both") else {})
+    original = Config.current_palette
+    try:
+        for theme, _, palette in APP_CONFIG.theme_catalog():
+            APP_CONFIG.set_theme(theme)
+            style = calendar._determine_day_style(day, True)
+            base = palette["ACCENT_COLOR" if kind == "event" else "HOLIDAY_COLOR"]
+            ground = mix_colors(palette["BACKGROUND_COLOR"], base, 0.30 if selected else 0.15)
+            assert style.text_color == style.hover_text_color == base
+            assert style.background_color == style.hover_background_color == ground
+            assert base in style.border_style
+            calendar.selected_date = day + datetime.timedelta(days=1) if selected else day
+            other = calendar._determine_day_style(day, True)
+            assert other.background_color != style.background_color, (theme, kind)
+            calendar.selected_date = day if selected else day + datetime.timedelta(days=1)
+    finally:
+        Config.current_palette = original
+
+
+@pytest.mark.parametrize("theme", ["dark", "nord", "isfahan_ivory", "burgundy_and_blue"])
+def test_today_special_number_uses_holiday_color_in_rendered_calendar(calendar, theme, qtbot):
+    original = Config.current_palette
+    try:
+        APP_CONFIG.set_theme(theme)
+        day = jdatetime.date(1405, 9, 9)
+        calendar.current_date = calendar.selected_date = calendar.display_date = day
+        calendar.holidays_cache = {day.year: {(day.month, day.day): ["Holiday"]}}
+        calendar.update_styles()
+        qtbot.wait(20)
+        cell = next(cell for row in calendar.day_labels for cell in row
+                    if cell.jalali_date == day)
+        image = calendar.grab().toImage()
+        dpr = image.devicePixelRatio()
+        origin = cell.mapTo(calendar, QPoint(0, 0))
+        x, y = round(origin.x() * dpr), round(origin.y() * dpr)
+        width, height = round(cell.width() * dpr), round(cell.height() * dpr)
+        ground = image.pixelColor(x + round(8 * dpr), y + round(8 * dpr))
+        expected = QColor(calendar._determine_day_style(day, True).text_color)
+        ink = min((image.pixelColor(px, py)
+                   for px in range(x + round(8 * dpr), x + width - round(8 * dpr))
+                   for py in range(y + round(8 * dpr), y + height - round(8 * dpr))),
+                  key=lambda color: sum((a - b) ** 2 for a, b in
+                                        zip(color.getRgb()[:3], expected.getRgb()[:3])))
+        assert ink == expected
+        assert ground != ink
+    finally:
+        Config.current_palette = original
+
+
+@pytest.mark.parametrize("kind", ["plain", "friday", "event", "event_friday", "holiday", "both"])
+def test_selecting_special_today_is_visible(calendar, kind, qtbot):
+    day = jdatetime.date(1405, 9, 13 if kind in ("friday", "event_friday") else 4)
+    calendar.display_date = calendar.current_date = day
+    calendar.selected_date = day + datetime.timedelta(days=1)
+    calendar.holidays_cache = ({day.year: {(day.month, day.day): ["Holiday"]}}
+                               if kind in ("holiday", "both") else {})
+    calendar.user_events = ({day.strftime("%Y-%m-%d"): {"text": "Event"}}
+                            if kind in ("event", "event_friday", "both") else {})
+    calendar.fill_calendar_grid()
+    before = calendar._determine_day_style(day, True)
+    cell = next(cell for row in calendar.day_labels for cell in row if cell.jalali_date == day)
+    before_image = cell.grab().toImage()
+    QTest.mouseClick(cell, Qt.MouseButton.LeftButton, pos=cell.rect().center())
+    qtbot.wait(10)
+    assert calendar.selected_date == day
+    after = calendar._determine_day_style(day, True)
+    assert (before.background_color, before.border_style) != (
+        after.background_color, after.border_style)
+    after_image = cell.grab().toImage()
+    dpr = after_image.devicePixelRatio()
+    x = y = round(8 * dpr)
+    assert before_image.pixelColor(x, y) != after_image.pixelColor(x, y)
+
+
+@pytest.mark.parametrize("holiday,event,friday,expected", [
+    (False, False, False, False),
+    (False, True, False, False),
+    (False, True, True, False),
+    (True, False, False, False),
+    (True, False, True, True),
+    (True, True, False, True),
+    (True, True, True, True),
+])
+def test_holiday_dot_shows_only_collisions(calendar, holiday, event, friday, expected):
+    day = jdatetime.date(1405, 9, 13 if friday else 4)
+    calendar.display_date = day
+    calendar.current_date = calendar.selected_date = day
+    calendar.holidays_cache = {day.year: {(day.month, day.day): ["Holiday"]}} if holiday else {}
+    calendar.user_events = ({day.strftime("%Y-%m-%d"): {"text": "Event"}}
+                            if event else {})
+    calendar.fill_calendar_grid()
+    cell = next(cell for row in calendar.day_labels for cell in row if cell.jalali_date == day)
+    assert cell._holiday_dot == (expected, False)
+    if holiday:
+        assert "تعطیل: Holiday" in cell.accessibleName()
+    if event:
+        assert "رویداد" in cell.accessibleName()
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_holiday_dot_is_muted_outside_displayed_month(calendar, direction):
+    day = jdatetime.date(1405, 9, 1 if direction < 0 else 30)
+    calendar.display_date = day
+    calendar.fill_calendar_grid()
+    other = next(cell.jalali_date for row in calendar.day_labels for cell in row
+                 if ((cell.jalali_date.month < day.month) if direction < 0
+                     else (cell.jalali_date.month > day.month)))
+    calendar.holidays_cache = {other.year: {(other.month, other.day): ["Holiday"]}}
+    calendar.user_events = {other.strftime("%Y-%m-%d"): {"text": "Event"}}
+    calendar.fill_calendar_grid()
+    cell = next(cell for row in calendar.day_labels for cell in row if cell.jalali_date == other)
+    assert cell._holiday_dot == (True, True)
+    calendar.display_date = other
+    calendar.fill_calendar_grid()
+    cell = next(cell for row in calendar.day_labels for cell in row if cell.jalali_date == other)
+    assert cell._holiday_dot == (True, False)
+
+
+def test_holiday_dot_paints_exact_color_and_muted_alpha(qtbot):
+    from ui.widgets.calendar_day_cell import CalendarDayCell
+
+    cell = CalendarDayCell()
+    qtbot.addWidget(cell)
+    cell.resize(40, 40)
+    cell.setStyleSheet("background-color: #ffffff;")
+    cell.show()
+    holiday = APP_CONFIG.get_current_palette()["HOLIDAY_COLOR"]
+    for muted in (False, True):
+        cell.set_holiday_dot(True, muted=muted)
+        image = cell.grab().toImage()
+        dpr = image.devicePixelRatio()
+        actual = image.pixelColor(round(20 * dpr), round(34 * dpr))
+        expected = QColor(mix_colors("#ffffff", holiday, 0.45) if muted else holiday)
+        assert all(abs(a - b) <= 1 for a, b in zip(actual.getRgb()[:3], expected.getRgb()[:3]))
+
+
 def test_grid_has_six_rows_seven_cols(calendar):
     assert len(calendar.day_labels) == PersianCalendarWidget.ROWS
     assert all(len(row) == PersianCalendarWidget.COLS for row in calendar.day_labels)
@@ -48,6 +195,43 @@ def test_grid_opens_on_current_month(calendar):
     assert calendar.display_date == today
     assert calendar.month_label.text() == APP_CONFIG.PERSIAN_MONTHS[today.month - 1]
     assert calendar.year_label.text() == to_persian_digits(today.year)
+
+
+def test_the_header_title_follows_the_browsed_month_and_the_date_line_the_selection(calendar):
+    """R13-11 is intentional: the title names the month on screen, while the
+    Gregorian line reports the SELECTED cell - the two answer different
+    questions, and pinning both keeps a later "fix" from silently changing
+    what the header means."""
+    calendar.display_date = jdatetime.date(1405, 1, 1)
+    calendar.selected_date = jdatetime.date(1405, 9, 6)
+    calendar._update_header()
+    assert calendar.month_label.text() == APP_CONFIG.PERSIAN_MONTHS[0]
+    assert calendar.year_label.text() == to_persian_digits(1405)
+    assert calendar.gregorian_date_label.text() == calendar.selected_date.togregorian().strftime("%m/%d/%Y")
+
+
+def test_month_header_fits_immediately_after_each_navigation(calendar, qtbot):
+    calendar.display_date = jdatetime.date(1405, 1, 1)
+    calendar.fill_calendar_grid()
+    qtbot.wait(30)
+    for _ in range(12):
+        QTest.mouseClick(calendar.left_arrow_btn, Qt.MouseButton.LeftButton)
+        label = calendar.month_label
+        assert label.contentsRect().width() >= label.sizeHint().width()
+
+
+def test_header_buttons_fit_their_own_font_metrics(calendar):
+    for button in (calendar.left_arrow_btn, calendar.right_arrow_btn, calendar.today_btn):
+        metrics = button.fontMetrics()
+        assert button.width() >= metrics.horizontalAdvance(button.text()) + 2
+        assert button.height() >= metrics.height()
+
+
+def test_header_growth_keeps_calendar_grid_inside_popup(calendar, qtbot):
+    qtbot.wait(30)
+    for cell in (cell for week in calendar.day_labels for cell in week):
+        bounds = cell.rect().translated(cell.mapTo(calendar, QPoint(0, 0)))
+        assert calendar.rect().contains(bounds), (calendar.rect(), bounds)
 
 
 def test_grid_cells_carry_jalali_dates_and_persian_digits(calendar):
@@ -1495,6 +1679,14 @@ def _band_seam(monkeypatch):
     return calls
 
 
+def _live_band(window) -> bool:
+    """The band the live native window is in (the widget's flag record goes
+    stale after a live move - the window is never re-created)."""
+    handle = window.windowHandle()
+    assert handle is not None, "the window must be up to ask about its band"
+    return bool(handle.flags() & Qt.WindowType.WindowStaysOnTopHint)
+
+
 def test_an_unpinned_popup_holds_the_band_while_its_editor_is_open(
         calendar, monkeypatch):
     """F1a: with always-on-top off the popup is a flyout, so another window
@@ -1513,7 +1705,7 @@ def test_an_unpinned_popup_holds_the_band_while_its_editor_is_open(
     assert calls[-1] == (int(calendar.winId()), False)
     # The band is the popup's, never the user's setting.
     assert calendar._always_on_top is False
-    assert not (calendar.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+    assert _live_band(calendar) is False
 
 
 def test_the_band_is_released_only_with_the_last_sub_window(calendar, monkeypatch):
@@ -1590,7 +1782,9 @@ def test_pinning_drops_the_temporary_claim_without_taking_the_band_away(
 
     assert calls == []
     assert calendar.sub_window_topmost is False
-    assert calendar.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+    # The band is read off the live window, not the widget's flag record: the
+    # window was never re-created, so its record is the stale one (R13-05).
+    assert _live_band(calendar) is True
     assert calendar.isVisible()
 
 
@@ -1634,7 +1828,7 @@ def _pick_reminder(editor, lead=1, preset=0):
 def test_a_closed_popup_hands_the_typed_event_back_on_the_next_open(calendar):
     """F1b: a tray click closes the popup and used to take the editor's input
     with it. The session keeps the draft and reopens the editor on the next
-    open, focus in the text box."""
+    open, card focused with the text back (N1's entry rule)."""
     today = jdatetime.date.today()
     editor = _typed_editor(calendar, today, "Buy bread")
     _pick_reminder(editor, lead=1, preset=0)
@@ -1650,7 +1844,8 @@ def test_a_closed_popup_hands_the_typed_event_back_on_the_next_open(calendar):
     assert editor.reminder() == {"days_before": 1, "time": "08:00"}
     assert editor.reminder_checkbox.isChecked()
     assert editor.remove_after_finish_checkbox.isChecked()
-    assert editor.focusWidget() is editor.text_edit
+    assert editor.focusWidget() is editor.entry_focus
+    assert not editor.text_edit.hasFocus()
     assert calendar.editing_date == today
     assert calendar._editing_event_key is None
 
@@ -1861,30 +2056,14 @@ def test_a_restored_draft_keeps_the_late_reminder_block(calendar):
 
 
 def test_a_setting_flip_keeps_the_typed_event(calendar):
-    """Any teardown the popup causes keeps the draft, not only its close:
-    turning always-on-top on re-shows the native window and tears the editor
-    down with it, and that must not cost the user the event either."""
+    """Flipping always-on-top keeps the popup and an open editor intact, so
+    the half-written event survives the setting change."""
     _unpinned(calendar)
     editor = _typed_editor(calendar, jdatetime.date.today(), "Half written")
 
-    seen = []
+    calendar.set_always_on_top(True)
+    QApplication.processEvents()
 
-    class _Filter(QObject):
-        def eventFilter(self, watched, event):
-            if (watched is calendar
-                    and event.type() in (QEvent.Type.Hide, QEvent.Type.Show)):
-                seen.append(event.type())
-            return False
-
-    watcher = _Filter(calendar)
-    calendar.installEventFilter(watcher)
-    try:
-        calendar.set_always_on_top(True)
-        QApplication.processEvents()
-    finally:
-        calendar.removeEventFilter(watcher)
-
-    assert QEvent.Type.Hide in seen and QEvent.Type.Show in seen
     assert calendar._always_on_top is True
     assert calendar.isVisible()
     assert editor.isVisible()
@@ -2041,3 +2220,77 @@ def test_day_cells_are_wired_to_the_distance_action(calendar):
     target.distance_requested.emit(target.jalali_date)
     assert calendar._notice_overlay.isVisible()
     assert notice_lines(calendar)[0].endswith("مانده")
+
+
+def test_the_keyboard_lands_on_the_popup_body_not_the_month_arrow(qtbot):
+    """R12-3: the popup opened with the keyboard on the month arrow - the
+    first focusable control in its chain - and closing the editor returned
+    it there, so Esc left the keyboard on a button nobody had touched."""
+    calendar = PersianCalendarWidget({}, {})
+    qtbot.addWidget(calendar)
+    calendar.show()
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is calendar
+
+    calendar._show_event_input_widget(jdatetime.date.today())
+    QApplication.processEvents()
+    assert calendar.event_input_widget.isVisible()
+
+    QTest.keyClick(calendar.event_input_widget, Qt.Key.Key_Escape)
+    QApplication.processEvents()
+    assert not calendar.event_input_widget.isVisible()
+    assert QApplication.focusWidget() is calendar
+
+
+def test_a_press_does_not_grow_the_card_out_from_under_the_button(qtbot):
+    """R12-5: typing an off-preset lead and pressing «تأیید» committed the
+    lead on the press itself; the daily row appeared, the card grew and the
+    button slid down out of the release, so the click was lost."""
+    calendar = PersianCalendarWidget({}, {})
+    qtbot.addWidget(calendar)
+    calendar.show()
+    QApplication.processEvents()
+    # Twenty days out, a ten-day lead: the fire time is still ahead, so the
+    # late-reminder gate stays open and only the card's shape can lose the click.
+    future = jdatetime.date.today() + jdatetime.timedelta(days=20)
+    calendar._show_event_input_widget(future)
+    QApplication.processEvents()
+    editor = calendar.event_input_widget
+
+    QTest.mouseClick(editor.reminder_checkbox, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    QTest.mouseClick(editor._reminder_pill, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert editor._reminder_stack.currentWidget() is editor._reminder_scroll
+
+    # A whole clock makes the sub-page's «تأیید» live (a torn one greys it).
+    QTest.mouseClick(editor.time_presets._chips[0], Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+
+    picker = editor.lead_picker
+    QTest.mouseClick(picker._custom_chip, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    box = picker._value_edit
+    QTest.mouseClick(box, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    QTest.keyClicks(box, "10")
+    QApplication.processEvents()
+    assert box.text() == "۱۰"
+    assert picker.value() == 0, "the typed lead is held until a commit"
+
+    save = editor.save_button
+    assert save.isEnabled()
+    point = save.rect().center()
+    cursor = editor.mapFromGlobal(save.mapToGlobal(point))
+    assert editor.childAt(cursor) is save
+    height_before = editor.height()
+
+    QTest.mousePress(save, Qt.MouseButton.LeftButton, pos=point)
+    QApplication.processEvents()
+    assert editor.height() == height_before, "the card grew under the held button"
+    assert editor.childAt(cursor) is save, "the button slid out from under the cursor"
+
+    QTest.mouseRelease(save, Qt.MouseButton.LeftButton, pos=point)
+    QApplication.processEvents()
+    assert editor._reminder_stack.currentWidget() is editor._reminder_home_page
+    assert editor.reminder()["days_before"] == 10

@@ -21,15 +21,16 @@ Design notes:
   the close path go through ``reject`` so they cancel the download too.
 - Draggable from blank surfaces, like every other frameless card.
 """
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QIcon, QPainter
+from PySide6.QtCore import QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter
 from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QProgressBar,
-                             QPushButton, QVBoxLayout)
+                             QVBoxLayout)
 
 from config import APP_CONFIG
 from utils.date_utils import to_persian_digits
-from utils.ui_helpers import (FramelessDragMixin, HoverDriverMixin,
-                              danger_button_stylesheet, paint_rounded_card)
+from utils.ui_helpers import (FocusRingButton, FramelessDragMixin, HoverDriverMixin,
+                              contrast_ratio, danger_button_stylesheet, legible_on,
+                              paint_rounded_card)
 
 _MB = 1024.0 * 1024.0
 
@@ -37,6 +38,35 @@ _MB = 1024.0 * 1024.0
 def _mb_str(value: int) -> str:
     """Megabytes with one decimal, Persian digits ('۸.۳')."""
     return to_persian_digits(f"{value / _MB:.1f}")
+
+
+class DownloadProgressBar(QProgressBar):
+    """Paint the percentage over both sides of the right-to-left fill."""
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.maximum() == 0:
+            return
+        palette = APP_CONFIG.get_current_palette()
+        ground = palette["INPUT_BG_COLOR"]
+        fill = palette["ACCENT_COLOR"]
+        empty_ink = legible_on(palette["TEXT_COLOR"], ground, 4.5)
+        filled_ink = max(("#000000", "#ffffff"),
+                         key=lambda color: contrast_ratio(QColor(color), QColor(fill)))
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        font = QFont(APP_CONFIG.FONT_FAMILY)
+        font.setPixelSize(13)
+        font.setBold(True)
+        painter.setFont(font)
+        text = f"{to_persian_digits(self.value())}٪"
+        split = self.width() * (1 - self.value() / 100)
+        painter.setClipRect(QRectF(0, 0, split, self.height()))
+        painter.setPen(QColor(empty_ink))
+        painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, text)
+        painter.setClipRect(QRectF(split, 0, self.width() - split, self.height()))
+        painter.setPen(QColor(filled_ink))
+        painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, text)
 
 
 class DownloadUpdateDialog(HoverDriverMixin, FramelessDragMixin, QDialog):
@@ -88,7 +118,7 @@ class DownloadUpdateDialog(HoverDriverMixin, FramelessDragMixin, QDialog):
 
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(20, 20, 20, 16)
-        main_layout.setSpacing(8)
+        main_layout.setSpacing(5)
 
         self.title_label = QLabel("دانلود بروزرسانی")
         self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -99,10 +129,11 @@ class DownloadUpdateDialog(HoverDriverMixin, FramelessDragMixin, QDialog):
         self.message_label.setWordWrap(True)
         main_layout.addWidget(self.message_label)
 
-        self.progress = QProgressBar()
+        self.progress = DownloadProgressBar()
+        self.progress.setAccessibleName(self.windowTitle())
         self.progress.setRange(0, 0)  # busy until the first total arrives
         self.progress.setTextVisible(False)
-        self.progress.setFixedHeight(14)
+        self.progress.setFixedHeight(24)
         main_layout.addWidget(self.progress)
 
         self.status_label = QLabel("")
@@ -112,7 +143,10 @@ class DownloadUpdateDialog(HoverDriverMixin, FramelessDragMixin, QDialog):
         main_layout.addSpacing(6)
 
         button_row = QHBoxLayout()
-        self.cancel_button = QPushButton("لغو")
+        self.cancel_button = FocusRingButton("لغو")
+        self.cancel_button.activate_on_return = False
+        self.cancel_button.setAutoDefault(False)
+        self.cancel_button.setDefault(False)
         self.cancel_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.cancel_button.clicked.connect(self._cancel)
         button_row.addStretch()
@@ -150,8 +184,7 @@ class DownloadUpdateDialog(HoverDriverMixin, FramelessDragMixin, QDialog):
                 self.progress.setRange(0, 100)
             percent = max(0, min(100, received * 100 // total))
             self.progress.setValue(percent)
-            self.status_label.setText(
-                f"{to_persian_digits(percent)}٪ — {_mb_str(received)} از {_mb_str(total)} مگابایت")
+            self.status_label.setText(f"{_mb_str(received)} از {_mb_str(total)} مگابایت")
         else:
             # No Content-Length: setRange(0, 0) is Qt's busy indicator.
             if self.progress.maximum() != 0:
@@ -204,6 +237,7 @@ class DownloadUpdateDialog(HoverDriverMixin, FramelessDragMixin, QDialog):
             f"color: {palette['ACCENT_COLOR']}; font-family: '{APP_CONFIG.FONT_FAMILY}'; "
             f"font-size: 12px; font-weight: bold; background: transparent; border: none;")
         self.cancel_button.setStyleSheet(danger_button_stylesheet(palette))
+        self.update()
 
     # --- dragging ---------------------------------------------------------------
     # Dragging comes from FramelessDragMixin's own mouse-event routing; blank-card

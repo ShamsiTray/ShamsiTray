@@ -36,13 +36,14 @@ relabel-only round never reflows the card (the per-tick teardown is what
 made it twitch). A row's text and its late line are frozen at creation: the
 line is a statement about the moment the reminder surfaced, not a live clock.
 """
+import os
 import sys
 import weakref
 from datetime import datetime
-from typing import List, Sequence
+from typing import List, Optional, Sequence
 
 import jdatetime
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon, QPainter
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLayout, QMenu,
                                QPushButton, QScrollArea, QVBoxLayout,
@@ -54,19 +55,26 @@ from core.reminder_engine import (SNOOZE_DAY_KIND, SNOOZE_HOUR_KIND,
                                   CollapsedDue, is_late)
 from ui.widgets.menu_widgets import PaintedSeparatorMenu
 from ui.widgets.reminder_controls import reminder_span_color
+from ui.widgets.snooze_progress import SnoozeProgress
 from ui.widgets.tooltip import TooltipButton
 from utils.date_utils import (format_jalali_day_month, format_jalali_long,
                               to_persian_digits)
 from utils.event_io import anchored, truncate_preview
 from utils.logger import setup_logging
-from utils.ui_helpers import (HWND_TOPMOST, HoverDriverMixin,
+from utils.ui_helpers import (CoverVerdict, HWND_TOPMOST, HoverDriverMixin,
                               accent_button_stylesheet, legible_on,
                               mix_colors, muted_ink, paint_rounded_card,
-                              plain_menu_stylesheet, scrollbar_stylesheet,
-                              win32_covered_by_foreign, win32_has_topmost_style,
+                              process_exe_name, scrollbar_stylesheet,
+                              win32_cover_verdict, win32_has_topmost_style,
                               win32_z_move)
 
 logger = setup_logging(__name__)
+
+# The opt-in Z-order probe: with this variable set, every keep-alive decision
+# dumps the windows above the card (class, process, rect, flags) to the log.
+# The log a user sends when a flyout or a tray menu still ends up under the
+# card: %LOCALAPPDATA%\ShamsiTray\logs\shamsitray.log.
+ZORDER_TRACE_ENV = "SHAMSITRAY_ZORDER_TRACE"
 
 # The positionless flags the re-assert rides: no move, no resize, no
 # activation - the card asks to be seen, never to be focused or shifted.
@@ -115,6 +123,12 @@ def late_reminder_text(fire_at: datetime, now: datetime) -> str:
             f" ساعت\u00a0{clock} بود")
 
 
+def _zorder_trace_enabled() -> bool:
+    """Whether ``SHAMSITRAY_ZORDER_TRACE`` asks for the Z-order dump."""
+    value = os.environ.get(ZORDER_TRACE_ENV, "").strip().casefold()
+    return value not in ("", "0", "false", "no", "off")
+
+
 def snooze_confirmation_text(until: datetime, kind: str) -> str:
     """The snooze confirmation's wording: the real resurface time in
     Persian digits. «فردا» names the day beside the clock - its resurface
@@ -153,7 +167,7 @@ def undo_button_stylesheet(palette: dict) -> str:
     ink = legible_on(palette['ACCENT_COLOR'], wash)
     return (
         f"QPushButton {{ background-color: {wash}; color: {ink}; "
-        "border: 1px solid transparent; border-radius: 8px; "
+        "border: 2px solid transparent; border-radius: 8px; "
         f"padding: 8px 18px; font-family: '{font}'; font-weight: bold; }}"
         f"QPushButton:hover {{ background-color: {hover}; }}"
         f"QPushButton:pressed {{ background-color: {pressed}; }}")
@@ -216,14 +230,17 @@ class SnoozeConfirmation(QFrame):
         layout.addWidget(self.undo_button)
         self._hold = QTimer(self)
         self._hold.setSingleShot(True)
+        self._hold.setTimerType(Qt.TimerType.PreciseTimer)
         self._hold.timeout.connect(lambda: self.expired.emit(self))
+        self.progress = SnoozeProgress(self, self._hold, inline=True,
+                                       undo_button=self.undo_button)
         self.update_styles()
 
     def start_hold(self, ms: int) -> None:
-        self._hold.start(ms)
+        self.progress.start(ms)
 
     def stop_hold(self) -> None:
-        self._hold.stop()
+        self.progress.stop()
 
     def _undo(self) -> None:
         self.stop_hold()
@@ -395,8 +412,6 @@ class ReminderRow(QFrame):
         popup's direction."""
         menu = PaintedSeparatorMenu(self)
         menu.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
-        menu.setStyleSheet(plain_menu_stylesheet(APP_CONFIG.get_current_palette(),
-                                                items=True))
         for index, kind in enumerate(self._snooze_kinds):
             if index:
                 menu.addSeparator()
@@ -541,7 +556,7 @@ class ReminderCard(HoverDriverMixin, QWidget):
 
     # How long the snooze confirmation line stays on the card; the hold
     # also keeps an emptied card visible for it before the close.
-    SNOOZE_CONFIRMATION_MS = 3000
+    SNOOZE_CONFIRMATION_MS = 5000
 
     # How often a visible card re-claims the topmost spot. A later
     # always-on-top window shown after the card covers it until something
@@ -552,6 +567,7 @@ class ReminderCard(HoverDriverMixin, QWidget):
     # The rows' viewport never grows past this design cap; more reminders
     # scroll instead of pushing the anchored card under the taskbar.
     ROWS_MAX_HEIGHT_PX = 360
+    SCROLLBAR_GAP_PX = 4
     # On a tiny work area the cap yields, but never below this: two-ish rows
     # must stay reachable even there.
     ROWS_MIN_HEIGHT_PX = 120
@@ -643,6 +659,9 @@ class ReminderCard(HoverDriverMixin, QWidget):
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.rows_scroll.setMaximumHeight(self._rows_cap)
         self.rows_scroll.setWidget(rows_host)
+        self.rows_scroll.viewport().installEventFilter(self)
+        self.rows_scroll.verticalScrollBar().installEventFilter(self)
+        self.rows_scroll.verticalScrollBar().rangeChanged.connect(self._sync_scrollbar_gap)
         main_layout.addWidget(self.rows_scroll)
 
         self.footer_row = QWidget()
@@ -684,7 +703,10 @@ class ReminderCard(HoverDriverMixin, QWidget):
         # runs would otherwise close the card before the line is read.
         self._confirmation_timer = QTimer(self)
         self._confirmation_timer.setSingleShot(True)
+        self._confirmation_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._confirmation_timer.timeout.connect(self._end_snooze_confirmation)
+        self._confirmation_progress = SnoozeProgress(
+            self, self._confirmation_timer, inline=False, undo_button=self.undo_snooze_button)
         self._confirmation_active = False
         self._confirmation_ids: tuple = ()
 
@@ -761,13 +783,46 @@ class ReminderCard(HoverDriverMixin, QWidget):
 
     # --- window stacking -----------------------------------------------------------
 
-    def _claim_topmost(self) -> None:
+    def _trace_zorder(self, verdict: CoverVerdict) -> None:
+        """Dump the keep-alive's whole view of the Z order above the card.
+
+        Opt-in through ``SHAMSITRAY_ZORDER_TRACE=1``: the trace only exists
+        while that variable is set, and it logs at INFO because the app's
+        default level is INFO - a user reproducing a flyout or tray-menu cover
+        can send the log without turning on debug logging."""
+        if not _zorder_trace_enabled():
+            return
+        if verdict.shell_popups:
+            action = "stand down (shell popup above: %s)" % ", ".join(
+                verdict.shell_popups)
+        elif verdict.foreign_cover:
+            action = "re-assert (ordinary window covers the card)"
+        else:
+            action = "nothing above the card"
+        logger.info("Z-ORDER TRACE: card hwnd=0x%x windows_above=%d verdict=%s",
+                    int(self.winId()), len(verdict.above), action)
+        for window in verdict.above:
+            logger.info(
+                "Z-ORDER TRACE:   hwnd=0x%x class=%s pid=%d exe=%s rect=%s "
+                "visible=%d cloaked=%d foreground=%d topmost=%d tool=%d "
+                "owner=%d",
+                window.hwnd, window.class_name, window.pid,
+                process_exe_name(window.pid), window.rect, window.visible,
+                window.cloaked, window.foreground, window.topmost,
+                window.tool_window, window.has_owner)
+
+    def _claim_topmost(self, verdict: CoverVerdict | None = None) -> None:
         """(Windows) Put the card back at the top of the topmost band.
 
         Positionless: ``SWP_NOMOVE``/``SWP_NOSIZE``/``SWP_NOACTIVATE`` keep
         the call invisible - the card neither moves, resizes nor takes focus.
         A refused handle is a debug line, not a dialog: a card under something
         is still better than a crash.
+
+        Stands down while a menu or a shell flyout is above the card
+        (``CoverVerdict.shell_popups``): the ask would put the card on top of
+        the menu the user just opened. The keep-alive keeps ticking, and the
+        first tick after the popup closes claims the band again.
 
         The ask rides the ONE typed ``SetWindowPos`` the ordering under the
         calendar rides too - a bare ctypes call passes ``HWND_TOPMOST`` as a
@@ -779,6 +834,14 @@ class ReminderCard(HoverDriverMixin, QWidget):
         if self._below_calendar or self._popup_open:
             return
         if sys.platform != "win32" or not self.isVisible():
+            return
+        if verdict is None:
+            verdict = win32_cover_verdict(int(self.winId()))
+        self._trace_zorder(verdict)
+        if verdict.shell_popups:
+            logger.debug(
+                "Reminder card did not re-claim the band: a shell popup or "
+                "menu is above it (%s)", ", ".join(verdict.shell_popups))
             return
         hwnd = int(self.winId())
         moved = win32_z_move(hwnd, HWND_TOPMOST,
@@ -804,8 +867,14 @@ class ReminderCard(HoverDriverMixin, QWidget):
         but asking Win32 unconditionally, every three seconds, is what put the
         card on top of its OWN «بعداً» menu. So the tick asks a narrower
         question first: is any other program's visible window above the card
-        and over its rect (``win32_covered_by_foreign``)? Only then is there a
-        band worth re-claiming.
+        and over its rect (``win32_cover_verdict``)? Only then is there a band
+        worth re-claiming.
+
+        A menu or one of the shell's flyouts above the card stands the tick
+        down even though it covers the card: climbing would put the card on
+        top of the menu the user just opened (the hidden-icons panel and
+        another app's tray menu are the reported cases). The skip names the
+        classes at DEBUG, and the next tick after they close resumes.
 
         Never while the card is ordered under the calendar
         (``order_below``) and never while a popup of the card's own is
@@ -814,9 +883,17 @@ class ReminderCard(HoverDriverMixin, QWidget):
         if (sys.platform != "win32" or self._below_calendar or self._popup_open
                 or not self.isVisible()):
             return
-        if not win32_covered_by_foreign(int(self.winId())):
+        verdict = win32_cover_verdict(int(self.winId()))
+        if verdict.shell_popups:
+            self._trace_zorder(verdict)
+            logger.debug(
+                "Reminder card keep-alive skipped: a shell popup or menu is "
+                "above it (%s)", ", ".join(verdict.shell_popups))
             return
-        self._claim_topmost()
+        if not verdict.foreign_cover:
+            self._trace_zorder(verdict)
+            return
+        self._claim_topmost(verdict)
 
     def _begin_card_popup(self) -> None:
         """Freeze the keep-alive while a popup of the card's own is open.
@@ -1048,6 +1125,7 @@ class ReminderCard(HoverDriverMixin, QWidget):
                 widget.deleteLater()
         for entry in self._entries:
             self.rows_layout.addWidget(entry)
+            entry.show()
             self._wire_entry(entry)
         self._fit_rows_height()
 
@@ -1097,13 +1175,55 @@ class ReminderCard(HoverDriverMixin, QWidget):
         contributes zero. Past the cap the viewport sits at the cap and
         the entries scroll.
         """
+        content = self._rows_content_height()
+        self.rows_scroll.setFixedHeight(min(self._rows_cap, content))
+        self._apply_card_size(self.layout().sizeHint().height())
+        self._fit_rows_width(content)
+
+    def _rows_content_height(self) -> int:
+        """The rows' own height, spacing included, measured off the entries.
+
+        Not the host's layout hint: a widget re-added through ``setParent`` /
+        ``addWidget`` still reads as hidden to its layout item until the
+        pending events settle, and an empty layout item contributes zero.
+        """
         content = 0
         for i, entry in enumerate(self._entries):
             if i:
                 content += self.rows_layout.spacing()
             content += entry.sizeHint().height()
-        self.rows_scroll.setFixedHeight(min(self._rows_cap, content))
-        self._apply_card_size(self.layout().sizeHint().height())
+        return content
+
+    def _sync_scrollbar_gap(self, _minimum: int, maximum: int) -> None:
+        gap = self.SCROLLBAR_GAP_PX if maximum > 0 else 0
+        self.rows_scroll.setViewportMargins(gap, 0, 0, 0)
+        self._fit_rows_width()
+
+    def _fit_rows_width(self, content_height: Optional[int] = None) -> None:
+        """Correct Qt's stale RTL content offset and row widths in this pass.
+
+        The host is sized to the measured content too. Leaving that to the
+        scroll area's own pass let a row swap lag one layout behind: the
+        content height then disagreed with the rows by that row's delta, and
+        the anchor a row list keeps through the swap jumped by it.
+        """
+        host = self.rows_scroll.widget()
+        if content_height is None:
+            content_height = self._rows_content_height()
+        height = max(content_height, self.rows_scroll.viewport().height())
+        host.resize(self.rows_scroll.viewport().width(), height)
+        host.move(0, host.y())
+        self.rows_layout.invalidate()
+        self.rows_layout.activate()
+        self.rows_layout.setGeometry(QRect(0, 0, self.rows_scroll.viewport().width(),
+                                           height))
+
+    def eventFilter(self, watched, event):
+        if ((watched is self.rows_scroll.viewport() and event.type() == QEvent.Type.Resize)
+                or (watched is self.rows_scroll.verticalScrollBar()
+                    and event.type() in (QEvent.Type.Show, QEvent.Type.Hide))):
+            self._fit_rows_width()
+        return super().eventFilter(watched, event)
 
     def _row_acked(self, ack_ids: list) -> None:
         # The user's own ack owns the card now: the snooze line's hold must
@@ -1153,7 +1273,7 @@ class ReminderCard(HoverDriverMixin, QWidget):
         from the line straight to its rows."""
         self._confirmation_active = False
         self._confirmation_ids = ()
-        self._confirmation_timer.stop()
+        self._confirmation_progress.stop()
         self._apply_confirmation_regions(False)
 
     def begin_snooze_confirmation(self, until: datetime, kind: str,
@@ -1181,7 +1301,7 @@ class ReminderCard(HoverDriverMixin, QWidget):
         self._confirmation_active = True
         self.confirmation_label.setText(snooze_confirmation_text(until, kind))
         self._set_confirmation_mode(True)
-        self._confirmation_timer.start(self.SNOOZE_CONFIRMATION_MS)
+        self._confirmation_progress.start(self.SNOOZE_CONFIRMATION_MS)
 
     def _begin_inline_confirmation(self, row: ReminderRow, until: datetime,
                                    kind: str, ids: Sequence[str]) -> None:
@@ -1240,7 +1360,7 @@ class ReminderCard(HoverDriverMixin, QWidget):
             return
         self._confirmation_active = False
         self._confirmation_ids = ()
-        self._confirmation_timer.stop()
+        self._confirmation_progress.stop()
         self._set_confirmation_mode(False)
         if not self._entries and self.isVisible():
             self.hide()
@@ -1321,3 +1441,4 @@ class ReminderCard(HoverDriverMixin, QWidget):
             scrollbar_stylesheet(palette))
         for entry in self._entries:
             entry.update_styles()
+        self.update()

@@ -318,10 +318,7 @@ def _tray_intended_ink_width(day_str, icon, em):
 
 
 def test_create_tray_pixmap_two_digit_days_stay_within_the_canvas(qapp):
-    """Pins TRAY_GLYPH_TO_ICON_RATIO: the ratio-chosen em must leave the widest
-    pair of digits at most sub-pixel ink beyond the canvas (the point-size era
-    clipped 23's outer tails), and the produced pixels must be the ratio em.
-    """
+    """Single-digit days keep the original design em while wide pairs fit."""
     load_fonts()
     if QFontInfo(QFont(APP_CONFIG.FONT_FAMILY)).family() != APP_CONFIG.FONT_FAMILY:
         pytest.skip("the bundled font is not available on this Qt platform")
@@ -331,10 +328,25 @@ def test_create_tray_pixmap_two_digit_days_stay_within_the_canvas(qapp):
             intended = _tray_intended_ink_width(to_persian_digits(day), icon, em)
             assert intended <= icon + 0.6, (
                 f"em {em} on a {icon}px canvas needs {intended:.2f}px for day {day}")
-    production = create_tray_pixmap("۲۳", "#FFFFFF").toImage()
-    replica = _paint_day("۲۳", production.width(),
+    production = create_tray_pixmap("۳", "#FFFFFF").toImage()
+    replica = _paint_day("۳", production.width(),
                          round(production.width() * TRAY_GLYPH_TO_ICON_RATIO))
     assert production == replica.toImage()
+
+
+@pytest.mark.parametrize("dpi", [96, 120])
+def test_tray_day_ink_keeps_a_clear_column_on_each_side(qapp, monkeypatch, dpi):
+    load_fonts()
+    class Screen:
+        def logicalDotsPerInch(self):
+            return dpi
+
+    monkeypatch.setattr(QApplication, "primaryScreen", staticmethod(Screen))
+    for day in range(1, 32):
+        image = create_tray_pixmap(to_persian_digits(day), "#FFFFFF").toImage()
+        for y in range(image.height()):
+            assert image.pixelColor(0, y).alpha() == 0, (day, y, "left")
+            assert image.pixelColor(image.width() - 1, y).alpha() == 0, (day, y, "right")
 
 
 
@@ -537,15 +549,21 @@ def test_a_mouse_press_clears_the_keyboard_ring(qtbot):
 
 
 def test_accent_button_stylesheet_carries_the_keyboard_only_ring(palette):
-    """C1 on the filled buttons: a transparent 1px base border (so the ring
-    never moves geometry) and a ``:focus`` clause gated on the keyboard
-    property - the ring rides the label's own polarity color on an accent
-    fill, where the accent itself is invisible."""
+    """Filled buttons reserve a visible two-pixel keyboard-only ring."""
     style = accent_button_stylesheet(palette)
-    assert "border: 1px solid transparent;" in style
+    assert "border: 2px solid transparent;" in style
     assert 'QPushButton[keyboardFocused="true"]:focus' in style
     ring_line = style.split("QPushButton[", 1)[1]
-    assert on_accent_text_color(palette["ACCENT_COLOR"]) in ring_line
+    ink = ring_line.split("border-color:", 1)[1].split(";", 1)[0].strip()
+    assert contrast_ratio(QColor(ink), QColor(palette["BACKGROUND_COLOR"])) >= 4.5
+
+
+def test_accent_button_focus_ring_contrasts_across_themes():
+    for theme, palette in THEMES.items():
+        style = accent_button_stylesheet(palette)
+        ring = style.split('QPushButton[keyboardFocused="true"]:focus', 1)[1]
+        ink = ring.split("border-color:", 1)[1].split(";", 1)[0].strip()
+        assert contrast_ratio(QColor(ink), QColor(palette["BACKGROUND_COLOR"])) >= 4.5, theme
 
 
 def test_danger_button_stylesheet_carries_the_keyboard_only_ring(palette):
@@ -1139,4 +1157,3 @@ def test_plain_menu_stylesheet_braces_balance(palette):
         sheet = plain_menu_stylesheet(palette, dividers=dividers, items=items)
         assert sheet.count("{") == sheet.count("}"), (dividers, items)
         assert "}}" not in sheet, (dividers, items)
-

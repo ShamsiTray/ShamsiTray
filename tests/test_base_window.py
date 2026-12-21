@@ -285,6 +285,47 @@ def test_the_outside_click_dismisses_again_once_the_sub_window_is_gone(
     assert not window.isVisible()
 
 
+def test_the_hidden_icons_flyout_counts_as_the_tray_click(qtbot, monkeypatch):
+    """A tray icon in the overflow is reached through the flyout, and that press
+    is what dismisses the popup - the cursor sits on the flyout's chevron, never
+    over the icon. The icon's click that follows is the same reach, so it must
+    complete the toggle rather than reopen what the reach just closed."""
+    window = _visible_window(qtbot, pinned=False)
+    window.cursor_over_tray_probe = lambda: False
+    monkeypatch.setattr(base_window_module,
+                        "win32_foreground_is_tray_flyout", lambda: True)
+
+    _lose_activation(window, monkeypatch)
+
+    # It still closes like any outside click - an unpinned popup left visible
+    # and inactive would never be dismissed again.
+    assert not window.isVisible()
+    assert window.consume_outside_click_dismissal() is True
+
+
+def test_the_flyout_reach_holds_longer_than_a_single_click(qtbot, monkeypatch):
+    """Two presses - the flyout, then the icon inside it - take longer than one,
+    so a slow aim at the open flyout's icon is still the same gesture."""
+    window = _visible_window(qtbot, pinned=False)
+    window.cursor_over_tray_probe = lambda: False
+    monkeypatch.setattr(base_window_module,
+                        "win32_foreground_is_tray_flyout", lambda: True)
+    _lose_activation(window, monkeypatch)
+    window._outside_dismissed_at -= 4   # seconds since the flyout's press
+
+    assert window.consume_outside_click_dismissal() is True
+
+
+def test_a_press_on_the_icon_itself_gets_no_longer_window(qtbot, monkeypatch):
+    """The longer reach belongs to the flyout alone: a press on the icon is one
+    click, and a marker seconds old must not swallow a later open."""
+    window = _visible_window(qtbot, pinned=False)
+    _lose_activation(window, monkeypatch)   # no probe: over-tray assumed
+    window._outside_dismissed_at -= 4
+
+    assert window.consume_outside_click_dismissal() is False
+
+
 def test_a_sub_window_closing_takes_the_popup_back_into_charge(qtbot, monkeypatch):
     """An ignored outside click leaves the popup visible and inactive, and an
     inactive popup never sees the activation change a later click produces.
@@ -379,6 +420,7 @@ def test_unpinning_a_popup_that_lost_activation_dismisses_it(qtbot, monkeypatch)
 
 
 def test_unpinning_an_active_popup_keeps_it_up_and_activated(qtbot, monkeypatch):
+    """The band moves on the live window, so the popup never loses activation."""
     window = _visible_window(qtbot)
     activated = []
     monkeypatch.setattr(window, "isActiveWindow", lambda: True)
@@ -387,9 +429,13 @@ def test_unpinning_an_active_popup_keeps_it_up_and_activated(qtbot, monkeypatch)
     window.set_always_on_top(False)
 
     assert window.isVisible()
-    # setWindowFlags drops activation, and an inactive popup is the state no
-    # click can dismiss, so the window is activated again.
-    assert activated == [1]
+    handle = window.windowHandle()
+    assert handle is not None
+    assert not handle.flags() & Qt.WindowType.WindowStaysOnTopHint
+    # The old hide/re-show dropped activation and had to take it back; the live
+    # handle move keeps it, so the popup is still the window a later click can
+    # dismiss and nothing needs re-activating.
+    assert activated == []
 
 
 def test_unpinning_an_ordinary_window_never_dismisses_it(qtbot, monkeypatch):

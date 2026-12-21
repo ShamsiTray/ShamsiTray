@@ -38,10 +38,10 @@ import math
 
 import jdatetime
 from pathlib import Path
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter
-from PySide6.QtWidgets import (QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
-                              QLineEdit, QPushButton, QStackedWidget, QVBoxLayout,
+from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel,
+                              QLineEdit, QStackedWidget, QVBoxLayout,
                               QWidget)
 
 from config import APP_CONFIG
@@ -56,7 +56,7 @@ from ui.widgets.reminder_controls import (REMINDER_DAILY_TEXT,
                                           reminder_chip_sentence)
 from ui.widgets.overlay_blocker import OverlayBlocker
 from ui.widgets.menu_widgets import paint_device_snapped_hairline
-from ui.widgets.tooltip import (CustomTooltip, HoverTooltipMixin, TooltipButton,
+from ui.widgets.tooltip import (CustomTooltip, FocusTooltipButton, HoverTooltipMixin,
                                 TooltipLabel)
 from ui.widgets.window_chrome import WindowTitleBar, apply_windows_styles
 from utils.ui_helpers import hover_border_color, mix_colors, muted_ink
@@ -72,11 +72,12 @@ from utils.event_io import (RECURRENCE_MONTHLY, RECURRENCE_NONE,
                             parse_event_key, recurrence_of_key,
                             truncate_preview)
 from utils.logger import setup_logging
-from utils.ui_helpers import (ReservedRailScrollArea, SCROLL_BOTTOM_PAD_PX,
+from utils.ui_helpers import (FocusRingButton, ReservedRailScrollArea, SCROLL_BOTTOM_PAD_PX, WorkAreaCombo,
                               accent_button_stylesheet, center_combo_items,
-                              combo_stylesheet, fit_combo_width,
-                              ghost_button_stylesheet, line_edit_stylesheet,
-                              scrollbar_stylesheet, set_popup_pixel_scroll)
+                              combo_stylesheet, fit_combo_width, focus_next_within,
+                              ghost_button_stylesheet, legible_on, line_edit_stylesheet,
+                              scrollbar_stylesheet, set_popup_pixel_scroll,
+                              window_height_for_screen)
 from .base_window import BaseFramelessWindow
 
 logger = setup_logging(__name__)
@@ -94,6 +95,15 @@ _TYPE_PAST = "past"  # «گذشته» filter value: only already-passed one-time
 # anyway: _show_custom_tooltip refuses to pop when the cursor is no longer
 # inside its widget, so a timer firing mid-scroll guards itself.
 SCROLL_SETTLE_MS = 200
+
+# The search box settles for this long before it rebuilds the list. Every
+# matching event costs one row widget, so rebuilding per keystroke froze input
+# for about two seconds at 1,000 events; a burst of typing now costs one
+# rebuild, on the pause.
+SEARCH_DEBOUNCE_MS = 150
+
+# The chosen fade applies to the whole spent chip against its row.
+SPENT_REMINDER_OPACITY = 0.55
 
 # Marker on rows whose one-time event is flagged to delete itself once its
 # date has passed (the «حذف پس از گذشت تاریخ» checkbox in the editor).
@@ -400,13 +410,14 @@ class EventRow(QFrame):
         text_box.addLayout(meta_row)
         row.addLayout(text_box, 1)
 
-        self.edit_button = TooltipButton(APP_CONFIG.FAS.FA_PEN)
+        self.edit_button = FocusTooltipButton(APP_CONFIG.FAS.FA_PEN)
         self.edit_button.setToolTip("ویرایش")
-        self.delete_button = TooltipButton(APP_CONFIG.FAS.FA_TRASH)
+        self.delete_button = FocusTooltipButton(APP_CONFIG.FAS.FA_TRASH)
         self.delete_button.setToolTip("حذف")
         for button in (self.edit_button, self.delete_button):
             button.setFixedSize(34, 34)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.installEventFilter(self)
             row.addWidget(button)
         # The buttons' own text is a private-use glyph, which is all a screen
         # reader could make of it; the name says what the icon means. The themed
@@ -433,6 +444,15 @@ class EventRow(QFrame):
         self.delete_button.clicked.connect(lambda: self.delete_requested.emit(self.key))
         self.update_styles()
 
+    def eventFilter(self, watched, event):
+        if (watched in (self.edit_button, self.delete_button)
+                and event.type() == QEvent.Type.KeyPress
+                and event.modifiers() == Qt.KeyboardModifier.NoModifier
+                and event.key() == Qt.Key.Key_Delete):
+            self.delete_requested.emit(self.key)
+            return True
+        return super().eventFilter(watched, event)
+
     def cancel_pending_tooltip(self):
         """Drop this row's tooltips; the list calls it whenever it scrolls."""
         for widget in self._tooltip_widgets:
@@ -440,9 +460,8 @@ class EventRow(QFrame):
 
     def update_styles(self):
         """Re-theme the row for the current palette: an expired row greys both
-        lines and greys the reminder chip whole (ink and fill), a spent
-        reminder (acked for its current occurrence) greys the chip's ink the
-        same way, a live one keeps the date span accented (plus the
+        lines, and an expired or acknowledged reminder fades the whole chip.
+        A live one keeps the date span accented (plus the
         auto-delete marker in the holiday tone), the hover border derives
         from this pack's own colours, and the delete glyph rides its
         matching red wash while the edit glyph stays neutral."""
@@ -476,25 +495,6 @@ class EventRow(QFrame):
                 f"<span style='color:{palette['GREY_COLOR']}'> · </span>"
                 f"<span style='color:{palette['HOLIDAY_COLOR']}'>{AUTO_DELETE_MARKER}</span>")
         if self._reminder is not None:
-            # The bell greys with the row or with the acked occurrence; the
-            # clock and the lead read the text colour until one of those -
-            # nothing inside the chip is muted while the reminder is live.
-            # The divider is the pack's own grey in every state. An expired
-            # row greys the whole chip together (ink and fill); an acked
-            # occurrence greys only the ink - the fill is chrome, like the
-            # row's own border, which does not grey either. The glyph's own
-            # family is named in the stylesheet: under Vazirmatn the
-            # fallback walk logs a DirectWrite raster-font failure per
-            # candidate.
-            # The fill is derived from the pack, not a stock key: the chip
-            # sits on the row's own INPUT_BG_COLOR fill, so no palette
-            # carries a fill that is already distinct and subtle on it.
-            # The live chip lifts toward the pack's text colour (the
-            # hover-border walk's same derive-from-the-pack idea); an
-            # expired row swaps the lift for a grey wash, so the whole
-            # chip reads spent with its ink. It is computed FIRST because
-            # the spent ink is floored against the fill it prints on, not
-            # against the row's.
             if self._expired:
                 fill = mix_colors(palette['INPUT_BG_COLOR'],
                                   palette['GREY_COLOR'], 0.12)
@@ -502,13 +502,16 @@ class EventRow(QFrame):
                 fill = mix_colors(palette['INPUT_BG_COLOR'],
                                   palette['TEXT_COLOR'], 0.07)
             spent = self._expired or self._reminder_acked
-            # A spent chip's clock and lead are normal-weight 12px text and
-            # take the text floor; the bell is a glyph and takes the
-            # large-text one.
             bell_color = (muted_ink(palette, fill, minimum=3.0) if spent
                           else palette['ACCENT_COLOR'])
             text_color = (muted_ink(palette, fill) if spent
                           else palette['TEXT_COLOR'])
+            divider_color = palette['GREY_COLOR']
+            if spent:
+                fill = mix_colors(row_fill, fill, SPENT_REMINDER_OPACITY)
+                bell_color = mix_colors(row_fill, bell_color, SPENT_REMINDER_OPACITY)
+                text_color = mix_colors(row_fill, text_color, SPENT_REMINDER_OPACITY)
+                divider_color = mix_colors(row_fill, divider_color, SPENT_REMINDER_OPACITY)
             self.bell_label.setStyleSheet(
                 f"font-family: '{APP_CONFIG.FONT_AWESOME_FAMILY}'; font-size: 12px; color: {bell_color};")
             self.clock_label.setStyleSheet(
@@ -517,10 +520,7 @@ class EventRow(QFrame):
                 f"font-family: '{font}'; font-size: 12px; color: {text_color};")
             self.meta_dot.setStyleSheet(
                 f"font-family: '{font}'; font-size: 12px; color: {palette['GREY_COLOR']};")
-            # The ink the chip paints over the divider slot reads the
-            # pack's own grey in every state; the paint happens in
-            # _ReminderChip.paintEvent, so the colour rides the chip.
-            self._reminder_chip._divider_color = QColor(palette['GREY_COLOR'])
+            self._reminder_chip._divider_color = QColor(divider_color)
             self._reminder_chip.update()
             self._reminder_chip.setStyleSheet(
                 f"QFrame#ReminderChip {{ border: none;"
@@ -543,14 +543,19 @@ class EventRow(QFrame):
 
         red = QColor(palette['HOLIDAY_COLOR'])
         red_hover = f"rgba({red.red()}, {red.green()}, {red.blue()}, 40)"
+        focus_ink = legible_on(palette['ACCENT_COLOR'], palette['INPUT_BG_COLOR'], 3.0)
         icon_base = (f"font-family: '{APP_CONFIG.FONT_AWESOME_FAMILY}'; font-size: 14px; "
-                     "border: none; border-radius: 17px; background: transparent;")
+                     "border: 1px solid transparent; border-radius: 17px; background: transparent;")
         self.edit_button.setStyleSheet(
             f"QPushButton {{ color: {palette['GREY_COLOR']}; {icon_base} }}"
-            f"QPushButton:hover {{ color: {palette['TEXT_COLOR']}; background-color: {palette['HOVER_BG']}; }}")
+            f"QPushButton:hover {{ color: {palette['TEXT_COLOR']}; background-color: {palette['HOVER_BG']}; }}"
+            f'QPushButton[keyboardFocused="true"]:focus {{ color: {palette["TEXT_COLOR"]}; '
+            f'background-color: {palette["HOVER_BG"]}; border-color: {focus_ink}; outline: none; }}')
         self.delete_button.setStyleSheet(
             f"QPushButton {{ color: {palette['HOLIDAY_COLOR']}; {icon_base} }}"
-            f"QPushButton:hover {{ background-color: {red_hover}; }}")
+            f"QPushButton:hover {{ background-color: {red_hover}; }}"
+            f'QPushButton[keyboardFocused="true"]:focus {{ background-color: {red_hover}; '
+            f'border-color: {focus_ink}; outline: none; }}')
 
 
 class EventManagerWindow(BaseFramelessWindow):
@@ -564,15 +569,17 @@ class EventManagerWindow(BaseFramelessWindow):
     # row open, the daily row visible) hints taller than the window itself,
     # and an edge-to-edge overlay would cover the window's drag strip and
     # read as a replacement window rather than a card. 8 is the thinnest
-    # margin that state allows: its fitted hint overflows the cap (S7
-    # removed the reserved limit line, whose row this margin once paid for)
-    # while the editor's own minimum stays below it.
+    # margin that state allows: its fitted hint overflows the cap (whose
+    # reserved limit line this margin once paid for) while the editor's own
+    # minimum stays below it.
     EDITOR_OVERLAY_MARGIN_PX = 8
+    EDITOR_PREFERRED_TOP_PX = 56
 
     def __init__(self, controller):
         super().__init__()
         self.controller = controller
         self._editing_key: Optional[str] = None
+        self._edit_return_focus = None
         # Date/recurrence the editor opened with, so a save that changed neither
         # can keep the stored key (and with it the recurring anchor).
         self._edit_initial: Optional[tuple] = None
@@ -593,19 +600,33 @@ class EventManagerWindow(BaseFramelessWindow):
         # fresh Python wrappers on every wheel step was most of the dismissal's
         # per-tick cost (see SCROLL_SETTLE_MS).
         self._rows: list = []
+        # What each built row was built from, so a settle can tell a row that
+        # still fits from one whose event or verdict moved under it.
+        self._row_states: dict = {}
         self._scrolling = False
         self._scroll_settle_timer = QTimer(self)
         self._scroll_settle_timer.setSingleShot(True)
         self._scroll_settle_timer.setInterval(SCROLL_SETTLE_MS)
         self._scroll_settle_timer.timeout.connect(self._on_scroll_settled)
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(SEARCH_DEBOUNCE_MS)
+        self._search_timer.timeout.connect(self.refresh_list)
         self.setWindowTitle("مدیریت رویدادها")
-        self.setFixedSize(self.WIDTH, self.HEIGHT)
+        self.setFixedSize(self.WIDTH, window_height_for_screen(self, self.HEIGHT))
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
 
         self._setup_ui()
         self.update_styles()
         self.refresh_list()
         apply_windows_styles(self)
+        self.set_keyboard_entry_seat(self.add_button)
+        self.add_keyboard_shortcut("Ctrl+F", self._focus_search_shortcut)
+        self.add_keyboard_shortcut("Ctrl+N", self._on_add_requested)
+
+    def _focus_search_shortcut(self):
+        if not self.event_input_widget.isVisible():
+            self.search_input.setFocus(Qt.FocusReason.ShortcutFocusReason)
 
     # --- UI construction ---
 
@@ -624,7 +645,7 @@ class EventManagerWindow(BaseFramelessWindow):
         # counter and the add button, so the content needs no repeated name of
         # its own (the window is titled in the taskbar and the tray menu row).
         self.count_label = QLabel("")
-        self.add_button = QPushButton("افزودن رویداد")
+        self.add_button = FocusRingButton("افزودن رویداد")
         self.add_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.add_button.clicked.connect(self._on_add_requested)
         self.title_bar.addWidget(self.count_label)
@@ -638,6 +659,7 @@ class EventManagerWindow(BaseFramelessWindow):
 
         filter_row = QHBoxLayout()
         self.search_input = QLineEdit()
+        self.search_input.setAccessibleName("جستجوی رویدادها")
         # Short placeholder: the bar shares the row with two combos and the
         # past-events checkbox, so the long caption got elided to a stub.
         self.search_input.setPlaceholderText("جستجو…")
@@ -648,10 +670,11 @@ class EventManagerWindow(BaseFramelessWindow):
         # LEFT, taking the placeholder with it.
         self.search_input.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignAbsolute)
-        self.search_input.textChanged.connect(self.refresh_list)
+        self.search_input.textChanged.connect(self._on_search_text_changed)
         filter_row.addWidget(self.search_input, 1)
 
-        self.month_combo = QComboBox()
+        self.month_combo = WorkAreaCombo()
+        self.month_combo.setAccessibleName("فیلتر ماه")
         self.month_combo.addItem("همه ماه‌ها", _MONTH_ANY)
         for i, name in enumerate(APP_CONFIG.PERSIAN_MONTHS, start=1):
             self.month_combo.addItem(name, i)
@@ -659,7 +682,8 @@ class EventManagerWindow(BaseFramelessWindow):
         self.month_combo.currentIndexChanged.connect(self.refresh_list)
         filter_row.addWidget(self.month_combo)
 
-        self.type_combo = QComboBox()
+        self.type_combo = WorkAreaCombo()
+        self.type_combo.setAccessibleName("فیلتر نوع رویداد")
         self.type_combo.addItem("همه انواع", None)
         self.type_combo.addItem(recurrence_label(RECURRENCE_NONE), RECURRENCE_NONE)
         self.type_combo.addItem(recurrence_label(RECURRENCE_MONTHLY), RECURRENCE_MONTHLY)
@@ -702,6 +726,9 @@ class EventManagerWindow(BaseFramelessWindow):
         self.rows_layout.addStretch(1)
 
         self.scroll_area = ReservedRailScrollArea()
+        # The list is a container, not a control: with focusable row buttons
+        # inside it, a Tab stop here would land on empty chrome.
+        self.scroll_area.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll_area.setWidget(self.list_container)
@@ -724,8 +751,8 @@ class EventManagerWindow(BaseFramelessWindow):
         footer_row = QHBoxLayout()
         # Deliberately text-only buttons: icon attempts here looked bad on
         # Windows, and the labels say everything.
-        self.export_button = QPushButton("خروجی گرفتن")
-        self.import_button = QPushButton("وارد کردن")
+        self.export_button = FocusRingButton("خروجی گرفتن")
+        self.import_button = FocusRingButton("وارد کردن")
         self.import_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.export_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.import_button.clicked.connect(self._on_import)
@@ -767,6 +794,7 @@ class EventManagerWindow(BaseFramelessWindow):
         if self.event_input_widget.isVisible():
             self.event_input_widget.hide()
         self._editing_key = None
+        self._edit_return_focus = None
         self.overlay_blocker.hide()
         super().hideEvent(event)
 
@@ -807,10 +835,15 @@ class EventManagerWindow(BaseFramelessWindow):
             APP_CONFIG.EVENTS_SHOW_PAST_SETTING_KEY, checked)
         self.refresh_list()
 
+    def _on_search_text_changed(self, _text: str = ""):
+        """Wait for the typing to pause; the settle does the one rebuild."""
+        self._search_timer.start()
+
     def refresh_list(self):
-        """Rebuild the event rows from the live store, applying search + filters."""
-        # The rows about to be rebuilt may be the ones a hover tooltip belongs
-        # to; a row that is deleted would otherwise leave its tooltip floating.
+        """Bring the rows in line with the live store, the filters and the query."""
+        self._search_timer.stop()
+        # The rows about to leave may be the ones a hover tooltip belongs to; a
+        # row that is deleted would otherwise leave its tooltip floating.
         self._dismiss_row_tooltips()
         # Both sides of the comparison are normalized: pasting Arabic-Indic digits or
         # typing Arabic yeh/kaf must find the stored Persian text instead of
@@ -818,23 +851,12 @@ class EventManagerWindow(BaseFramelessWindow):
         search_text = normalize_search_text(self.search_input.text().strip())
         selected_month = self.month_combo.currentData()
         selected_type = self.type_combo.currentData()
-        while self.rows_layout.count() > 1:
-            item = self.rows_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                # The same immediate-leave rule as the viewer's rebuild keeps
-                # stale rows out of the child list: PySide6 holds a
-                # deleteLater() widget parented a full loop turn longer than
-                # PyQt6.
-                widget.hide()
-                widget.setParent(None)
-                widget.deleteLater()
-        self._rows = []
 
         today = jdatetime.date.today()
         acked_ids = self.controller.reminder_acked_ids()
         show_past = self.past_checkbox.isChecked()
-        shown = 0
+        target = []
+        states = {}
         for key in events_sorted_by_next_occurrence(self.user_events):
             entry = self.user_events[key]
             recurrence = recurrence_of_key(key)
@@ -863,15 +885,15 @@ class EventManagerWindow(BaseFramelessWindow):
                     continue
             if is_expired and not show_past and selected_type != _TYPE_PAST:
                 continue
-            row = EventRow(key, entry, is_expired,
-                           reminder_acked=occurrence_acked(key, entry, acked_ids,
-                                                           today=today),
-                           today=today)
-            row.edit_requested.connect(self._on_edit_requested)
-            row.delete_requested.connect(self._on_delete_requested)
-            self.rows_layout.insertWidget(self.rows_layout.count() - 1, row)
-            self._rows.append(row)
-            shown += 1
+            target.append(key)
+            states[key] = (entry, is_expired,
+                           occurrence_acked(key, entry, acked_ids, today=today),
+                           today)
+
+        self._sync_rows(target, states, today)
+        shown = len(target)
+
+        self._chain_row_actions()
 
         total = len(self.user_events)
         # An unchecked show-past filter DOES hide rows, so it counts as narrowing -
@@ -900,6 +922,65 @@ class EventManagerWindow(BaseFramelessWindow):
         # in-date row expired and a spent row's chip grey with no store
         # change, so the snapshot must carry the date beside the stores.
         self._built_today = today
+
+    def _sync_rows(self, target, states, today):
+        """Bring the row widgets in line with ``target``, reusing what still fits.
+
+        The target is a subsequence of the store's sorted keys, so the new list
+        keeps the old order: a row whose event and verdict did not change is
+        moved to its index instead of being destroyed and rebuilt. Rebuilding
+        every match is what made typing in the search box freeze - one widget
+        per event, per keystroke.
+        """
+        existing = {row.key: row for row in self._rows}
+        previous = self._row_states
+        rows = []
+        for key in target:
+            state = states[key]
+            row = existing.get(key)
+            if row is not None and previous.get(key) == state:
+                rows.append(row)
+                continue
+            if row is not None:
+                self._detach_row(row)
+            row = EventRow(key, state[0], state[1], reminder_acked=state[2],
+                           today=today)
+            row.edit_requested.connect(self._on_edit_requested)
+            row.delete_requested.connect(self._on_delete_requested)
+            rows.append(row)
+        for key, row in existing.items():
+            if key not in states:
+                self._detach_row(row)
+        for index, row in enumerate(rows):
+            item = self.rows_layout.itemAt(index)
+            if item is not None and item.widget() is row:
+                continue
+            self.rows_layout.removeWidget(row)
+            self.rows_layout.insertWidget(index, row)
+        self._rows = rows
+        self._row_states = {key: states[key] for key in target}
+
+    def _detach_row(self, row) -> None:
+        # The same immediate-leave rule as the viewer's rebuild keeps stale
+        # rows out of the child list: PySide6 holds a deleteLater() widget
+        # parented a full loop turn longer than PyQt6.
+        row.hide()
+        self.rows_layout.removeWidget(row)
+        row.setParent(None)
+        row.deleteLater()
+
+    def _chain_row_actions(self) -> None:
+        """Keep import/export reachable before a potentially long list of actions."""
+        self.chain_tab_order(self.add_button, self.search_input, self.month_combo,
+                             self.type_combo, self.past_checkbox, self.scroll_area,
+                             self.export_button, self.import_button)
+        previous = self.import_button
+        for row in self._rows:
+            for button in (row.edit_button, row.delete_button):
+                QWidget.setTabOrder(previous, button)
+                previous = button
+        self.chain_tab_order(previous, self.title_bar.minimize_button,
+                             self.title_bar.exit_button)
 
     def _on_list_scrolled(self):
         """Run the row-tooltip dismissal once per scroll gesture.
@@ -949,9 +1030,9 @@ class EventManagerWindow(BaseFramelessWindow):
         from the key, so a recurring event is asked about as its whole series
         rather than as the single row it was reached from."""
         text = str(self.user_events[key].get("text", ""))
-        preview = truncate_preview(text)
         return ConfirmDialog.ask(
-            self, "حذف رویداد", delete_confirmation_message([key]), detail=preview,
+            self, "حذف رویداد", delete_confirmation_message([key]), detail=text,
+            event_preview=True,
             confirm_text="حذف", cancel_text="انصراف", danger=True)
 
     def _on_delete_requested(self, key: str):
@@ -971,6 +1052,7 @@ class EventManagerWindow(BaseFramelessWindow):
         """Open the same editor the calendar uses, plus a date picker row."""
         if self.event_input_widget.isVisible():
             return
+        self._edit_return_focus = None
         self._editing_key = None
         self._edit_initial = None
         self.event_input_widget.set_title("افزودن رویداد جدید")
@@ -987,31 +1069,34 @@ class EventManagerWindow(BaseFramelessWindow):
         self._fit_event_editor_overlay()
         self.event_input_widget.show()
         self.event_input_widget.raise_()
+        self.event_input_widget.focus_entry()
+
+    def focusNextPrevChild(self, forward):
+        if self.event_input_widget.isVisible():
+            return focus_next_within(self.event_input_widget, forward)
+        return super().focusNextPrevChild(forward)
 
     def _fit_event_editor_overlay(self):
-        """Size the editor overlay from the editor's own size hint.
-
-        The overlay's height follows the reminder block (the toggle grows
-        and shrinks it), centered in the window. The honest widest state -
-        reminder on, the custom lead row open, the daily row visible -
-        hints TALLER than the window itself, so the fit is capped to the
-        window minus a margin on every side: the stretch-priority text
-        box sheds its height before any other row compresses (it reaches
-        its floor first, and the editor's own minimum stays below the
-        cap - S7 removed the reserved limit line). Idempotent by
-        construction - a re-fit to the same hint lands on the same
-        geometry, which is what keeps toggle on/off cycles drift-free."""
+        """Prefer the lower anchor, moving up only when the content needs room."""
         editor = self.event_input_widget
         width = self.width() - 60
-        needed = min(editor.fitted_height(width),
-                     self.height() - 2 * self.EDITOR_OVERLAY_MARGIN_PX)
+        margin = self.EDITOR_OVERLAY_MARGIN_PX
+        cap = self.height() - 2 * margin
+        editor.constrain_wide_text_box(cap)
+        height = min(cap, editor.fitted_height(width))
         x = (self.width() - width) // 2
-        y = (self.height() - needed) // 2
-        editor.setGeometry(x, y, width, int(needed))
+        y = min(self.EDITOR_PREFERRED_TOP_PX, self.height() - margin - height)
+        editor.setGeometry(x, y, width, int(height))
 
     def _on_edit_requested(self, key: str):
         if key not in self.user_events or self.event_input_widget.isVisible():
             return
+        # Only a keyboard open owes the row its focus back: the pointer is
+        # still where the user left it, and moving focus there would fight it.
+        self._edit_return_focus = next(
+            ((key, index) for index, row in enumerate(self._rows)
+             if row.key == key and row.edit_button._keyboard_focused
+             and row.edit_button.hasFocus()), None)
         self._editing_key = key
         self._edit_initial = None
         entry = self.user_events[key]
@@ -1111,7 +1196,8 @@ class EventManagerWindow(BaseFramelessWindow):
                         "not saving the edit.")
             return
 
-        self._hide_event_input_widget()
+        return_focus = self._edit_return_focus
+        self._hide_event_input_widget(restore_focus=False)
         replace_keys = list(collisions)
         if editing_key is not None and new_key != editing_key:
             replace_keys.append(editing_key)
@@ -1131,6 +1217,10 @@ class EventManagerWindow(BaseFramelessWindow):
             if normalized is not None:
                 self.controller.note_reminder_prefill(normalized)
             self.events_changed.emit()
+            if return_focus:
+                # A save that re-keys the event still lands on the same row.
+                return_focus = (new_key, return_focus[1])
+        self._restore_edit_focus(return_focus)
 
     def _colliding_keys(self, new_key: str, exclude: Optional[str] = None) -> list:
         """Stored keys other than ``exclude`` that show on a date ``new_key`` shows on."""
@@ -1153,11 +1243,25 @@ class EventManagerWindow(BaseFramelessWindow):
             self, "رویداد تکراری", message, detail="\n".join(texts),
             confirm_text="جایگزینی", cancel_text="انصراف", danger=False)
 
-    def _hide_event_input_widget(self):
+    def _hide_event_input_widget(self, restore_focus=True):
+        return_focus = self._edit_return_focus
+        self._edit_return_focus = None
         self._editing_key = None
         self._edit_initial = None
         self.event_input_widget.hide()
         self.overlay_blocker.hide()
+        if restore_focus:
+            self._restore_edit_focus(return_focus)
+
+    def _restore_edit_focus(self, target):
+        """Hand the keyboard back to the row the editor was opened from."""
+        if not target or not self._rows or not self.isVisible():
+            return
+        key, index = target
+        row = next((row for row in self._rows if row.key == key),
+                   self._rows[min(index, len(self._rows) - 1)])
+        self.scroll_area.ensureWidgetVisible(row)
+        row.edit_button.setFocus(Qt.FocusReason.ShortcutFocusReason)
 
     def _on_import(self):
         if self._import_events_from_dialog(parent=self):

@@ -11,10 +11,11 @@ from typing import Optional
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont, QMovie
-from PySide6.QtWidgets import QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from config import APP_CONFIG
 from utils.logger import setup_logging
+from utils.ui_helpers import FocusRingButton
 from ui.widgets.window_chrome import apply_windows_styles
 from .base_window import BaseFramelessWindow
 
@@ -26,11 +27,16 @@ class TutorialWindow(BaseFramelessWindow):
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self.setWindowTitle("Welcome Guide")
+        # Pinned rather than inherited: the app is RTL throughout, and a parent
+        # that ever flipped its own direction must not turn this window around.
+        self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        self.setWindowTitle("خوش آمدید")
+        self.setAccessibleName("خوش آمدید")
         self.setFixedSize(500, 365)
         self._setup_ui()
         self.update_styles()
         apply_windows_styles(self)
+        self.set_keyboard_entry_seat(self.close_button)
 
     def _setup_ui(self):
         main_layout = QVBoxLayout(self)
@@ -47,7 +53,7 @@ class TutorialWindow(BaseFramelessWindow):
         self._load_gif()
 
         main_layout.addStretch(1)
-        self.close_button = QPushButton("بستن آموزش")
+        self.close_button = FocusRingButton("بستن آموزش")
         self.close_button.clicked.connect(self._close_tutorial)
         main_layout.addWidget(self.close_button)
 
@@ -59,7 +65,7 @@ class TutorialWindow(BaseFramelessWindow):
         gif_path = str(APP_CONFIG.TUTORIAL_GIF_PATH)
         if not os.path.exists(gif_path):
             logger.error(f"Tutorial GIF not found: {gif_path}")
-            self.gif_label.setText("GIF file not found.")
+            self.gif_label.setText("تصویر آموزش پیدا نشد.")
             return
 
         self.movie = QMovie(gif_path)
@@ -79,6 +85,21 @@ class TutorialWindow(BaseFramelessWindow):
         self.message_label.setStyleSheet(f"color: {palette['TEXT_COLOR']};")
         self.close_button.setFixedHeight(50)
         self.close_button.setStyleSheet(accent_button_stylesheet(palette, font_size=16))
+        if getattr(self, "movie", None) is not None:
+            self.gif_label.setMinimumSize(self.movie.frameRect().size())
+        layout = self.layout()
+        self.setFixedHeight(max(365, layout.heightForWidth(self.width())))
+
+    def showEvent(self, event):
+        # hideEvent tears the movie down on every close path, so a window that
+        # is shown again (the manager's «showNormal» restore, or a second open)
+        # must build a running one instead of leaving the label on the last
+        # frame it painted before the hide.
+        super().showEvent(event)
+        if getattr(self, "movie", None) is None:
+            self._load_gif()
+            if getattr(self, "movie", None) is not None:
+                self.gif_label.setMinimumSize(self.movie.frameRect().size())
 
     def hideEvent(self, event):
         # Tearing the movie down in hideEvent covers every close path: cleaning
@@ -92,3 +113,10 @@ class TutorialWindow(BaseFramelessWindow):
 
     def _close_tutorial(self):
         self.close()  # hideEvent performs the movie teardown
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Escape, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.close()
+            event.accept()
+            return
+        super().keyPressEvent(event)

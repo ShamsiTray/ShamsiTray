@@ -45,32 +45,41 @@ def restore_active_palette():
     ``DARK_PALETTE`` and the gallery's registry palettes honest.
     """
     before = Config.current_palette
+    _drop_instance_palette()
     yield
     Config.current_palette = before
+    _drop_instance_palette()
+
+
+def _drop_instance_palette():
+    """Never let ``APP_CONFIG.current_palette`` be an INSTANCE attribute.
+
+    ``set_theme`` writes the class attribute; a test that restores the palette
+    with ``APP_CONFIG.current_palette = ...`` writes an instance one instead,
+    which shadows the class attribute for the rest of the session. Every later
+    read then answers the frozen palette while the widgets are styled with the
+    live one - invisible on a host whose system theme matches the frozen value
+    (dark, in the developer's case) and fatal on a light host, where a row
+    renders one pack while the assertion beside it names the other. Dropping
+    the instance entry restores the one read path.
+    """
+    APP_CONFIG.__dict__.pop("current_palette", None)
 
 
 @pytest.fixture(autouse=True)
 def no_stray_network_checks(monkeypatch):
-    """Keep scheduled auto update checks off the real network in tests.
+    """Keep the scheduled first auto update check off the real network in tests.
 
-    Every tray boot schedules ``QTimer.singleShot(30000, _auto_check_updates)``.
-    In a long suite those stray timers fire mid-run with an empty "last check"
-    stamp, and the check would contact api.github.com for real - slow (and
-    sandbox-hostile). Tests exercise ``_auto_check_updates`` directly with
-    stubbed checkers, so the scheduled call is dropped outright.
+    Every tray boot arms its first automatic check as the tray's own child
+    timer (R13-67). In a long suite that timer could fire mid-run with an empty
+    "last check" stamp, and the check would contact api.github.com for real -
+    slow (and sandbox-hostile). The delay is parked far past any test's
+    lifetime; tests exercise ``_auto_check_updates`` directly with stubbed
+    checkers, and a test that inspects the kickoff re-patches the delay.
     """
-    from PySide6.QtCore import QTimer
-
     import core.app_controller as controller
 
-    real_single_shot = QTimer.singleShot
-
-    def guarded_single_shot(ms, callback, *args, **kwargs):
-        if ms >= 30000 and getattr(callback, "__name__", "") == "_auto_check_updates":
-            return None  # scheduled auto check: dropped under pytest
-        return real_single_shot(ms, callback, *args, **kwargs)
-
-    monkeypatch.setattr(controller.QTimer, "singleShot", guarded_single_shot)
+    monkeypatch.setattr(controller, "AUTO_CHECK_KICKOFF_MS", 1_000_000_000)
 
 
 @pytest.fixture(autouse=True)
@@ -80,9 +89,6 @@ def redirect_boot_failure_log(tmp_path, monkeypatch):
 
     monkeypatch.setattr(pc, "boot_log_path",
                         lambda: tmp_path / pc.BOOT_LOG_NAME)
-
-
-@pytest.fixture(autouse=True)
 def silent_reminder_pings(monkeypatch):
     """Keep the reminder card's ping off the host audio in tests.
 
@@ -95,6 +101,22 @@ def silent_reminder_pings(monkeypatch):
     import core.app_controller as controller
 
     monkeypatch.setattr(controller, "play_reminder_sound", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def no_real_shell_focus(monkeypatch):
+    """Pin the "did the tray flyout take the foreground?" query to False.
+
+    That query reads the real desktop, and a popup dismissal test must not
+    depend on whatever happens to hold focus on the developer's machine (a
+    console running the suite sits there, and on another host it could be the
+    shell's own flyout). Tests that pin the flyout verdict patch the seam
+    themselves.
+    """
+    import ui.windows.base_window as base_window_module
+
+    monkeypatch.setattr(base_window_module,
+                        "win32_foreground_is_tray_flyout", lambda: False)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -238,6 +260,32 @@ def tray(qtbot, user_data, fake_startup_registry):
     # holding bound callbacks, and the boot timer it schedules can fire inside a
     # LATER test's event loop.
     QCoreApplication.instance().removeNativeEventFilter(icon.event_filter)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def stylesheet_guard_seam():
+    """The suite styles through the guard the app installs at boot.
+
+    ``main()`` patches ``QWidget.setStyleSheet`` before any widget exists, so
+    every window in a real run is styled through it. Installing it for the
+    whole session keeps the styling behavior the suite pins identical to the
+    app's; a test that patches the seam its own way restores it (see
+    ``restore_stylesheet_seam``).
+    """
+    from utils.stylesheet_guard import install_stylesheet_guard
+
+    install_stylesheet_guard()
+    yield
+
+
+@pytest.fixture(autouse=True)
+def restore_stylesheet_seam():
+    """Re-assert the app's seam after a test that removed or replaced it."""
+    yield
+    from utils import stylesheet_guard
+
+    if not stylesheet_guard.is_installed():
+        stylesheet_guard.install_stylesheet_guard()
 
 
 @pytest.fixture(autouse=True)

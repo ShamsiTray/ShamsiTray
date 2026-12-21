@@ -95,6 +95,100 @@ def _boot_due(icon):
     return icon.reminder_card._rows[0]
 
 
+def test_gallery_theme_commit_restyles_a_visible_reminder(due_tray):
+    due_tray._gallery_commit_theme("dark")
+    row = _boot_due(due_tray)
+    card = due_tray.reminder_card
+    before = card.header_label.styleSheet()
+    due_tray._gallery_commit_theme("catppuccin_latte")
+    palette = APP_CONFIG.get_current_palette()
+    assert palette["TEXT_COLOR"] in card.header_label.styleSheet()
+    assert palette["TEXT_COLOR"] in row.text_label.styleSheet()
+    assert card.header_label.styleSheet() != before
+
+
+def test_hidden_reminder_uses_new_theme_when_it_surfaces(due_tray):
+    due_tray._gallery_commit_theme("dark")
+    row = _boot_due(due_tray)
+    card = due_tray.reminder_card
+    card.hide()
+    due_tray._gallery_commit_theme("catppuccin_latte")
+    due_tray._evaluate_reminders()
+    assert card.isVisible()
+    assert APP_CONFIG.get_current_palette()["TEXT_COLOR"] in card.header_label.styleSheet()
+    assert APP_CONFIG.get_current_palette()["TEXT_COLOR"] in row.text_label.styleSheet()
+
+
+def test_snoozed_reminder_returns_in_the_new_theme(due_tray, monkeypatch, qtbot):
+    due_tray._gallery_commit_theme("dark")
+    row = _boot_due(due_tray)
+    card = due_tray.reminder_card
+    monkeypatch.setattr(ReminderCard, "SNOOZE_CONFIRMATION_MS", 30)
+    due_tray._snooze_reminder(list(row.ids), engine.SNOOZE_MINUTES_KIND)
+    qtbot.waitUntil(lambda: not card.isVisible(), timeout=1000)
+    due_tray._gallery_commit_theme("catppuccin_latte")
+    monkeypatch.setattr(due_tray, "_reminder_now",
+                        lambda: FAKE_NOW + datetime.timedelta(minutes=10))
+    due_tray._evaluate_reminders()
+    assert card.isVisible()
+    palette = APP_CONFIG.get_current_palette()
+    assert palette["TEXT_COLOR"] in card.header_label.styleSheet()
+    assert palette["TEXT_COLOR"] in card._rows[0].text_label.styleSheet()
+
+
+@pytest.mark.parametrize("shape", ["inline", "single"])
+def test_hidden_snooze_confirmation_is_restyled(make_tray, monkeypatch, shape):
+    events = {DUE_KEY: _due_event()}
+    if shape == "inline":
+        events[AHEAD_KEY] = _due_event(reminder=AHEAD_REMINDER, text="Bank")
+    icon = make_tray(events)
+    monkeypatch.setattr(icon, "_reminder_now", lambda: FAKE_NOW)
+    icon._gallery_commit_theme("dark")
+    icon._on_reminder_startup_check()
+    card = icon.reminder_card
+    icon._snooze_reminder(list(card._rows[0].ids), engine.SNOOZE_MINUTES_KIND)
+    line = next((entry for entry in card._entries if isinstance(entry, SnoozeConfirmation)), None)
+    label = line.label if shape == "inline" else card.confirmation_label
+    card.hide()
+    icon._gallery_commit_theme("catppuccin_latte")
+    assert APP_CONFIG.get_current_palette()["TEXT_COLOR"] in label.styleSheet()
+
+
+@pytest.mark.parametrize("shape", ["inline", "single"])
+def test_undo_press_survives_expiry_on_the_real_card(make_tray, monkeypatch, qtbot, shape):
+    events = {DUE_KEY: _due_event()}
+    if shape == "inline":
+        events[AHEAD_KEY] = _due_event(reminder=AHEAD_REMINDER, text="Bank")
+    icon = make_tray(events)
+    monkeypatch.setattr(icon, "_reminder_now", lambda: FAKE_NOW)
+    monkeypatch.setattr(ReminderCard, "SNOOZE_CONFIRMATION_MS", 350)
+    icon._on_reminder_startup_check()
+    card = icon.reminder_card
+    target = card._rows[0]
+    target_key = target.key
+    icon._snooze_reminder(list(target.ids), engine.SNOOZE_MINUTES_KIND)
+    line = next((entry for entry in card._entries if isinstance(entry, SnoozeConfirmation)), None)
+    button = line.undo_button if shape == "inline" else card.undo_snooze_button
+    QTest.mousePress(button, Qt.MouseButton.LeftButton)
+    qtbot.wait(500)
+    assert card.isVisible()
+    if shape == "inline":
+        assert line in card._entries
+    else:
+        assert card._confirmation_active
+    QTest.mouseRelease(button, Qt.MouseButton.LeftButton)
+    assert any(row.key == target_key for row in card._rows)
+
+
+def test_hovering_undo_does_not_hold_the_real_card_open(due_tray, monkeypatch, qtbot):
+    row = _boot_due(due_tray)
+    monkeypatch.setattr(ReminderCard, "SNOOZE_CONFIRMATION_MS", 120)
+    due_tray._snooze_reminder(list(row.ids), engine.SNOOZE_MINUTES_KIND)
+    card = due_tray.reminder_card
+    QTest.mouseMove(card.undo_snooze_button, card.undo_snooze_button.rect().center())
+    qtbot.waitUntil(lambda: not card.isVisible(), timeout=1000)
+
+
 # --- the ack store ---------------------------------------------------------------
 
 def test_stored_ack_silences_the_row(due_tray):
@@ -155,11 +249,13 @@ def _bell_color(row):
 
 
 def _acked_bell_ink():
-    """The spent bell's ink: the pack's grey floored against the chip's
-    live fill - the ground the glyph actually prints on."""
+    """The acknowledged bell uses the chosen whole-chip fade."""
+    from ui.windows.event_manager_window import SPENT_REMINDER_OPACITY
+
     palette = APP_CONFIG.current_palette
     fill = mix_colors(palette["INPUT_BG_COLOR"], palette["TEXT_COLOR"], 0.07)
-    return muted_ink(palette, fill, minimum=3.0)
+    return mix_colors(palette["INPUT_BG_COLOR"], muted_ink(palette, fill, minimum=3.0),
+                      SPENT_REMINDER_OPACITY)
 
 
 def test_an_ack_write_refreshes_the_open_manager_only_on_change(make_tray,
@@ -1365,22 +1461,26 @@ class _ZSeam:
 
 
 def _z_seam(monkeypatch, platform="win32", ok=True, has_style=True,
-            covered=True):
+            covered=True, shell_popups=()):
     """Inject a recording typed-Z seam, the platform verdict and the
-    covered-by-another-program verdict."""
+    covered-by-another-program verdict (with any shell popups above the
+    card)."""
     seam = _ZSeam(ok=ok, has_style=has_style)
     seam.covered = covered
+    seam.shell_popups = shell_popups
     seam.cover_calls = []
 
-    def covered_by_foreign(hwnd):
+    def cover_verdict(hwnd):
         seam.cover_calls.append(hwnd)
-        return seam.covered
+        return reminder_card_module.CoverVerdict(
+            foreign_cover=seam.covered,
+            shell_popups=tuple(seam.shell_popups))
 
     monkeypatch.setattr(reminder_card_module, "win32_z_move", seam.move)
     monkeypatch.setattr(reminder_card_module, "win32_has_topmost_style",
                         seam.style)
-    monkeypatch.setattr(reminder_card_module, "win32_covered_by_foreign",
-                        covered_by_foreign)
+    monkeypatch.setattr(reminder_card_module, "win32_cover_verdict",
+                        cover_verdict)
     monkeypatch.setattr(reminder_card_module, "sys",
                         types.SimpleNamespace(platform=platform))
     return seam
@@ -2003,10 +2103,11 @@ def test_farda_on_a_chain_day_snoozes_the_group_and_tomorrow_is_one_row(
     assert back.late_label.text() == ""
 
 
-def test_a_real_menu_click_snoozes_the_row(qtbot, due_tray):
+@pytest.mark.parametrize("activation", ["mouse", "space"])
+def test_a_real_menu_click_snoozes_the_row(qtbot, due_tray, activation):
     """The real input path, end to end: a mouse click on the «بعداً» button,
-    the menu's real exec loop, a mouse click on the action's own rect - the
-    choice must reach the controller through the card's signal and store a
+    then a mouse click or Space in the menu's real exec loop. The choice
+    must reach the controller through the card's signal and store a
     snooze. The signal once died between the card and the controller (the
     connection was never wired), which direct `_snooze_reminder` calls in
     tests could never catch."""
@@ -2035,9 +2136,13 @@ def test_a_real_menu_click_snoozes_the_row(qtbot, due_tray):
         if menu is None:
             return
         action = next(a for a in menu.actions() if a.text())
-        QTest.mouseClick(menu, Qt.MouseButton.LeftButton,
-                         Qt.KeyboardModifier.NoModifier,
-                         menu.actionGeometry(action).center())
+        if activation == "mouse":
+            QTest.mouseClick(menu, Qt.MouseButton.LeftButton,
+                             Qt.KeyboardModifier.NoModifier,
+                             menu.actionGeometry(action).center())
+        else:
+            menu.setActiveAction(action)
+            QTest.keyClick(menu, Qt.Key.Key_Space)
 
     timer = QTimer(card)
     timer.setSingleShot(True)
@@ -2673,6 +2778,9 @@ def test_the_confirmation_owns_the_card_alone(qtbot):
     assert card.confirmation_glyph.isVisibleTo(card)
     assert card.confirmation_label.isVisibleTo(card)
     assert card.undo_snooze_button.isVisibleTo(card)
+    assert card._confirmation_progress.active
+    assert card._confirmation_progress.isVisibleTo(card)
+    assert not card._confirmation_progress.inline
     assert card.height() < full_height
     assert card.height() == card.layout().sizeHint().height()
     # The row's reading order: the clock glyph opens it and the button
@@ -2790,6 +2898,8 @@ def test_the_confirmation_replaces_only_the_snoozed_row(make_tray, monkeypatch,
     line = card._entries[0]
     assert isinstance(line, SnoozeConfirmation)
     assert line.isVisibleTo(card)
+    assert line.progress.active and line.progress.inline
+    assert line.progress.geometry() == line.rect()
     assert line.mapTo(card, QPoint(0, 0)).y() == snoozed_top
     assert line.height() == snoozed_height
     assert line.label.text() == "تا ۱۲:۱۰ به تعویق افتاد"
@@ -2846,7 +2956,7 @@ def test_two_snoozes_get_independent_confirmations(make_tray, monkeypatch,
     assert card.row_count() == 2
     assert [row.key for row in card._rows] == [first_row.key, second_row.key]
     assert card._entries == list(card._rows)
-    assert pings == [1, 1]
+    assert pings == []
 
 
 def test_a_row_firing_mid_hold_ends_the_line_at_once(make_tray, monkeypatch):
@@ -3000,11 +3110,39 @@ def test_the_expired_in_place_confirmation_reanchors_the_card(
     assert card.y() >= work.top()
 
 
+def test_undo_snooze_restores_the_row_without_playing_a_sound(due_tray, monkeypatch):
+    row = _boot_due(due_tray)
+    due_tray._snooze_reminder(list(row.ids), engine.SNOOZE_MINUTES_KIND)
+    card = due_tray.reminder_card
+    pings = _watch_pings(monkeypatch)
+    QTest.mouseClick(card.undo_snooze_button, Qt.MouseButton.LeftButton)
+    assert card.row_count() == 1
+    assert card._rows[0].ids == row.ids
+    assert due_tray._read_snoozes() == {}
+    assert pings == []
+
+
+def test_undo_does_not_silence_a_different_new_reminder(make_tray, monkeypatch):
+    icon = make_tray({
+        DUE_KEY: _due_event(),
+        AHEAD_KEY: _due_event(reminder={"days_before": 1, "time": "12:01"},
+                              text="Bank"),
+    })
+    monkeypatch.setattr(icon, "_reminder_now", lambda: FAKE_NOW)
+    row = _boot_due(icon)
+    icon._snooze_reminder(list(row.ids), engine.SNOOZE_MINUTES_KIND)
+    pings = _watch_pings(monkeypatch)
+    monkeypatch.setattr(icon, "_reminder_now", lambda: FAKE_NOW + datetime.timedelta(minutes=1))
+    QTest.mouseClick(icon.reminder_card.undo_snooze_button, Qt.MouseButton.LeftButton)
+    assert icon.reminder_card.row_count() == 2
+    assert pings == [1]
+
+
 def test_the_snooze_undo_restores_the_row_and_clears_the_store(due_tray,
                                                               monkeypatch):
     """«بازگردانی» lifts the deferral: the stored entries leave the
     settings, the row walks back in the same pass - presented as the
-    user's own act (no «گذشته» tag), pinging like any resurface - and the
+    user's own act (no «گذشته» tag), without a sound - and the
     confirmation line ends."""
     row = _boot_due(due_tray)
     due_tray._snooze_reminder(list(row.ids), engine.SNOOZE_MINUTES_KIND)
@@ -3018,7 +3156,7 @@ def test_the_snooze_undo_restores_the_row_and_clears_the_store(due_tray,
     assert card._rows[0].late_label.text() == ""
     assert not card.confirmation_row.isVisibleTo(card)
     assert card.isVisible()
-    assert pings == [1]
+    assert pings == []
 
 
 def test_the_stale_snooze_undo_changes_nothing(due_tray):
@@ -3290,8 +3428,10 @@ def test_manager_chip_geometry_survives_reminder_state_changes(
     qtbot.waitUntil(lambda: not icon.reminder_card.isVisible())
     qtbot.waitUntil(lambda: manager._rows[0]._reminder_chip.isVisible())
     after = measure()
-    assert after[:7] == before[:7]
+    assert after[:6] == before[:6]
     if daily:
+        assert after[6] == before[6]
         assert after[7] == before[7]
     else:
+        assert after[6] != before[6]
         assert after[7] != before[7]

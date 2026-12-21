@@ -81,6 +81,10 @@ CUSTOM_LEAD_CAPTION = "…"
 # The «…» chip's tooltip and accessible name: its caption is punctuation,
 # so the name has to say what it is.
 CUSTOM_CHIP_NAME = "انتخاب روز دلخواه"
+# The stepper's number box carries no caption of its own («روز قبل» rides the
+# row beside it), so its purpose is the one name a reader needs; the digits it
+# holds are the value, and a value is not a name.
+LEAD_BOX_ACCESSIBLE_NAME = "تعداد روز قبل از رویداد"
 # The panel's two section headings, in the editor's two shapes alike.
 LEAD_SECTION_TEXT = "چند روز قبل؟"
 TIME_SECTION_TEXT = "چه ساعتی؟"
@@ -663,7 +667,7 @@ class LeadChipPicker(QWidget):
     limit_state_changed = Signal()
 
     CHIP_HEIGHT_PX = _CHIP_HEIGHT_PX
-    # A3: the step buttons take the value box's own 24px width (two widest
+    # The step buttons take the value box's own 24px width (two widest
     # Persian digits plus padding and border), not the chips' height.
     STEP_BUTTON_SIZE_PX = 24
 
@@ -710,7 +714,7 @@ class LeadChipPicker(QWidget):
         # The last ceiling wording this picker named, None while silent:
         # the editor's summary host re-words on a flip only.
         self._limit_message: Optional[str] = None
-        # A4: whether the user has tried to pass the firable ceiling since
+        # Whether the user has tried to pass the firable ceiling since
         # the stepper last opened - the ONE input to the notice, so a
         # valid value (the ceiling itself included) never wears a warning.
         self._limit_attempted = False
@@ -833,6 +837,7 @@ class LeadChipPicker(QWidget):
         self._minus_button.hold_stopped.connect(self._stop_hold)
         self._plus_button.hold_stopped.connect(self._stop_hold)
         self._value_edit = _ValueEdit()
+        self._value_edit.setAccessibleName(LEAD_BOX_ACCESSIBLE_NAME)
         self._value_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._value_edit.setFixedHeight(self.CHIP_HEIGHT_PX)
         self._value_edit.setFixedWidth(self._value_width())
@@ -936,7 +941,7 @@ class LeadChipPicker(QWidget):
             self._release_limit_attempt()
             if not self._stepper_open:
                 self._open_stepper()
-            # A7: the click checked «…», but the lit chip must follow
+            # The click checked «…», but the lit chip must follow
             # ``_days`` - at a preset lead the stepper is a refinement of
             # that lead, so the preset chip stays on; only an off-preset
             # lead rides «…». The lead can move under an OPEN stepper too
@@ -962,10 +967,11 @@ class LeadChipPicker(QWidget):
         """A preset click on the chip the picker already holds.
 
         An exclusive group emits no ``toggled`` for the already-checked
-        chip, and A7 leaves exactly that state: the held preset stays lit
-        while its stepper refines it, so a click on that chip must still be
-        the return. A normal pick already closed the stepper through
-        ``toggled``, so this branch cannot fire the change twice."""
+        chip, and that is exactly the state this rule leaves: the held
+        preset stays lit while its stepper refines it, so a click on that
+        chip must still be the return. A normal pick already closed the
+        stepper through ``toggled``, so this branch cannot fire the change
+        twice."""
         if self._writing:
             return
         chip = self.sender()
@@ -994,7 +1000,7 @@ class LeadChipPicker(QWidget):
     def clear_limit_attempt(self, *, notify: bool = False) -> None:
         """Drop the refused-attempt verdict (another action, or a page reset).
 
-        R3: the notice answers an attempt, so it cannot stand as the card's
+        The notice answers an attempt, so it cannot stand as the card's
         verdict - every other action in the reminder panel (a clock edit, a
         chip pick, a step back, the daily toggle, a date or recurrence move,
         a page switch) ends it, and so does its own window
@@ -1273,7 +1279,7 @@ class LeadChipPicker(QWidget):
         """One user step of the lead, clamped to 0 at the floor and to
         the cap at the ceiling; the floor's button disables itself, while
         the ceiling's stays live - a press there is the refused attempt
-        the notice answers (A4), never a dead control.
+        the notice answers, never a dead control.
 
         The step lands on the box's own value first: an uncommitted
         typed value is the user's current intent, and stepping from a
@@ -1289,12 +1295,12 @@ class LeadChipPicker(QWidget):
         ceiling = self._ceiling()
         if delta < 0:
             self._days = max(0, base + delta)
-            # R3: an ordinary step is another action - it releases a live
+            # An ordinary step is another action - it releases a live
             # refusal, and a value back under the ceiling certainly does.
             self._release_limit_attempt()
         else:
             self._days = min(ceiling, base + delta)
-            # A4: a step that could not move was refused AT the ceiling -
+            # A step that could not move was refused AT the ceiling -
             # the attempt the notice names and dates; one that moved is a
             # fresh valid pick, so it releases an older refusal.
             if base >= ceiling:
@@ -1311,10 +1317,10 @@ class LeadChipPicker(QWidget):
         self._user_changed()
 
     def _refresh_stepper(self) -> None:
-        # The box carries the digits («۱۵») - «روز قبل» rides the row's
-        # own label - and the accessible name keeps the full lead wording
-        # the surfaces naming a lead share. The write is bookkeeping: the
-        # live clamp must not re-clamp a stored value the user never
+        # The box carries the digits («۱۵») and «روز قبل» rides the row's
+        # own label; its name states the box's purpose and is set once at
+        # build, so it never turns into a value. The write is bookkeeping:
+        # the live clamp must not re-clamp a stored value the user never
         # typed (an above-cap lead stays readable, the editor's summary
         # line carries its verdict).
         self._box_writing = True
@@ -1322,10 +1328,8 @@ class LeadChipPicker(QWidget):
             self._value_edit.setText(to_persian_digits(str(self._days)))
         finally:
             self._box_writing = False
-        self._value_edit.setAccessibleName(
-            reminder_lead_label(self._days).lstrip("\u200f"))
         self._minus_button.setEnabled(self._days > 0)
-        # A4: the ceiling itself is reachable, so its button stays live
+        # The ceiling itself is reachable, so its button stays live
         # there; only a held lead the cap has since passed (a stored value
         # the date spent) sits above it and disables the step.
         self._plus_button.setEnabled(self._days <= self._ceiling())
@@ -1386,10 +1390,10 @@ class LeadChipPicker(QWidget):
             return
         typed = self._box_number()
         if typed is not None:
-            # A4: typing re-derives the attempt each keystroke - only a
-            # number above the ceiling is one, and a valid number (the
-            # ceiling included) releases an older refusal. R3: a fresh
-            # attempt re-arms the notice's own window.
+            # Typing re-derives the attempt each keystroke - only a number
+            # above the ceiling is one, and a valid number (the ceiling
+            # included) releases an older refusal. A fresh attempt re-arms
+            # the notice's own window.
             if typed > self._ceiling():
                 self._arm_limit_attempt()
             else:
@@ -1407,7 +1411,7 @@ class LeadChipPicker(QWidget):
         """The ceiling's warning wording after a refused attempt, ``None``
         otherwise.
 
-        A4: the notice answers an ATTEMPT, never a value - the ceiling
+        The notice answers an ATTEMPT, never a value - the ceiling
         itself is a real lead, so merely reaching it reads silently. An
         attempt is a typed number above the ceiling or a «+» pressed while
         the value already sits at it; the flag the live clamp and the step
@@ -1549,7 +1553,7 @@ class ReminderPanel(QWidget):
     the stepper below the chips, stacks the presets
     under the field and the editor pins the summary's height to its
     wording's wrap (the settle's measure). The wide shape's summary is the
-    editor's standing one-line slot (R4): the editor owns that pin, because
+    editor's standing one-line slot: the editor owns that pin, because
     the slot must survive a torn clock while the compact card follows its
     own state. The summary label's style is the
     editor's - it carries the past-verdict red - so :meth:`refresh_styles`
@@ -1732,7 +1736,7 @@ class _TimeCell(KeyboardFocusRingMixin, QLineEdit):
     machine. A cell alone can only ever hold 0-2 digit characters, so the
     old torn shapes («930», «۲۵:۰۰») have no way to come to exist. The
     mixin keeps the keyboard-only focus ring; the stylesheet carries the
-    C7 accent selection.
+    accent selection.
     """
 
     def __init__(self, field, parent=None):
@@ -2083,12 +2087,14 @@ class TimeField(QWidget):
             # through the first-digit rule.
             ceiling = 23 if cell is self._hour_cell else 59
             pair = int(latin) * 10 + digit
+            if cell is self._hour_cell and pair == 24:
+                pair = 0
             if pair <= ceiling:
                 self._write_cell(cell, to_persian_digits(f"{pair:02d}"))
                 self._refresh_value()
                 return self._advance(cell)
             # The digit restarts the cell as a first digit - always one
-            # that cannot start (the hour's 24-29), so it completes as
+            # that cannot start (the hour's 25-29), so it completes as
             # «0X» and moves on: «۲۵» can never stand.
             nxt = self._write_first_digit(cell, digit)
             return nxt or cell
@@ -2156,7 +2162,8 @@ class TimeField(QWidget):
         left, sep, right = normalized.partition(":")
         if sep and left.isdigit() and right.isdigit():
             hour, minute = int(left), int(right)
-            if hour <= 23 and minute <= 59:
+            if (hour <= 23 or left == "24") and minute <= 59:
+                hour = 0 if left == "24" else hour
                 self._write_cell(self._hour_cell,
                                  to_persian_digits(f"{hour:02d}"))
                 self._write_cell(self._minute_cell,

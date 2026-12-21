@@ -70,9 +70,9 @@ from typing import Callable, Iterable, Optional
 
 from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (QColor, QPainter, QPen, QPixmap)
-from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout, QLabel,
-                             QListWidget, QListWidgetItem, QPushButton,
-                             QScrollBar, QSizePolicy, QStyledItemDelegate,
+from PySide6.QtWidgets import (QAbstractItemView, QFrame, QHBoxLayout, QLabel,
+                              QListWidget, QListWidgetItem,
+                              QScrollArea, QScrollBar, QSizePolicy, QStyledItemDelegate,
                              QStyle, QVBoxLayout, QWidget)
 
 from config import APP_CONFIG
@@ -83,8 +83,8 @@ from ui.widgets.gallery_widgets import (CARD_HEIGHT, CARD_RADIUS, CARD_WIDTH,
 from ui.widgets.theme_shot import CalendarShotRenderer
 from ui.widgets.window_chrome import WindowTitleBar, apply_windows_styles
 from utils.logger import setup_logging
-from utils.ui_helpers import (accent_button_stylesheet,
-                              rgba_string, scrollbar_stylesheet)
+from utils.ui_helpers import (FocusRingButton, KeyboardFocusRingMixin, accent_button_stylesheet,
+                              rgba_string, scrollbar_stylesheet, window_height_for_screen)
 from .base_window import BaseFramelessWindow
 
 logger = setup_logging(__name__)
@@ -283,7 +283,7 @@ class RealCalendarPanel(QWidget):
 
 # --- the picker grid ----------------------------------------------------------------
 
-class _PickerGrid(QListWidget):
+class _PickerGrid(KeyboardFocusRingMixin, QListWidget):
     """The theme picker: a QListWidget tuned for deliberate, calm scrolling.
 
     The stock icon view ships two behaviours that read as "jumping" here.
@@ -384,6 +384,8 @@ class _PickerGrid(QListWidget):
         return index.data(_ROLE_KEY) if badge.contains(pos) else None
 
     def mousePressEvent(self, event):
+        self._apply_keyboard_focus(False)
+        self._sync_empty_focus()
         # A click on a card's star badge toggles its favorite and nothing
         # else: it must not select (and so preview) the card.
         if event.button() == Qt.MouseButton.LeftButton:
@@ -393,6 +395,30 @@ class _PickerGrid(QListWidget):
                 event.accept()
                 return
         super().mousePressEvent(event)
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        # The ring is painted on the CURRENT card, and the picker restores a
+        # pick without scrolling to it (a reopen must not jump). A current card
+        # far down the catalog would therefore carry the ring below the fold,
+        # where a keyboard user entering the picker sees no focus at all -
+        # scrolling to it is what makes the ring visible, and it is the
+        # keyboard's own act, not a reopen.
+        if self._keyboard_focused and self.currentIndex().isValid():
+            self.scrollTo(self.currentIndex())
+        self._sync_empty_focus()
+        self.viewport().update()
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self._sync_empty_focus()
+        self.viewport().update()
+
+    def _sync_empty_focus(self):
+        self.empty_label.setProperty("keyboardFocused", self._keyboard_focused)
+        self.empty_label.style().unpolish(self.empty_label)
+        self.empty_label.style().polish(self.empty_label)
+        self.empty_label.update()
 
     def mouseDoubleClickEvent(self, event):
         # The badge's second click of a quick pair is a toggle too, not a
@@ -590,6 +616,15 @@ class ThemeCardDelegate(QStyledItemDelegate):
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRoundedRect(outline, outline_radius, outline_radius)
 
+        grid = self.parent()
+        if isinstance(grid, _PickerGrid) and grid._keyboard_focused and grid.currentIndex() == index:
+            pen = QPen(QColor(chrome["TEXT_COLOR"]))
+            pen.setWidthF(1.0)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            focus_rect = outline.adjusted(-2, -2, 2, 2)
+            painter.drawRoundedRect(focus_rect, outline_radius + 2, outline_radius + 2)
+
         # The favorite badge rides on top of the frames: always there on a
         # favorite, an invitation on the hovered or previewed card.
         is_favorite = key in self.favorites
@@ -633,7 +668,7 @@ class ThemeGalleryWindow(BaseFramelessWindow):
                  parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.setWindowTitle("گالری تم‌ها")
-        self.setFixedSize(WINDOW_WIDTH, WINDOW_HEIGHT)
+        self.setFixedSize(WINDOW_WIDTH, window_height_for_screen(self, WINDOW_HEIGHT))
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
 
         self._on_preview = on_preview
@@ -663,13 +698,21 @@ class ThemeGalleryWindow(BaseFramelessWindow):
         self._setup_ui(holidays, events)
         self.update_styles()
         apply_windows_styles(self)
+        self.set_keyboard_entry_seat(self.filter_control)
+        self.chain_tab_order(self.filter_control, self.grid, self.apply_button,
+                             self.title_bar.minimize_button, self.title_bar.exit_button)
 
     # --- UI ------------------------------------------------------------------
 
     def _setup_ui(self, holidays, events):
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(18, 14, 18, 16)
-        main_layout.setSpacing(10)
+        height_lost = WINDOW_HEIGHT - self.height()
+        top_trim = min(height_lost, 10)
+        bottom_trim = min(height_lost - top_trim, 12)
+        spacing_trim = min(height_lost - top_trim - bottom_trim, 8)
+        preview_trim = height_lost - top_trim - bottom_trim - spacing_trim
+        main_layout.setContentsMargins(18, 14 - top_trim, 18, 16 - bottom_trim)
+        main_layout.setSpacing(10 - spacing_trim)
 
         # The caption bar is the filter's stage: no painted title text - the
         # native window title («گالری تم‌ها») covers Alt-Tab instead - so
@@ -680,7 +723,10 @@ class ThemeGalleryWindow(BaseFramelessWindow):
         # narrower than the calendar it sits above).
         self.filter_control = SegmentedFilter()
         self.filter_control.setFixedWidth(PANEL_WIDTH)
-        self.filter_control.filterChanged.connect(lambda _mode: self._refresh())
+        # Bound methods, never lambdas: a lambda capturing ``self`` sits in a
+        # signal cycle Qt's connection table keeps alive, so closing the window
+        # never released it.
+        self.filter_control.filterChanged.connect(self._refresh)
         self.title_bar = WindowTitleBar(self.close, self.showMinimized)
         self.title_bar.addWidget(self.filter_control, 0,
                                  Qt.AlignmentFlag.AlignVCenter)
@@ -715,7 +761,7 @@ class ThemeGalleryWindow(BaseFramelessWindow):
         # The grid mirrors RTL with the window (cards read right-to-left);
         # its rail is kept at the window's right edge by _PickerGrid itself.
         self.grid.currentItemChanged.connect(self._on_current_changed)
-        self.grid.itemDoubleClicked.connect(lambda _item: self._commit())
+        self.grid.itemDoubleClicked.connect(self._commit)
         self.grid.favoriteToggleRequested.connect(self._toggle_favorite)
         self.grid.applyRequested.connect(self._commit)
         self._delegate = ThemeCardDelegate(self.grid)
@@ -743,16 +789,29 @@ class ThemeGalleryWindow(BaseFramelessWindow):
         # the applied theme (or the window re-opens onto a new one).
         # Closing (the caption bar's ✕, Esc) is the way out without applying.
         self.calendar_panel = RealCalendarPanel(holidays, events)
-        self.apply_button = QPushButton("اعمال")
+        self.apply_button = FocusRingButton("اعمال")
         self.apply_button.setFixedSize(PANEL_WIDTH, ACTION_BUTTON_HEIGHT)
         self.apply_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.apply_button.clicked.connect(self._commit)
         self.left_column = QWidget()
-        self.left_column.setFixedSize(PANEL_WIDTH, LEFT_COLUMN_HEIGHT)
+        column_height = max(ACTION_BUTTON_HEIGHT + LEFT_COLUMN_GAP + 1,
+                            LEFT_COLUMN_HEIGHT - preview_trim)
+        self.left_column.setFixedSize(PANEL_WIDTH, column_height)
         left = QVBoxLayout(self.left_column)
         left.setContentsMargins(0, 0, 0, 0)
         left.setSpacing(LEFT_COLUMN_GAP)
-        left.addWidget(self.calendar_panel)
+        if preview_trim:
+            preview_scroll = QScrollArea()
+            preview_scroll.setAccessibleName("پیش نمایش تقویم")
+            preview_scroll.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            preview_scroll.setFrameShape(QFrame.Shape.NoFrame)
+            preview_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            preview_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            preview_scroll.setStyleSheet("background: transparent; border: none;")
+            preview_scroll.setWidget(self.calendar_panel)
+            left.addWidget(preview_scroll)
+        else:
+            left.addWidget(self.calendar_panel)
         left.addWidget(self.apply_button)
         columns.addWidget(self.left_column, 0, Qt.AlignmentFlag.AlignTop)
         main_layout.addLayout(columns, 1)
@@ -876,7 +935,7 @@ class ThemeGalleryWindow(BaseFramelessWindow):
 
     # --- actions -------------------------------------------------------------
 
-    def _commit(self):
+    def _commit(self, *_args):
         """Apply the previewed theme for real - and keep the gallery open.
 
         «اعمال» is the decision, not the exit: the controller persists and
@@ -996,7 +1055,9 @@ class ThemeGalleryWindow(BaseFramelessWindow):
                                        top_margin=CARD_TOP_PAD))
         self.grid.empty_label.setStyleSheet(
             f"QLabel {{ background: transparent; color: {rgba_string(chrome['TEXT_COLOR'], 0.65)};"
-            f" font-family: '{APP_CONFIG.FONT_FAMILY}'; font-size: 14px; }}")
+            f" font-family: '{APP_CONFIG.FONT_FAMILY}'; font-size: 14px;"
+            " border: 1px solid transparent; border-radius: 8px; }"
+            f"QLabel[keyboardFocused=\"true\"] {{ border-color: {chrome['TEXT_COLOR']}; }}")
         preview_palette = (APP_CONFIG._theme_map.get(self._preview_key)
                            or APP_CONFIG.get_current_palette())
         self.calendar_panel.present_palette(self._preview_key, preview_palette)

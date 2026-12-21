@@ -29,6 +29,7 @@ from ui.windows.event_manager_window import (AUTO_DELETE_MARKER,
                                              AUTO_DELETE_TOOLTIP,
                                              EventManagerWindow,
                                              EventRow,
+                                             SEARCH_DEBOUNCE_MS,
                                              _event_date_label)
 from utils.event_io import recurrence_of_key as _event_recurrence
 from ui.widgets.checkbox import CustomCheckbox
@@ -74,6 +75,11 @@ def manager(tray, qtbot):
     window.show()
     yield window
     window.close()
+
+
+def _settle_search():
+    """Let the search box's pause elapse: the settle is the one rebuild."""
+    QTest.qWait(SEARCH_DEBOUNCE_MS + 60)
 
 
 def test_manager_lists_all_events(manager):
@@ -152,10 +158,12 @@ def test_manager_count_label_reflects_active_filter(manager):
     assert manager.count_label.text() == to_persian_digits(2) + " رویداد"
 
     manager.search_input.setText("نخست")
+    _settle_search()
     assert manager.rows_layout.count() - 1 == 1
     assert manager.count_label.text() == f"{to_persian_digits(1)} از {to_persian_digits(2)} رویداد"
 
     manager.search_input.setText("")
+    _settle_search()
     assert manager.count_label.text() == to_persian_digits(2) + " رویداد"
 
 
@@ -171,6 +179,7 @@ def test_manager_header_stays_put_when_a_filter_empties_the_list(manager):
               manager.search_input.geometry().y())
 
     manager.search_input.setText("zzzz-nothing-matches")
+    _settle_search()
     QApplication.processEvents()
 
     assert manager.empty_label.isVisible()
@@ -187,6 +196,7 @@ def test_manager_swaps_between_the_list_and_the_empty_label(manager):
     assert manager.content_stack.currentWidget() is manager.scroll_area
 
     manager.search_input.setText("zzzz-nothing-matches")
+    _settle_search()
     assert manager.empty_label.isVisible()
     assert manager.content_stack.currentWidget() is manager.empty_label
 
@@ -198,6 +208,7 @@ def test_manager_search_filters_by_text(manager):
     manager.controller.add_user_event(today - datetime.timedelta(days=1),
                                       "جلسه کاری", "none", False)
     manager.search_input.setText("خرید")
+    _settle_search()
     rows = manager.rows_layout.count() - 1
     assert rows == 1
 
@@ -211,9 +222,11 @@ def test_manager_search_normalizes_digits_and_arabic_letters(manager):
         "text": "کتاب علی", "recurrence": "none", "remove_after_finish": False}
 
     manager.search_input.setText("كتاب علي")   # Arabic kaf + Arabic yeh
+    _settle_search()
     assert manager.rows_layout.count() - 1 == 1
 
     manager.search_input.setText("کتاب")         # Persian spelling
+    _settle_search()
     assert manager.rows_layout.count() - 1 == 1
 
 
@@ -221,6 +234,7 @@ def test_manager_search_matches_arabic_indic_digits_in_event_text(manager):
     manager.controller.user_events["1404-05-05"] = {
         "text": "جلسه ۱۲ نفره", "recurrence": "none", "remove_after_finish": False}
     manager.search_input.setText("١٢")            # Arabic-Indic twelve
+    _settle_search()
     assert manager.rows_layout.count() - 1 == 1
 
 
@@ -230,9 +244,11 @@ def test_manager_search_also_matches_the_date_label(manager):
     manager.controller.user_events["1404-05-05"] = {
         "text": "مراسم", "recurrence": "none", "remove_after_finish": False}
     manager.search_input.setText("مرداد")
+    _settle_search()
     assert manager.rows_layout.count() - 1 == 1
 
     manager.search_input.setText("1404")
+    _settle_search()
     assert manager.rows_layout.count() - 1 == 1
 
 
@@ -1249,20 +1265,21 @@ def test_calendar_editor_anchor_keeps_the_toggle_row_still(tray):
 
 
 def test_manager_event_overlay_fits_inside_the_fixed_window(manager):
-    """The manager editor follows the reminder block's shape inside its
-    own fixed frame: the overlay's height tracks the fitted hint, capped
-    to the window minus a margin on every side (the tallest honest state
-    hints taller than the frame itself), and the frame never moves."""
+    """The balanced editor grows inside the fixed window and returns exactly."""
     manager._on_add_requested()
     editor = manager.event_input_widget
-    width = manager.width() - 60
     cap = manager.height() - 2 * manager.EDITOR_OVERLAY_MARGIN_PX
-    assert editor.height() == min(editor.fitted_height(width), cap)
+    off = editor.geometry()
+    assert editor.height() < cap
     frame = (manager.width(), manager.height())
     editor.reminder_checkbox.setChecked(True)
-    assert editor.height() == min(editor.fitted_height(width), cap)
+    QApplication.processEvents()
+    assert off.height() < editor.height() <= cap
+    assert editor.geometry().top() == off.top()
     assert editor.height() >= editor.layout().minimumSize().height()
     editor.reminder_checkbox.setChecked(False)
+    QApplication.processEvents()
+    assert editor.geometry() == off
     assert (manager.width(), manager.height()) == frame
 
 
@@ -2278,7 +2295,7 @@ def test_the_manager_editor_rows_share_one_form_grid(manager):
     reminder_label, recurrence_label = editor._reminder_row_labels
     date_label = editor.date_row.row_label
     labels = (date_label, recurrence_label, reminder_label)
-    labelled = ((date_label, editor.year_input),
+    labelled = ((date_label, editor.day_combo),
                 (recurrence_label, editor.recurrence_combo),
                 (reminder_label, editor.reminder_checkbox))
     content_edge = right_edge(editor.text_edit)
@@ -2311,11 +2328,9 @@ def test_the_manager_editor_rows_share_one_form_grid(manager):
     assert len({right_edge(control) for _, control in labelled}) == 1
     assert (content_edge - right_edge(labelled[0][1])
             == labels[0].width() + 12)
-    # The date row's month and day fields read on from the year field, left
-    # of the column edge (they are inside the labelled row's own field row,
-    # not controls of their own).
-    assert right_edge(editor.day_combo) < box(editor.year_input)[0]
-    assert right_edge(editor.month_combo) < box(editor.year_input)[0]
+    # The date reads year, month, day from the left; day meets the caption.
+    assert right_edge(editor.year_input) < box(editor.month_combo)[0]
+    assert right_edge(editor.month_combo) < box(editor.day_combo)[0]
 
     # The bare rows run on the content edge itself.
     assert right_edge(editor.remove_after_finish_checkbox) == content_edge
@@ -2324,7 +2339,7 @@ def test_the_manager_editor_rows_share_one_form_grid(manager):
     # Every vertical gap between the rows is the same one.
     rows = [
         (None, editor.title_label),
-        (date_label, editor.year_input),
+        (date_label, editor.day_combo),
         (None, editor.text_edit),
         (recurrence_label, editor.recurrence_combo),
         (None, editor.remove_after_finish_checkbox),
@@ -2508,9 +2523,7 @@ def test_the_clock_gaps_match_in_both_editors(tray, qtbot):
 
 
 def test_the_manager_editor_bare_rows_ink_on_the_content_edge(manager):
-    """O4: everything a bare row paints reads from the content edge the text
-    box and the title end on - the auto-delete caption, both panel headings,
-    the chip row, the daily switch's caption and the summary line.
+    """Bare rows follow the content edge, with space for checkbox focus rings.
 
     The panel used to hang on the control column, so its rows sat ~60 px
     inside the editor's own edge while the title above them ran to it: two
@@ -2542,12 +2555,13 @@ def test_the_manager_editor_bare_rows_ink_on_the_content_edge(manager):
 
     auto_delete_caption = editor.remove_after_finish_checkbox.text_label
     assert auto_delete_caption.isVisible()
-    assert abs(ink_right(auto_delete_caption) - content_edge) <= 1
+    assert abs(ink_right(auto_delete_caption) - (content_edge - 3)) <= 1
 
     assert panel.daily_row.isVisible()
-    for label in (panel.lead_heading, panel.time_heading,
-                  panel.daily_row.checkbox.text_label,
-                  panel.summary_label):
+    daily_caption = panel.daily_row.checkbox.text_label
+    assert daily_caption.isVisible()
+    assert abs(ink_right(daily_caption) - (content_edge - 3)) <= 1
+    for label in (panel.lead_heading, panel.time_heading, panel.summary_label):
         assert label.isVisible()
         assert abs(ink_right(label) - content_edge) <= 1, label.text()
 
@@ -2596,11 +2610,9 @@ def test_manager_rows_rebuild_after_midnight(manager, monkeypatch):
     row = manager._rows[0]
     assert row.key == "1405-08-26"
     assert row._expired is True
-    spent = muted_ink(palette, _spent_chip_ground(palette, expired=True),
-                      minimum=3.0)
+    spent = _spent_chip_ink(palette, expired=True, minimum=3.0)
     assert _label_color(row.bell_label) == spent
-    assert _label_color(row.clock_label) == muted_ink(
-        palette, _spent_chip_ground(palette, expired=True))
+    assert _label_color(row.clock_label) == _spent_chip_ink(palette, expired=True)
     # The row's title keeps the pack's own grey (outside the muted-ink
     # floor's scope): the rebuild still greys it with the row.
     assert palette['GREY_COLOR'] in row.text_label.styleSheet()
@@ -2970,18 +2982,14 @@ def test_editing_flow_never_inherits_year_hint(manager):
 # --- plain converter-style combos (no dead space under the last option) ---
 
 def test_manager_and_viewer_combos_match_the_working_converter_recipe(manager):
-    """The two windows the user reported use plain QComboBox with no
-    size-adjust policy - exactly the configuration of the date converter
-    and go-to-date combos, whose dropdowns render without dead space.
-    (The previous TightPopupCombo subclass pinned the view height from
-    pre-popup metrics, which itself re-created the dead-space band.)"""
+    """The dropdowns retain their size-adjust policy."""
     from PySide6.QtWidgets import QComboBox
     for combo in (manager.month_combo, manager.type_combo):
-        assert type(combo) is QComboBox
+        assert isinstance(combo, QComboBox)
         assert combo.sizeAdjustPolicy() != QComboBox.SizeAdjustPolicy.AdjustToContents
     window = HolidayViewerWindow({1403: {(1, 1): ["عید"]}})
     try:
-        assert type(window.year_combo) is QComboBox
+        assert isinstance(window.year_combo, QComboBox)
         assert (window.year_combo.sizeAdjustPolicy()
                 != QComboBox.SizeAdjustPolicy.AdjustToContents)
     finally:
@@ -3149,49 +3157,38 @@ def _spent_chip_ground(palette, expired=False):
     return mix_colors(palette["INPUT_BG_COLOR"], palette["TEXT_COLOR"], 0.07)
 
 
-def _assert_reads(ink, ground, minimum):
-    """The ink really clears ``minimum`` on the ground it prints on."""
-    assert contrast_ratio(QColor(ink), QColor(ground)) >= minimum
+def _spent_chip_ink(palette, expired=False, minimum=4.5):
+    source = muted_ink(palette, _spent_chip_ground(palette, expired), minimum=minimum)
+    return mix_colors(palette["INPUT_BG_COLOR"], source, manager_module.SPENT_REMINDER_OPACITY)
 
 
-def test_an_acked_reminder_greys_the_ink_but_not_the_chip_fill():
-    """The controller's spent verdict reads like an expired row's ink -
-    bell, clock and lead grey - while the chip's fill stays the live
-    lift: the fill is chrome, like the row's own border, which does not
-    grey on an acknowledged occurrence either. The grey is the muted ink
-    on THAT fill: the chip is a wash of its own, not the row's ground."""
+def test_an_acked_reminder_fades_the_whole_chip():
     row = EventRow("1405-08-25", {"text": "Doctor", "recurrence": "none",
                                   "remove_after_finish": False,
                                   REMINDER_FIELD: {"days_before": 2, "time": "09:30"}},
                    False, reminder_acked=True)
     palette = APP_CONFIG.current_palette
-    fill = _spent_chip_ground(palette)
-    grey = muted_ink(palette, fill)
+    fill = mix_colors(palette["INPUT_BG_COLOR"], _spent_chip_ground(palette),
+                      manager_module.SPENT_REMINDER_OPACITY)
+    grey = _spent_chip_ink(palette)
     assert _label_color(row.clock_label) == grey
     assert _label_color(row.lead_label) == grey
-    assert _label_color(row.bell_label) == muted_ink(palette, fill, minimum=3.0)
+    assert _label_color(row.bell_label) == _spent_chip_ink(palette, minimum=3.0)
     assert _label_color(row.clock_label) != palette["ACCENT_COLOR"]
-    _assert_reads(grey, fill, 4.5)
-    _assert_reads(_label_color(row.bell_label), fill, 3.0)
     assert f"background-color: {fill}" in row._reminder_chip.styleSheet()
 
 
 def test_an_expired_reminder_line_greys_the_whole_chip():
-    """An expired row greys the chip together with its ink: bell, clock
-    and lead grey AND the fill swaps the text lift for a grey wash, so
-    the whole fact reads spent like the row's own lines. (The divider's
-    ink is the pack's own grey in every state, so it has nothing left to
-    grey into.) The ink is floored against the wash itself."""
+    """An expired row fades the chip and its ink together."""
     row = _row_with_reminder({"text": "Doctor", "recurrence": "none",
                               "remove_after_finish": False}, expired=True)
     palette = APP_CONFIG.current_palette
-    fill = _spent_chip_ground(palette, expired=True)
-    grey = muted_ink(palette, fill)
+    fill = mix_colors(palette["INPUT_BG_COLOR"], _spent_chip_ground(palette, expired=True),
+                      manager_module.SPENT_REMINDER_OPACITY)
+    grey = _spent_chip_ink(palette, expired=True)
     assert _label_color(row.clock_label) == grey
     assert _label_color(row.lead_label) == grey
-    assert _label_color(row.bell_label) == muted_ink(palette, fill, minimum=3.0)
-    _assert_reads(grey, fill, 4.5)
-    _assert_reads(_label_color(row.bell_label), fill, 3.0)
+    assert _label_color(row.bell_label) == _spent_chip_ink(palette, expired=True, minimum=3.0)
     assert f"background-color: {fill}" in row._reminder_chip.styleSheet()
 
 
@@ -3529,9 +3526,8 @@ def test_the_manager_rows_spent_verdict_reads_the_ack_store(manager, monkeypatch
     manager.refresh_list()
     row = next(r for r in manager._rows if r.key == key)
     palette = APP_CONFIG.current_palette
-    fill = _spent_chip_ground(palette)
-    assert _label_color(row.bell_label) == muted_ink(palette, fill, minimum=3.0)
-    assert _label_color(row.clock_label) == muted_ink(palette, fill)
+    assert _label_color(row.bell_label) == _spent_chip_ink(palette, minimum=3.0)
+    assert _label_color(row.clock_label) == _spent_chip_ink(palette)
 
 
 def test_a_reopened_manager_rebuilds_when_the_ack_store_moved(manager, monkeypatch):
@@ -3557,8 +3553,7 @@ def test_a_reopened_manager_rebuilds_when_the_ack_store_moved(manager, monkeypat
     manager.show()
     row = next(r for r in manager._rows if r.key == key)
     palette = APP_CONFIG.current_palette
-    assert _label_color(row.bell_label) == muted_ink(
-        palette, _spent_chip_ground(palette), minimum=3.0)
+    assert _label_color(row.bell_label) == _spent_chip_ink(palette, minimum=3.0)
 
 
 # --- the manager save path carries the reminder --------------------------------------
@@ -3920,7 +3915,7 @@ def test_confirm_dialog_choose_returns_clicked_action(qtbot):
     so Esc-style semantics survive, accent/danger buttons accept."""
     dialog = ConfirmDialog(
         None, "بروزرسانی جدید", "متن",
-        actions=[("دانلود", "accent"), ("نادیده گرفتن", "danger"), ("بعداً یادآوری کن", "ghost")])
+        actions=[("دانلود", "accent"), ("نادیده گرفتن", "danger"), ("فردا دوباره بپرس", "ghost")])
     qtbot.addWidget(dialog)
     QTest.mouseClick(dialog.buttons[1], Qt.MouseButton.LeftButton)
     assert dialog.choice == "نادیده گرفتن"
@@ -3928,10 +3923,10 @@ def test_confirm_dialog_choose_returns_clicked_action(qtbot):
 
     ghost = ConfirmDialog(
         None, "بروزرسانی جدید", "متن",
-        actions=[("دانلود", "accent"), ("نادیده گرفتن", "danger"), ("بعداً یادآوری کن", "ghost")])
+        actions=[("دانلود", "accent"), ("نادیده گرفتن", "danger"), ("فردا دوباره بپرس", "ghost")])
     qtbot.addWidget(ghost)
     QTest.mouseClick(ghost.buttons[2], Qt.MouseButton.LeftButton)
-    assert ghost.choice == "بعداً یادآوری کن"
+    assert ghost.choice == "فردا دوباره بپرس"
     assert ghost.result() == int(QDialog.DialogCode.Rejected)
 
 
@@ -4472,3 +4467,16 @@ def test_every_styled_combo_popup_scrolls_per_pixel(qtbot, manager):
             mode = combo.view().verticalScrollMode()
             assert mode == QAbstractItemView.ScrollMode.ScrollPerPixel, (
                 f"{type(widget).__name__} combo popup not pixel-scrolled")
+
+
+def test_every_app_combo_uses_the_shared_work_area_fit(qtbot, manager):
+    from utils.ui_helpers import DigitsFirstCombo, FittingCombo, WorkAreaCombo
+
+    surfaces = (manager, DateConverterWindow(), DateDistanceWindow(),
+                EventInputWidget(), GoToDateWindow(), HolidayViewerWindow({}))
+    for widget in surfaces:
+        qtbot.addWidget(widget)
+        combos = widget.findChildren(QComboBox)
+        assert combos
+        for combo in combos:
+            assert isinstance(combo, (DigitsFirstCombo, FittingCombo, WorkAreaCombo))

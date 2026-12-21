@@ -8,6 +8,7 @@ faked in the module's own namespace (winreg may not even exist off Windows) the
 way the theme backend's tests fake theirs, and the player is replaced wholesale.
 """
 import os
+import threading
 import time
 from types import SimpleNamespace
 
@@ -587,3 +588,48 @@ def test_a_refused_memory_buffer_raises(monkeypatch, tmp_path):
     monkeypatch.setattr(ns, "_winmm_play", lambda data, flags: False)
     with pytest.raises(OSError):
         ns.ReminderSoundPlayer().play_memory(str(wav))
+
+
+def test_the_mci_route_reads_the_wav_through_the_shared_seam(
+        monkeypatch, tmp_path):
+    """R12-6: the MCI route handed winmm a path and let the device open the
+    file, so it bypassed the one read every other route goes through and a wav
+    the cache refuses could still reach the device. It now reads first."""
+    wav = tmp_path / "ping.wav"
+    wav.write_bytes(b"RIFF....WAVEfmt ")
+    read = []
+    monkeypatch.setattr(ns, "_read_wav", lambda path: read.append(path) or b"x")
+    _FakeWinReg.scheme_opened = True
+    _FakeWinReg.assignment = str(wav)
+    player = _RecordingPlayer()
+    worker = ns.play_reminder_sound(player=player, method="mci",
+                                    exists=lambda path: True)
+    assert worker is not None
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert read == [str(wav)]
+    assert player.calls == [("mci", str(wav))]
+
+
+def test_the_mci_route_plays_nothing_when_the_wav_cannot_be_read(
+        monkeypatch, tmp_path):
+    """A wav the shared read refuses is not handed to the device: the failure
+    is the ping's own debug line, not an MCI code nobody can read."""
+    wav = tmp_path / "broken.wav"
+    wav.write_bytes(b"")
+    tried = threading.Event()
+
+    def refuse(path):
+        tried.set()
+        raise OSError("unreadable wav")
+
+    monkeypatch.setattr(ns, "_read_wav", refuse)
+    _FakeWinReg.scheme_opened = True
+    _FakeWinReg.assignment = str(wav)
+    player = _RecordingPlayer()
+    worker = ns.play_reminder_sound(player=player, method="mci",
+                                    exists=lambda path: True)
+    assert worker is not None
+    worker.join(timeout=5)
+    assert tried.is_set()
+    assert player.calls == []

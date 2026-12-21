@@ -8,16 +8,22 @@ such as the 'Go To Date' panel for the calendar.
 import jdatetime
 from PySide6.QtCore import Qt, Signal, QRectF, QRegularExpression
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QRegularExpressionValidator, QPen
-from PySide6.QtWidgets import QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget, QHBoxLayout
+from PySide6.QtWidgets import QLabel, QLineEdit, QVBoxLayout, QWidget, QHBoxLayout
 
 from config import APP_CONFIG
+from ui.widgets.event_input import MONTH_ACCESSIBLE_NAME, YEAR_ACCESSIBLE_NAME
 from utils.date_utils import (from_persian_digits, persian_month_name,
                               to_persian_digits, year_range_hint)
-from utils.ui_helpers import (DigitsFirstCombo, YearRangeValidationMixin,
+from utils.ui_helpers import (DigitsFirstCombo, FocusRingButton, YearRangeValidationMixin,
                               accent_button_stylesheet, combo_stylesheet,
                               danger_button_stylesheet, error_color,
                               fit_combo_width, palette_on_accent_text,
                               set_popup_pixel_scroll)
+
+# The card's entry seat's reader name (see ``GoToDateWindow.entry_focus``): the
+# window opens with the keyboard there instead of in the year field, and an
+# unnamed focusable pane announces as nothing.
+CARD_ACCESSIBLE_NAME = "کارت برو به تاریخ"
 
 # The «NN - month» items mix digits with Persian text, which is bidi-ambiguous:
 # their visual order depends on the base direction of whatever paints them.
@@ -28,6 +34,23 @@ from utils.ui_helpers import (DigitsFirstCombo, YearRangeValidationMixin,
 class GoToDateWindow(YearRangeValidationMixin, QWidget):
     """A small, non-movable window to jump to a specific month and year."""
     date_selected = Signal(int, int)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.close()
+            event.accept()
+            return
+        if (event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+                and self.entry_focus.hasFocus()):
+            # The seat holds the keyboard on open, so the confirm that used to
+            # ride the year field's returnPressed has to be reachable without
+            # Tab-ing into it. Scoped to the seat: a Return anywhere else is
+            # the control's own business (the year field's returnPressed is
+            # consumed there, and a combo keeps its own key answer).
+            self.confirm_button.click()
+            event.accept()
+            return
+        super().keyPressEvent(event)
     # The app-wide supported Jalali range (config), kept as class aliases for
     # readability and backwards-compatible access from tests.
     MIN_YEAR = APP_CONFIG.SUPPORTED_MIN_YEAR
@@ -42,6 +65,20 @@ class GoToDateWindow(YearRangeValidationMixin, QWidget):
         self._initial_height = 200
         self.setFixedSize(200, self._initial_height)
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        # The keyboard's seat when the window opens, the editor's twin
+        # (``EventInputWidget.entry_focus``): focus lands here, so the year
+        # field never opens with a caret and a focus ring nobody asked for,
+        # and the first Tab reaches the month picker - the card's own reading
+        # order. A seat of its own rather than the window's focus policy,
+        # because Qt hands focus to the nearest focusable ANCESTOR of whatever
+        # is clicked: a focusable window would pull the caret out of the year
+        # field on every click that lands on a label.
+        self.entry_focus = QWidget(self)
+        self.entry_focus.setFixedSize(0, 0)
+        self.entry_focus.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.entry_focus.setAccessibleName(CARD_ACCESSIBLE_NAME)
+        self.entry_focus.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._setup_ui()
         self.update_styles()
 
@@ -68,6 +105,7 @@ class GoToDateWindow(YearRangeValidationMixin, QWidget):
         main_layout.addWidget(self.title_label)
 
         self.month_combo = DigitsFirstCombo()
+        self.month_combo.setAccessibleName(MONTH_ACCESSIBLE_NAME)
         self.month_combo.setMaxVisibleItems(5)
         month_names = [f"{to_persian_digits(str(i).zfill(2))} - {persian_month_name(i)}" for i in range(1, 13)]
         for name in month_names:
@@ -77,8 +115,9 @@ class GoToDateWindow(YearRangeValidationMixin, QWidget):
         main_layout.addWidget(self.month_combo)
 
         self.year_input = QLineEdit()
+        self.year_input.setAccessibleName(YEAR_ACCESSIBLE_NAME)
         self.year_input.setPlaceholderText(self._year_placeholder())
-        regex = QRegularExpression("^[0-9۰-۹]{0,4}$")
+        regex = QRegularExpression("^[0-9۰-۹٠-٩]{0,4}$")
         validator = QRegularExpressionValidator(regex)
         self.year_input.setValidator(validator)
         self.year_input.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -101,8 +140,8 @@ class GoToDateWindow(YearRangeValidationMixin, QWidget):
         main_layout.addStretch(1)
 
         button_layout = QHBoxLayout()
-        self.confirm_button = QPushButton("تأیید")
-        self.cancel_button = QPushButton("لغو")
+        self.confirm_button = FocusRingButton("تأیید")
+        self.cancel_button = FocusRingButton("لغو")
         button_layout.addWidget(self.confirm_button)
         button_layout.addWidget(self.cancel_button)
 

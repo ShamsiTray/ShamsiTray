@@ -35,12 +35,12 @@ Design notes for the card's message and detail lines:
 from typing import List, Optional, Tuple
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont, QFontMetrics, QPainter
-from PySide6.QtWidgets import (QHBoxLayout, QLabel, QPushButton,
-                             QVBoxLayout)
+from PySide6.QtGui import QFont, QFontMetrics, QFontMetricsF, QPainter, QTextLayout, QTextOption
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton,
+                               QScrollArea, QVBoxLayout)
 
 from config import APP_CONFIG
-from utils.ui_helpers import (accent_button_stylesheet, danger_button_stylesheet,
+from utils.ui_helpers import (FocusRingButton, accent_button_stylesheet, danger_button_stylesheet,
                               ghost_button_stylesheet, on_accent_text_color,
                               paint_rounded_card)
 
@@ -50,6 +50,48 @@ BUTTON_KINDS = {
     "danger": lambda palette: danger_button_stylesheet(palette),
     "ghost": lambda palette: ghost_button_stylesheet(palette),
 }
+
+EVENT_PREVIEW_MAX_LINES = 8
+EVENT_PREVIEW_MIN_LINES = 2
+EVENT_PREVIEW_MARGIN_PX = 12
+# The detail box's 10px vertical padding and 1px border, twice over, plus the
+# couple of pixels a wrapped QLabel adds around its text.
+EVENT_PREVIEW_BOX_CHROME_PX = 24
+
+
+def _event_preview_lines(text: str, font: QFont, width: int, limit: int) -> str:
+    """Wrap event text to ``width`` and elide whatever exceeds ``limit`` lines."""
+    lines = []
+    for paragraph in text.split("\n"):
+        if not paragraph:
+            lines.append("")
+        else:
+            layout = QTextLayout(paragraph, font)
+            option = QTextOption()
+            option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+            layout.setTextOption(option)
+            layout.beginLayout()
+            raw = paragraph.encode("utf-16-le")
+            while True:
+                line = layout.createLine()
+                if not line.isValid():
+                    break
+                line.setLineWidth(max(1, width))
+                start = line.textStart() * 2
+                end = (line.textStart() + line.textLength()) * 2
+                lines.append(raw[start:end].decode("utf-16-le", errors="replace").rstrip())
+                if len(lines) > limit:
+                    break
+            layout.endLayout()
+        if len(lines) > limit:
+            break
+    if len(lines) > limit:
+        lines = lines[:limit]
+        metrics = QFontMetrics(font)
+        while lines[-1] and metrics.horizontalAdvance(lines[-1] + "...") > width:
+            lines[-1] = lines[-1][:-1]
+        lines[-1] += "..."
+    return "\n".join(lines)
 
 
 class ConfirmCard:
@@ -75,6 +117,7 @@ class ConfirmCard:
             (cancel_text, "ghost"),
         ]
         self.buttons: List[QPushButton] = []
+        self._event_preview_scroll = None
 
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(20, 20, 20, 16)
@@ -86,6 +129,7 @@ class ConfirmCard:
         badge_row = QHBoxLayout()
         default_glyph = APP_CONFIG.FAS.FA_TRASH if danger else APP_CONFIG.FAS.FA_ARROWS_ROTATE
         self.icon_badge = QLabel(glyph if glyph else default_glyph)
+        self.icon_badge.setAccessibleName(title)
         self.icon_badge.setFixedSize(48, 48)
         self.icon_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         badge_row.addStretch()
@@ -126,7 +170,8 @@ class ConfirmCard:
         button_row = QHBoxLayout()
         button_row.setSpacing(10)
         for text, kind in self._actions:
-            button = QPushButton(text)
+            button = FocusRingButton(text)
+            button.setAccessibleName(text)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.clicked.connect(self._make_choice_handler(button, kind))
             # Equal-width buttons; RTL puts the first add on the right, keeping
@@ -136,7 +181,7 @@ class ConfirmCard:
         main_layout.addLayout(button_row)
         # Width floor from the caller, raised to whatever the button row needs:
         # equal stretch shrinks every button to the same width, so one long
-        # caption («بعداً یادآوری کن") would clip all three buttons. The
+        # caption («فردا دوباره بپرس») would clip all three buttons. The
         # caller's floor is kept on the card: apply_notice re-raises the fixed
         # width the same way once a replaced notice brings its own captions.
         self._width_floor = width
@@ -192,6 +237,10 @@ class ConfirmCard:
         """
         if not self.detail_label.text():
             return
+        if self._event_preview_scroll is not None:
+            # The preview already pinned itself at the scroll viewport's width;
+            # re-pinning at the card's wider inner width would cut its last line.
+            return
         self.detail_label.ensurePolished()
         margins = self.layout().contentsMargins()
         inner_width = self.width() - margins.left() - margins.right()
@@ -235,10 +284,104 @@ class ConfirmCard:
         keeps the previous wording's height from surviving into the new one,
         the same rule ``set_message`` applies to its own pin.
         """
+        self._drop_event_preview_scroll()
         self.detail_label.setFixedHeight(0)
         self.detail_label.setText(text)
         self.detail_label.setVisible(bool(text))
         self._pin_detail_height()
+
+    def _ensure_event_preview_scroll(self):
+        """Put the detail label in a scroll host the first time it is needed.
+
+        Only the preview scrolls; the title, question and buttons stay outside
+        it, so a card that cannot show even two preview lines still shows its
+        whole ask. The host is created lazily because every other card shape
+        (merge, notices, update prompts) keeps the plain detail label.
+        """
+        if self._event_preview_scroll is None:
+            scroll = QScrollArea(self)
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            scroll.setWidgetResizable(True)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+            # The preview quotes the event; it is reading matter, not a
+            # control, so Tab goes straight from the card's message to its
+            # buttons.
+            scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            old_item = self.layout().replaceWidget(self.detail_label, scroll)
+            del old_item  # replaceWidget hands ownership back to Python
+            scroll.setWidget(self.detail_label)
+            # A newly created child reads as "not hidden" to its layout item,
+            # so an unshown host would contribute its own 52px hint to the
+            # fixed-chrome measurement and cost the preview two lines.
+            scroll.hide()
+            self._event_preview_scroll = scroll
+        return self._event_preview_scroll
+
+    def _drop_event_preview_scroll(self) -> None:
+        """Return the detail label to the plain card shape."""
+        scroll = self._event_preview_scroll
+        if scroll is None:
+            return
+        self._event_preview_scroll = None
+        self.detail_label.setParent(self)
+        old_item = self.layout().replaceWidget(scroll, self.detail_label)
+        del old_item
+        scroll.deleteLater()
+
+    def set_event_preview(self, text: str, max_height: int) -> None:
+        """Fit an event preview inside ``max_height``, eliding or scrolling it.
+
+        The line budget is measured from what the card's other rows leave of
+        the host's height, so the card never outgrows the window it is asking
+        in. Text beyond the budget is cut with dots; if even the two-line floor
+        does not fit (a tiny window at a high scale), the preview area scrolls
+        inside the card instead.
+        """
+        scroll = self._event_preview_scroll
+        if scroll is not None:
+            scroll.hide()
+        self.detail_label.hide()
+        if not text:
+            self.adjustSize()
+            return
+        scroll = self._ensure_event_preview_scroll()
+        # The first call happens before the overlay/dialog is shown, so the
+        # card's own polish alone would leave the buttons' QSS metrics
+        # unpolished and inflate the fixed chrome - the same text would then
+        # buy fewer lines on open than on a later refill.
+        self.ensurePolished()
+        for widget in (self.title_label, self.message_label, *self.buttons):
+            widget.ensurePolished()
+        self.detail_label.ensurePolished()
+        self._pin_message_height()
+        self.layout().invalidate()
+        self.layout().activate()
+        available = max(1, max_height - self.layout().sizeHint().height()
+                        - self.layout().spacing())
+        margins = self.layout().contentsMargins()
+        inner_width = max(1, self.width() - margins.left() - margins.right())
+        bar_width = scroll.verticalScrollBar().sizeHint().width()
+        # Wrap for the narrower of the two states: once the preview scrolls,
+        # the bar takes its width out of the label and every line must still
+        # fit without re-wrapping.
+        text_width = max(1, inner_width - bar_width - EVENT_PREVIEW_BOX_CHROME_PX)
+        font = self.detail_label.font()
+        line_height = max(1.0, QFontMetricsF(font).lineSpacing())
+        max_lines = int((available - EVENT_PREVIEW_BOX_CHROME_PX) // line_height)
+        lines = max(EVENT_PREVIEW_MIN_LINES,
+                    min(EVENT_PREVIEW_MAX_LINES, max(1, max_lines)))
+        preview = _event_preview_lines(text, font, text_width, lines)
+        self.detail_label.setFixedHeight(0)
+        self.detail_label.setText(preview)
+        self.detail_label.show()
+        box_height = self.detail_label.heightForWidth(max(1, inner_width - bar_width))
+        self.detail_label.setFixedHeight(box_height)
+        scroll.setFixedHeight(min(available, box_height))
+        scroll.show()
+        self.layout().invalidate()
+        self.layout().activate()
+        self.adjustSize()
 
     def apply_notice(self, title: str, message: str, *, detail: str = "",
                      danger: bool = False, glyph: Optional[str] = None,
@@ -251,12 +394,14 @@ class ConfirmCard:
         """
         self._danger = danger
         self.title_label.setText(title)
+        self.icon_badge.setAccessibleName(title)
         if glyph is not None:
             self.icon_badge.setText(glyph)
         caption = button_text if button_text is not None else self.buttons[0].text()
         kind = "danger" if danger else "accent"
         self._actions[0] = (caption, kind)
         self.buttons[0].setText(caption)
+        self.buttons[0].setAccessibleName(caption)
         self.set_message(message)
         self.set_detail(detail)
         self.update_styles()
@@ -325,3 +470,4 @@ class ConfirmCard:
             f"border: 1px solid {palette['CALENDAR_BORDER_COLOR']}; border-radius: 10px; padding: 10px 12px;")
         for button, (_text, kind) in zip(self.buttons, self._actions):
             button.setStyleSheet(BUTTON_KINDS[kind](palette))
+        self.update()

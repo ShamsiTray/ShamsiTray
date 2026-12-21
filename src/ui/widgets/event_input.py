@@ -38,12 +38,13 @@ import datetime
 import jdatetime
 from typing import Callable, Iterable, Optional
 
-from PySide6.QtCore import QSize, Qt, Signal, QRegularExpression, QTimer
+from PySide6.QtCore import QEvent, QSize, Qt, Signal, QRegularExpression, QTimer
 from PySide6.QtGui import (QColor, QFont, QFontMetrics, QPainter,
                            QRegularExpressionValidator, QTextOption)
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit,
-                               QPushButton, QScrollArea, QStackedWidget,
-                               QStyle, QTextEdit, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
+                               QLineEdit, QPushButton, QScrollArea,
+                               QStackedWidget, QStyle, QTextEdit, QVBoxLayout,
+                               QWidget)
 
 from config import APP_CONFIG
 from core.reminder_engine import (chain_last_fire_at, daily_chain_span,
@@ -62,7 +63,8 @@ from utils.ui_helpers import (DigitsFirstCombo, FittingCombo,
                               YearRangeValidationMixin,
                               accent_button_stylesheet, center_combo_items,
                               combo_stylesheet, danger_button_stylesheet,
-                              error_color, fit_combo_width,
+                              error_color, fit_combo_width, legible_on,
+                              keyboard_focus_ring_css,
                               palette_on_accent_text, set_popup_pixel_scroll)
 from .checkbox import CustomCheckbox
 # The reminder panel and its wording: the panel owns the block's rows
@@ -112,6 +114,10 @@ RECURRENCE_ACCESSIBLE_NAME = "تکرار"
 YEAR_ACCESSIBLE_NAME = "سال"
 MONTH_ACCESSIBLE_NAME = "ماه"
 DAY_ACCESSIBLE_NAME = "روز"
+# The card's entry seat (``EventInputWidget.entry_focus``): the editor opens
+# with the keyboard here instead of in the text box, and a reader must be able
+# to say where it landed - an unnamed focusable pane announces as nothing.
+CARD_ACCESSIBLE_NAME = "کارت رویداد"
 # A Jalali year starts in the Gregorian year this much later (1405 begins in
 # 2026), so the Gregorian row spans the same supported stretch of history.
 JALALI_TO_GREGORIAN_YEAR_OFFSET = 621
@@ -175,6 +181,9 @@ class RTLTextEdit(QTextEdit):
         super().__init__()
         self.placeholder_text = placeholder_text
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        # Tab is the keyboard's way out of the card; QTextEdit's default
+        # inserts a tab character and traps focus in the box.
+        self.setTabChangesFocus(True)
 
         self.textChanged.connect(self.viewport().update)
 
@@ -228,7 +237,7 @@ class DateSelectorRow(YearRangeValidationMixin, QWidget):
 
     def __init__(self, parent=None, label_text: Optional[str] = None, *,
                  ltr_date_order: bool = False, numbered_months: bool = False,
-                 flag_empty_year: bool = False):
+                 flag_empty_year: bool = False, editor_ltr_order: bool = False):
         super().__init__(parent)
         # ``ltr_date_order`` lays the fields out the way a numeric date reads,
         # year, month, day from the left edge. The default keeps the editor's
@@ -251,18 +260,19 @@ class DateSelectorRow(YearRangeValidationMixin, QWidget):
         self.row_label.setObjectName("DateRowLabel")
         row_layout.addWidget(self.row_label)
         # Text input rather than a dropdown: no artificial year cap.
-        self.year_input = QLineEdit()
-        self.year_input.setValidator(QRegularExpressionValidator(QRegularExpression("^[0-9۰-۹]{0,4}$")))
+        self.year_input = QLineEdit(self)
+        self.year_input.setValidator(QRegularExpressionValidator(QRegularExpression("^[0-9۰-۹٠-٩]{0,4}$")))
         self.year_input.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.month_combo = DigitsFirstCombo() if numbered_months else FittingCombo()
-        self.day_combo = FittingCombo()
+        self.month_combo = (DigitsFirstCombo(self) if numbered_months
+                            else FittingCombo(self))
+        self.day_combo = FittingCombo(self)
         # A combo and a year field read their VALUE to a reader, never their
         # purpose; the row's own caption names the group, so each field
         # answers for its own dimension.
         self.year_input.setAccessibleName(YEAR_ACCESSIBLE_NAME)
         self.month_combo.setAccessibleName(MONTH_ACCESSIBLE_NAME)
         self.day_combo.setAccessibleName(DAY_ACCESSIBLE_NAME)
-        if ltr_date_order:
+        if ltr_date_order or editor_ltr_order:
             row_layout.addWidget(self.day_combo, 1)
             row_layout.addWidget(self.month_combo, 1)
             row_layout.addWidget(self.year_input)
@@ -270,6 +280,9 @@ class DateSelectorRow(YearRangeValidationMixin, QWidget):
             row_layout.addWidget(self.year_input)
             row_layout.addWidget(self.month_combo, 1)
             row_layout.addWidget(self.day_combo, 1)
+        if ltr_date_order or editor_ltr_order:
+            QWidget.setTabOrder(self.day_combo, self.month_combo)
+            QWidget.setTabOrder(self.month_combo, self.year_input)
 
         # Only set_date turns the announcement guard off: its field writes
         # are setup, not selections (see set_date).
@@ -498,7 +511,7 @@ class _ElidingLabel(QLabel):
                          mark + text)
 
 
-class _ReminderPill(QFrame):
+class _ReminderPill(KeyboardFocusRingMixin, QFrame):
     """The compact card's reminder summary pill: bell, summary, chevron.
 
     The pill is the compact editor's door to the reminder sub-page: it
@@ -511,6 +524,9 @@ class _ReminderPill(QFrame):
     the summary line it sits beside already words the same fact, so a
     hover would only repeat it (the manager's chip, which has no summary
     line, keeps its informative sentence).
+
+    It takes focus: the pill is the only way into the reminder page, so a
+    keyboard user must be able to reach it (Space and Enter open it).
     """
 
     clicked = Signal()
@@ -519,6 +535,7 @@ class _ReminderPill(QFrame):
         super().__init__(parent)
         self.setObjectName("ReminderPill")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setFixedHeight(28)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 3, 10, 3)
@@ -547,6 +564,14 @@ class _ReminderPill(QFrame):
         if event.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit()
         super().mousePressEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return,
+                           Qt.Key.Key_Enter):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 def _invalidate_layout_tree(layout) -> None:
@@ -587,9 +612,9 @@ class _PinnedStack(QStackedWidget):
     The stacked default answers the current page's own raw hint - but the
     honest answer needs the settle's forcing first (the sub-page's content
     state, the home page's live one), so ``sizeHint`` answers the
-    PIN, and the settle pins the current page's settled need (C2: the
-    home page follows the reminder checkbox's state, the sub-page holds
-    its own content height). The override must sit on the WIDGET: a
+    PIN, and the settle pins the current page's settled need (the home
+    page follows the reminder checkbox's state, the sub-page holds its
+    own content height). The override must sit on the WIDGET: a
     layout subclass's override dispatches on a direct query but the
     parent layout's item cache never re-reads it. The minimum stays the
     stack's natural one, clamped to the pin at most, so a squeeze - an
@@ -637,6 +662,9 @@ class EventInputWidget(QWidget):
     # reminder block, never two constants that can drift apart.
     COMPACT_MARGINS = (12, 11, 12, 12)
     COMPACT_SPACING = SECTION_GAP_PX
+    # The manager's text box is capped at four lines; its floor yields when
+    # the tallest reminder state needs the space (constrain_wide_text_box).
+    WIDE_TEXT_MIN_LINES = 4
     # The text box's one height: the compact card is a constant size across
     # the checkbox states and the two stack pages, so the box is pinned
     # instead of capped. The floor above stays the shared squeeze guard.
@@ -656,8 +684,22 @@ class EventInputWidget(QWidget):
         Each page measures at its own live content state, so the card's
         height follows the reminder state with the top edge anchored."""
         super().__init__(parent)
+        self._reminder_single_line = reminder_single_line
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        # The keyboard's seat when the editor opens: focus lands HERE, not in
+        # the text box, so nothing starts blinking a caret or reading as the
+        # active control - and Tab walks into the form from the card's own
+        # edge. Deliberately a seat of its own rather than the card's focus
+        # policy: Qt hands focus to the nearest focusable ANCESTOR of whatever
+        # is clicked, so a focusable card would pull the caret out of the box
+        # on every click that lands on a chip, the pill or a label.
+        self.entry_focus = QWidget(self)
+        self.entry_focus.setFixedSize(0, 0)
+        self.entry_focus.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.entry_focus.setAccessibleName(CARD_ACCESSIBLE_NAME)
+        self.entry_focus.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(15, 15, 15, 15)
@@ -667,7 +709,8 @@ class EventInputWidget(QWidget):
         self.title_label = QLabel("افزودن/ویرایش رویداد")
 
         # Optional date selector (event manager "add" flow); hidden by default.
-        self.date_row = DateSelectorRow(parent=self, numbered_months=True)
+        self.date_row = DateSelectorRow(parent=self, editor_ltr_order=reminder_single_line,
+                                        numbered_months=True)
         # The row owns the picked widgets; the editor keeps them under the
         # names its interface has always had, so every reader (tests included)
         # reaches the same widgets it always did.
@@ -687,9 +730,8 @@ class EventInputWidget(QWidget):
         text_option = QTextOption()
         text_option.setTextDirection(Qt.LayoutDirection.RightToLeft)
         self.text_edit.document().setDefaultTextOption(text_option)
-        # The editor absorbs every spare pixel of the overlay; the floor only
-        # guards against a squeezed two-line minimum. The actual size comes
-        # from the overlay geometry of each host window.
+        # The host bounds the wide shape through constrain_wide_text_box(); the
+        # compact shape keeps its own fixed height.
         self.text_edit.setMinimumHeight(44)
 
         recurrence_row = QHBoxLayout()
@@ -751,10 +793,18 @@ class EventInputWidget(QWidget):
             self.reminder_checkbox.setAccessibleName("یادآوری")
             reminder_label = self._make_reminder_row_label("یادآوری:")
             self._reminder_row_labels.insert(0, reminder_label)
+            self._reminder_focus_label = reminder_label
+            self._reminder_focus_outline = QFrame(self)
+            self._reminder_focus_outline.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            self._reminder_focus_outline.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self._reminder_focus_outline.hide()
+            self.reminder_checkbox.setProperty("externalFocusOutline", True)
+            self.reminder_checkbox.installEventFilter(self)
+            reminder_label.installEventFilter(self)
             label_width = self._reminder_label_column_width()
             for label in self._reminder_row_labels:
                 label.setFixedWidth(label_width)
-                # R1: every caption hugs its own control. The column stays
+                # Every caption hugs its own control. The column stays
                 # one width (the controls share one edge), but the text is
                 # aligned to that column's control side, so each caption's
                 # ink sits exactly LABEL_CONTROL_GAP_PX off its control and
@@ -853,7 +903,7 @@ class EventInputWidget(QWidget):
         # line exactly once, and a refresh that does not touch the style
         # at all.
         self._summary_errored = False
-        # R4: the wide editor's last LIVE summary wording. A torn clock is
+        # The wide editor's last LIVE summary wording. A torn clock is
         # no reminder value (``reminder()`` answers None), but hiding the
         # line mid-typing would collapse its row and grow the text box
         # under the user's hands - the wide shape keeps the last wording
@@ -914,7 +964,7 @@ class EventInputWidget(QWidget):
         # the lead's), but the pill's summary carries it and the gate
         # re-derives with the reminder's shape, so the hint refresh covers
         # both - and like every other panel action it ends a live ceiling
-        # notice (R3).
+        # notice.
         self.daily_checkbox.toggled.connect(self._on_daily_toggled)
         # The hint re-reads the clock every minute: a reminder picked a minute
         # before its fire time flips to the past wording without a rebuild.
@@ -924,6 +974,14 @@ class EventInputWidget(QWidget):
         self._reminder_hint_timer = QTimer(self)
         self._reminder_hint_timer.setInterval(60 * 1000)
         self._reminder_hint_timer.timeout.connect(self._update_reminder_hint)
+        # A shape change parked under a held mouse button (see
+        # _emit_reminder_shape_changed): the release re-emits one turn later,
+        # so the click that caused it has already run.
+        self._shape_parked = False
+        self._shape_release_timer = QTimer(self)
+        self._shape_release_timer.setSingleShot(True)
+        self._shape_release_timer.setInterval(0)
+        self._shape_release_timer.timeout.connect(self._flush_reminder_shape)
 
         self.update_styles()
         # The checkbox is off until a flow applies a reminder; the toggle
@@ -932,12 +990,16 @@ class EventInputWidget(QWidget):
         self._on_reminder_toggled()
         self._update_save_button_state()
 
+    def focus_entry(self) -> None:
+        """Hand the keyboard to the card's own seat (see ``entry_focus``)."""
+        self.entry_focus.setFocus(Qt.FocusReason.OtherFocusReason)
+
     # --- compact card pages ---------------------------------------------------
 
     def _build_compact_pages(self, main_layout, recurrence_row):
         """The compact card's two pages inside one constant-height stack.
 
-        The compact card's height follows state (C2): the home page holds
+        The compact card's height follows state: the home page holds
         no empty stretch under a switched-off reminder, and the reminder
         sub-page carries its own content height. The card's top edge
         stays anchored - every re-fit grows or shrinks the bottom edge
@@ -1023,6 +1085,10 @@ class EventInputWidget(QWidget):
         self._reminder_stack.addWidget(self._reminder_scroll)
         self._reminder_stack.setCurrentWidget(home_page)
         main_layout.addWidget(self._reminder_stack)
+        # The pill is the page's only door, so Tab must reach it from the
+        # tick beside it; the chain otherwise follows widget creation order.
+        # Both widgets share a window only once the page is in the layout.
+        QWidget.setTabOrder(self.reminder_checkbox, self._reminder_pill)
 
     def _make_reminder_row_label(self, text: str) -> QLabel:
         """One label column caption («یادآوری:», «ساعت:») of the wide editor."""
@@ -1053,8 +1119,13 @@ class EventInputWidget(QWidget):
     def _summary_measure_label(self) -> QLabel:
         """The one measuring twin for the summary boxes (see ``__init__``)."""
         if self._summary_measure is None:
-            self._summary_measure = QLabel()
+            # Parented and hidden: a parentless twin is a top-level window on
+            # its own, so it outlived the editor whenever Python kept the
+            # wrapper (one stray label per open). Hidden,
+            # because it is a measuring aid, not a surface.
+            self._summary_measure = QLabel(self)
             self._summary_measure.setWordWrap(True)
+            self._summary_measure.hide()
             font = QFont(APP_CONFIG.FONT_FAMILY)
             font.setPixelSize(12)
             font.setBold(True)
@@ -1074,7 +1145,7 @@ class EventInputWidget(QWidget):
         return label.sizeHint().height()
 
     def _summary_line_height(self) -> int:
-        """The summary's one-line box height on this machine's raster (R4).
+        """The summary's one-line box height on this machine's raster.
 
         Measured on the same twin at a width no wording can wrap in, so
         the answer is the pure line - the wide editor's standing slot is
@@ -1087,10 +1158,10 @@ class EventInputWidget(QWidget):
         Each copy holds exactly its live wording's wrap - no air above or
         below a one-line message. The old sub-page rule reserved the worst
         honest wording's height so the daily toggle could not move the box;
-        that reserved second line was the loose gap S7 removes. The box now
-        follows its wording the way the page already follows its row state,
-        and every wording change arrives on the same shape signal the hosts
-        re-fit from, so the two never disagree."""
+        that reserved second line was the loose gap this settle removes. The
+        box now follows its wording the way the page already follows its row
+        state, and every wording change arrives on the same shape signal the
+        hosts re-fit from, so the two never disagree."""
         if self._reminder_stack is None:
             return
         self.reminder_hint_label.setFixedHeight(
@@ -1102,14 +1173,14 @@ class EventInputWidget(QWidget):
     def _settle_compact_stack_height(self, width: int = 0):
         """Settle the CURRENT page's height at ``width``.
 
-        The old rule pinned both pages to one constant card height; C2
-        relaxed the home page and R8 the sub-page after it. The home page
-        measures at its LIVE state - the reminder checkbox is the state
-        (off: the checkbox row alone; on: pill + summary line) - so a
-        switched-off reminder holds no empty stretch under it, and the
-        sub-page measures its own live content the same way - the daily
-        row hidden under «همان روز» takes its height with it - so no
-        picker action leaves a gap behind a hidden row. Both pages keep
+        The old rule pinned both pages to one constant card height; each page
+        now follows its own live content. The home page measures
+        at its LIVE state - the reminder checkbox is the state (off: the
+        checkbox row alone; on: pill + summary line) - so a switched-off
+        reminder holds no empty stretch under it, and the sub-page
+        measures its own live content the same way - the daily row hidden
+        under «همان روز» takes its height with it - so no picker action
+        leaves a gap behind a hidden row. Both pages keep
         the top edge anchored (the hosts' fits never re-center); only
         the card's bottom edge moves. A font scale that outgrows a
         page's live content is still the scroll's job. Both pages
@@ -1189,8 +1260,8 @@ class EventInputWidget(QWidget):
         save button obeys the page's own enable rule (the pickers'
         verdict), never the event text's save rule."""
         if self._reminder_stack is not None:
-            # A4: the page is a fresh session - a refusal from the last
-            # one has no place on the notice line here.
+            # The page is a fresh session - a refusal from the last one
+            # has no place on the notice line here.
             self.lead_picker.clear_limit_attempt()
             self._reminder_page_snapshot = (
                 self.lead_picker.value(), self.time_field.raw_cells(),
@@ -1202,7 +1273,7 @@ class EventInputWidget(QWidget):
             # so the switch comes before the derivation.
             self._reminder_stack.setCurrentWidget(self._reminder_scroll)
             self._update_save_button_state()
-            # R3: the page carries its own copy of the summary line, and a
+            # The page carries its own copy of the summary line, and a
             # notice just released must not be readable on the page the user
             # arrived at - the refresh re-words both copies (and re-fits
             # through the same shape signal the refit below rides).
@@ -1223,10 +1294,10 @@ class EventInputWidget(QWidget):
 
     def _close_reminder_page(self):
         if self._reminder_stack is not None:
-            # A4: the page's session ends with it; the home page's summary
+            # The page's session ends with it; the home page's summary
             # must not name a ceiling of controls it no longer shows.
             self.lead_picker.clear_limit_attempt()
-            # A6: «تأیید» may hold focus (a click focuses it), and the home
+            # «تأیید» may hold focus (a click focuses it), and the home
             # page can disable its save - no event text does. A disabled
             # widget cannot keep focus, so Qt walks the ring to «لغو» with a
             # Tab reason and the next Space cancels the event; the repair
@@ -1315,13 +1386,14 @@ class EventInputWidget(QWidget):
         """Esc on the reminder sub-page discards the page's picks like the
         «بازگشت» button (the entry snapshot is restored) and the press is
         consumed, so it never reaches the popup hosting the editor while
-        that page is up. On the home page (and in the wide shape, which
-        has no sub-page) Esc keeps its old behavior: unhandled, it
-        propagates to the host."""
-        if (self._reminder_stack is not None
-                and self._reminder_stack.currentWidget() is self._reminder_scroll
-                and event.key() == Qt.Key.Key_Escape):
-            self._discard_reminder_page()
+        that page is up. On the home page and in the wide shape, Esc is
+        the cancel button's keyboard twin."""
+        if event.key() == Qt.Key.Key_Escape:
+            if (self._reminder_stack is not None
+                    and self._reminder_stack.currentWidget() is self._reminder_scroll):
+                self._discard_reminder_page()
+            else:
+                self.canceled.emit()
             event.accept()
             return
         super().keyPressEvent(event)
@@ -1336,7 +1408,8 @@ class EventInputWidget(QWidget):
             " border-radius: 14px; }"
             "QFrame#ReminderPill:hover {"
             f" background-color: {palette['HOVER_BG']};"
-            f" border-color: {palette['ACCENT_COLOR']}; }}")
+            f" border-color: {palette['ACCENT_COLOR']}; }}"
+            + keyboard_focus_ring_css("QFrame#ReminderPill", palette))
         self._reminder_pill.bell_label.setStyleSheet(
             f"color: {palette['ACCENT_COLOR']};"
             f" font-family: '{APP_CONFIG.FONT_AWESOME_FAMILY}';"
@@ -1434,6 +1507,9 @@ class EventInputWidget(QWidget):
 
     def hideEvent(self, event):
         self._reminder_hint_timer.stop()
+        # A closed card has no shape left to re-fit; a parked signal would
+        # otherwise land on hosts that are already tearing the overlay down.
+        self._drop_shape_gate()
         super().hideEvent(event)
 
     def _reminder_now(self) -> datetime.datetime:
@@ -1447,7 +1523,9 @@ class EventInputWidget(QWidget):
         and the save gate: ``fire_minute_passed`` compares the fire time's
         minute with the clock's, so the current minute is always a real
         choice - the field holds whole minutes and no seconds - and only an
-        earlier minute is spent. A daily chain is late only when its whole
+        earlier minute is spent. The day a recurring round walks from is
+        that same seam's, so a pinned clock and a pinned day cannot
+        disagree. A daily chain is late only when its whole
         round is spent, so its last fire (the occurrence day's own) is the
         one that decides.
         """
@@ -1459,7 +1537,7 @@ class EventInputWidget(QWidget):
             return False
         key = make_event_key(occurrence, self.recurrence())
         now = self._reminder_now()
-        today = jdatetime.date.today()
+        today = jdatetime.date.fromgregorian(date=now.date())
         if reminder.get(REMINDER_DAILY_FIELD):
             last_fire = chain_last_fire_at(key, reminder, today=today)
             return last_fire is not None and fire_minute_passed(last_fire, now)
@@ -1551,6 +1629,8 @@ class EventInputWidget(QWidget):
         for label in getattr(self, "_reminder_row_labels", ()):
             label.setStyleSheet(
                 f"color: {palette['TEXT_COLOR']}; font-family: '{APP_CONFIG.FONT_FAMILY}'; font-size: 13px; font-weight: bold; border: none; background: transparent;")
+        if self._reminder_single_line and not self._reminder_focus_outline.isHidden():
+            self._show_reminder_focus_outline()
         self._apply_summary_style()
         if self._reminder_stack is not None:
             # The compact card's pill and stack height, re-measured for
@@ -1604,7 +1684,7 @@ class EventInputWidget(QWidget):
                 self.date_row.blockSignals(blocked)
         self.recurrence_combo.setCurrentIndex(
             _RECURRENCE_VALUES.index(recurrence) if recurrence in _RECURRENCE_VALUES else 0)
-        # R4: a new load starts a new summary story - the stale wording of
+        # A new load starts a new summary story - the stale wording of
         # the previous event can never stand in for a torn clock here.
         self._last_summary_text = None
         if reminder is not None:
@@ -1787,7 +1867,7 @@ class EventInputWidget(QWidget):
         # and the living prefill re-aims with it, before the hint reads the
         # new key.
         self._advance_living_prefill()
-        # R3: a recurrence flip is another action in the panel, and its
+        # A recurrence flip is another action in the panel, and its
         # ceiling is a different one - the refusal does not ride along.
         self.lead_picker.clear_limit_attempt()
         self._update_reminder_hint()
@@ -1842,7 +1922,7 @@ class EventInputWidget(QWidget):
         row either way."""
         self._living_prefill = False
         self._living_pair = None
-        # R3: a clock edit is another action in the panel - the ceiling's
+        # A clock edit is another action in the panel - the ceiling's
         # notice answers the attempt, not the state the user moved on to.
         # The lead picker's own ``changed`` is NOT one here: a refused «+»
         # emits it too, and the flag it just armed is the notice itself.
@@ -1854,12 +1934,12 @@ class EventInputWidget(QWidget):
         """The stepper row's visibility flip: the wording is unchanged,
         so the hint does not re-read - only the card's height moved, and
         the hosts re-fit from the same signal a shape change rides."""
-        self.reminder_shape_changed.emit()
+        self._emit_reminder_shape_changed()
 
     def _on_daily_toggled(self, *_args):
         """The «هر روز» switch: the chain is a reminder action, so it re-words
         the summary (the pill carries the daily mark) and ends any live
-        ceiling notice first (R3)."""
+        ceiling notice first."""
         self.lead_picker.clear_limit_attempt()
         self._update_reminder_hint()
 
@@ -1872,7 +1952,7 @@ class EventInputWidget(QWidget):
         self._living_prefill = False
         self._living_pair = None
         self.time_field.set_time(hhmm)
-        # R3: a clock preset is that same user act.
+        # A clock preset is that same user act.
         self.lead_picker.clear_limit_attempt()
         self._update_reminder_hint()
 
@@ -1885,7 +1965,7 @@ class EventInputWidget(QWidget):
         before it re-aims a spent fire time."""
         self._refresh_past_date_gate()
         self._advance_living_prefill()
-        # R3: the picked date is another action; the refusal belonged to the
+        # The picked date is another action; the refusal belonged to the
         # ceiling the date it spoke for had - it never follows the move.
         self.lead_picker.clear_limit_attempt()
         self._update_reminder_hint()
@@ -1970,7 +2050,7 @@ class EventInputWidget(QWidget):
         drops the pickers. The daily row's and the summary line's own
         visibility re-derive in the hint refresh that follows."""
         checked = self.reminder_checkbox.isChecked()
-        # R3: ticking or unticking the reminder is the panel's own gate, so a
+        # Ticking or unticking the reminder is the panel's own gate, so a
         # refusal picked up on one side of it never waits on the other.
         self.lead_picker.clear_limit_attempt()
         if self._reminder_stack is not None:
@@ -1984,6 +2064,9 @@ class EventInputWidget(QWidget):
             # out while the reminder is off.
             self.lead_panel.setVisible(checked)
         self._update_reminder_hint()
+        if self.reminder_checkbox.mouse_toggle_in_progress and self._shape_parked:
+            self._drop_shape_gate()
+            self.reminder_shape_changed.emit()
 
     def _refresh_past_date_gate(self):
         """The past-date verdict for the reminder box.
@@ -2282,7 +2365,7 @@ class EventInputWidget(QWidget):
                                     next_fire, next_round=True)
                     else:
                         text = self._fire_hint_text(fire_at)
-        # R4: the wide editor's summary line is a standing slot while the
+        # The wide editor's summary line is a standing slot while the
         # reminder is on. A torn clock is no reminder VALUE, but the line
         # must not leave: hiding it collapses its row and the text box
         # grows into the freed space, so every row under the cursor jumps
@@ -2294,7 +2377,7 @@ class EventInputWidget(QWidget):
             self._last_summary_text = text
         # The ceiling's verdict outranks the fire wording while the box
         # sits at or above it: the picker names that verdict and this line
-        # hosts it (S7 removed the dedicated row), in the warning tone,
+        # hosts it (the dedicated row is gone), in the warning tone,
         # and the fire wording returns the moment the value is valid
         # again. A dead date's summary is already None - nothing to
         # overrule there.
@@ -2337,12 +2420,84 @@ class EventInputWidget(QWidget):
         # One emit covers every driver (open, toggle, field change, minute
         # tick): the hosts re-fit from the editor's size hint, and a refresh
         # that changed nothing re-fits to the same numbers.
-        self.reminder_shape_changed.emit()
+        self._emit_reminder_shape_changed()
         # The sub-page's «تأیید» reads the pickers with every refresh: a
         # torn cell greys it and a completed clock re-enables it (the
         # silent heals ride the same refresh through ``changed``). On the
         # home page the same derivation answers the text rule.
         self._update_save_button_state()
+
+    def _emit_reminder_shape_changed(self) -> None:
+        """Tell the hosts the card's shape moved, deferring held gestures.
+
+        A press on any control moves the focus out of the stepper's box,
+        whose focus-out commits the typed lead; the daily row can then
+        appear and the card grow before the release lands, sliding the
+        button that was pressed out from under it (the click is lost).
+        Parking the signal until the release keeps the card still for the
+        duration of the gesture; the release re-emits one turn later, after
+        the click handler has run. The reminder checkbox's own press has
+        already landed, so its toggle flushes the parked change immediately."""
+        if QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
+            if not self._shape_parked:
+                self._shape_parked = True
+                QApplication.instance().installEventFilter(self)
+            return
+        self._drop_shape_gate()
+        self.reminder_shape_changed.emit()
+
+    def _flush_reminder_shape(self) -> None:
+        if self._shape_parked:
+            self._emit_reminder_shape_changed()
+
+    def _drop_shape_gate(self) -> None:
+        if not self._shape_parked:
+            return
+        self._shape_parked = False
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+        self._shape_release_timer.stop()
+
+    def eventFilter(self, watched, event) -> bool:
+        if self._reminder_single_line:
+            if watched is self.reminder_checkbox:
+                if event.type() == QEvent.Type.FocusIn:
+                    if event.reason() in (Qt.FocusReason.TabFocusReason,
+                                          Qt.FocusReason.BacktabFocusReason,
+                                          Qt.FocusReason.ShortcutFocusReason):
+                        self._show_reminder_focus_outline()
+                elif event.type() in (QEvent.Type.FocusOut, QEvent.Type.MouseButtonPress,
+                                       QEvent.Type.Hide):
+                    self._reminder_focus_outline.hide()
+            if (watched in (self.reminder_checkbox, self._reminder_focus_label)
+                    and event.type() in (QEvent.Type.Move, QEvent.Type.Resize)
+                    and not self._reminder_focus_outline.isHidden()):
+                self._show_reminder_focus_outline()
+        # Installed only while a shape change is parked, so the whole app's
+        # event stream passes through here for the rest of one gesture.
+        if (getattr(self, "_shape_parked", False)
+                and event.type() == QEvent.Type.MouseButtonRelease
+                and not QApplication.mouseButtons()):
+            QApplication.instance().removeEventFilter(self)
+            self._shape_release_timer.start()
+        return super().eventFilter(watched, event)
+
+    def _show_reminder_focus_outline(self) -> None:
+        label = self._reminder_focus_label
+        icon = self.reminder_checkbox.icon_label
+        label_rect = label.rect()
+        label_rect.moveTopLeft(label.mapTo(self, label_rect.topLeft()))
+        icon_rect = icon.rect()
+        icon_rect.moveTopLeft(icon.mapTo(self, icon_rect.topLeft()))
+        bounds = label_rect.united(icon_rect).adjusted(-4, -3, 4, 3)
+        palette = APP_CONFIG.get_current_palette()
+        ink = legible_on(palette["ACCENT_COLOR"], palette["BACKGROUND_COLOR"], 3.0)
+        self._reminder_focus_outline.setStyleSheet(
+            f"QFrame {{ background: transparent; border: 1px solid {ink}; border-radius: 6px; }}")
+        self._reminder_focus_outline.setGeometry(bounds)
+        self._reminder_focus_outline.show()
+        self._reminder_focus_outline.raise_()
 
     def _apply_summary_style(self) -> None:
         """Re-theme the summary line(s) from the errored verdict.
@@ -2373,7 +2528,7 @@ class EventInputWidget(QWidget):
         the style rides the text: the errored flag is re-derived here and
         the style re-applied only on a flip - a refresh that re-words the
         live hint must not re-polish the labels every minute. In the wide
-        shape the line is pinned to its one-line box (R4): a re-worded
+        shape the line is pinned to its one-line box: a re-worded
         summary can never resize the row under the cursor."""
         errored = warning or text == REMINDER_PAST_HINT
         if text is None:
@@ -2438,6 +2593,21 @@ class EventInputWidget(QWidget):
         if self.layout() is not None:
             return self.layout().sizeHint()
         return super().sizeHint()
+
+    def constrain_wide_text_box(self, height: int) -> None:
+        """Cap the wide text box at four lines, yielding its floor if needed."""
+        if not self._reminder_single_line:
+            return
+        layout = self.layout()
+        _invalidate_layout_tree(layout)
+        layout.activate()
+        other_rows = (layout.minimumSize().height()
+                      - self.text_edit.minimumHeight())
+        four_lines = (self.WIDE_TEXT_MIN_LINES
+                      * QFontMetrics(self.text_edit.font()).lineSpacing())
+        self.text_edit.setMinimumHeight(
+            max(44, min(four_lines, height - other_rows)))
+        self.text_edit.setMaximumHeight(four_lines)
 
     def fitted_height(self, width: int) -> int:
         """The height the editor needs at ``width``.
