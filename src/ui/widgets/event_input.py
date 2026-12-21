@@ -1193,7 +1193,7 @@ class EventInputWidget(QWidget):
             # one has no place on the notice line here.
             self.lead_picker.clear_limit_attempt()
             self._reminder_page_snapshot = (
-                self.lead_picker.value(), self.time_field.time(),
+                self.lead_picker.value(), self.time_field.raw_cells(),
                 self.daily_checkbox.isChecked())
             self.save_button.setText("تأیید")
             self.cancel_button.setText("بازگشت")
@@ -1289,16 +1289,20 @@ class EventInputWidget(QWidget):
         the editor goes back to the event page, so the pill keeps reading
         the values the user last committed."""
         snapshot = self._reminder_page_snapshot
+        # Leave the page before restoring the raw clock cells: hiding the
+        # sub-page moves focus off any focused cell, and the app-level
+        # focusChanged heal would otherwise normalize a restored incomplete
+        # clock back to a complete time.
+        self._close_reminder_page()
         if snapshot is not None:
-            lead, clock, daily = snapshot
+            lead, clock_cells, daily = snapshot
             if lead is not None:
                 self.lead_picker.set_value(lead)
-            if clock is not None:
-                self.time_field.set_time(clock)
+            if clock_cells is not None:
+                self.time_field.restore_raw_cells(clock_cells)
             # The daily flag LAST: its toggled fires a hint refresh, and
             # that refresh must read the restored lead and clock.
             self.daily_checkbox.setChecked(daily)
-        self._close_reminder_page()
         self._update_reminder_hint()
 
     def _refit_after_page_change(self):
@@ -1582,22 +1586,24 @@ class EventInputWidget(QWidget):
         self._past_gate_snapshot = None
         self._auto_delete_intent = bool(remove_after_finish)
         self.text_edit.setText(text)
-        self.recurrence_combo.setCurrentIndex(
-            _RECURRENCE_VALUES.index(recurrence) if recurrence in _RECURRENCE_VALUES else 0)
         self._hint_anchor = anchor
         self._living_prefill = False
         self._living_pair = None
         # A visible picker is authoritative for the hint, so install the new
-        # date before any reminder gate or the baseline reads it. The
-        # manager resets the visible row after set_data returns; without
-        # this, the stale previous date could gate the incoming reminder off
-        # and leave the baseline holding None.
+        # date before any reminder gate or the baseline reads it - including
+        # the recurrence write below, whose currentIndexChanged can run the
+        # past-date gate against the stale previous date. The manager resets
+        # the visible row after set_data returns; without this, the stale
+        # previous date could gate the incoming reminder off and leave the
+        # baseline holding None.
         if anchor is not None and not self.date_row.isHidden():
             blocked = self.date_row.blockSignals(True)
             try:
                 self.date_row.set_date(anchor)
             finally:
                 self.date_row.blockSignals(blocked)
+        self.recurrence_combo.setCurrentIndex(
+            _RECURRENCE_VALUES.index(recurrence) if recurrence in _RECURRENCE_VALUES else 0)
         # R4: a new load starts a new summary story - the stale wording of
         # the previous event can never stand in for a torn clock here.
         self._last_summary_text = None

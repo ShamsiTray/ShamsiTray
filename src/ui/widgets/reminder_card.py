@@ -425,7 +425,13 @@ class ReminderRow(QFrame):
             # ``_end_card_popup`` is idempotent, so the second one is a no-op.
             if end is not None:
                 end()
-            menu.deleteLater()
+            try:
+                menu.deleteLater()
+            except RuntimeError:
+                # A reconcile pass during the nested exec loop can drop this
+                # row and delete its child menu before this finally runs; the
+                # wrapper is already gone, so there is nothing left to defer.
+                pass
 
     def _place_menu_above_the_card(self, menu: QMenu) -> None:
         """(Windows) Put the popup at the top of the topmost band.
