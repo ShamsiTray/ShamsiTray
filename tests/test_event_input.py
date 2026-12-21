@@ -777,6 +777,42 @@ def test_the_sub_page_commit_verdict_is_the_pickers_own(qtbot):
     assert editor.save_button.isEnabled()
 
 
+def test_discarding_the_reminder_page_restores_a_torn_clock_raw(qtbot):
+    """The page's entry snapshot keeps raw clock cells, so «بازگشت» puts a
+    torn draft back torn instead of skipping the clock restore, and the
+    page close's focus-out heal cannot normalize the restored cells."""
+    editor = _make_editor(qtbot)
+    anchor = jdatetime.date.today() + jdatetime.timedelta(days=10)
+    editor.set_data("متن", RECURRENCE_NONE, False, anchor=anchor,
+                    reminder={"days_before": 2, "time": "10:30"})
+    editor.show()
+    editor.activateWindow()
+    QApplication.processEvents()
+    field = editor.time_field
+    field._hour_cell.clear()
+    assert field.time() is None
+    editor._open_reminder_page()
+    field.set_time("11:45")
+    editor._discard_reminder_page()
+    assert editor._reminder_stack.currentWidget() is editor._reminder_home_page
+    assert field._hour_cell.text() == ""
+    assert field._minute_cell.text() == "۳۰"
+    assert field.time() is None
+    assert editor.reminder() is None
+
+    # Esc while the torn cell holds focus: closing the page moves focus off
+    # the cell, and the restored raw cells must survive that focus-out heal.
+    editor._open_reminder_page()
+    field._hour_cell.setFocus()
+    QApplication.processEvents()
+    QTest.keyClick(field._hour_cell, Qt.Key.Key_Escape)
+    QApplication.processEvents()
+    assert editor._reminder_stack.currentWidget() is editor._reminder_home_page
+    assert field._hour_cell.text() == ""
+    assert field._minute_cell.text() == "۳۰"
+    assert field.time() is None
+
+
 def test_the_sub_page_discard_via_cancel_button_restores(qtbot):
     """«بازگشت» is Esc's twin on the button row: the pickers return to the
     entry snapshot, no `canceled` leaves the editor (the event itself is
@@ -4615,6 +4651,27 @@ def test_a_visible_date_selector_installs_before_the_reminder_loads(qtbot):
     assert editor.reminder_checkbox.isEnabled()
     assert editor.reminder_checkbox.isChecked()
     assert editor.reminder() == {"days_before": 0, "time": "10:30"}
+
+
+def test_installing_the_visible_date_precedes_the_recurrence_gate(qtbot):
+    """The date row is installed before the recurrence combo write too: a
+    mode change fires currentIndexChanged -> _on_recurrence_changed, whose
+    hint refresh runs the past-date gate. Against the stale previous date a
+    one-time incoming event would gate the reminder off and snapshot it
+    unchecked, then restore that snapshot after the new live date lands."""
+    editor = _make_editor(qtbot)
+    today = jdatetime.date.today()
+    past = today - jdatetime.timedelta(days=5)
+    live = today + jdatetime.timedelta(days=10)
+    editor.set_date_selector_visible(True, past)
+    editor.set_data("رویداد ماهانه", RECURRENCE_MONTHLY, False, anchor=past)
+    editor.set_data("متن", RECURRENCE_NONE, False, anchor=live,
+                    reminder={"days_before": 0, "time": "10:30"})
+    assert editor.event_date() == live
+    assert editor.reminder_checkbox.isChecked()
+    assert editor.reminder() == {"days_before": 0, "time": "10:30"}
+    assert editor._reminder_baseline is not None
+    assert editor._reminder_baseline[2] == {"days_before": 0, "time": "10:30"}
 
 
 def test_a_recurrence_flip_un_deads_a_past_one_time(qtbot):

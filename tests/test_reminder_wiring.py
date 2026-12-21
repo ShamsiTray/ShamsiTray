@@ -2294,6 +2294,37 @@ def test_the_snooze_menu_offers_one_action_per_kind(qtbot, monkeypatch):
         "\u200f" + label for label in SNOOZE_KIND_LABELS.values()]
 
 
+def test_a_snooze_menu_whose_row_is_dropped_mid_exec_does_not_raise(
+        qtbot, monkeypatch):
+    """A reconcile pass during the menu's nested exec loop can delete the
+    row - and with it its child menu - before the finally cleanup runs; the
+    guard still ends the popup pause and leaves no dead wrapper to delete."""
+    card = ReminderCard()
+    qtbot.addWidget(card)
+    item = _due(DUE_KEY, FAKE_TODAY, fire_at=FAKE_NOW - datetime.timedelta(hours=3))
+    card.reconcile([item], FAKE_NOW)
+    row = card._rows[0]
+    real_build = row._build_snooze_menu
+    dropped = []
+
+    def build():
+        menu = real_build()
+
+        def exec_(*_args, **_kwargs):
+            card.reconcile([], FAKE_NOW)
+            QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            dropped.append(1)
+            return None
+
+        menu.exec = exec_
+        return menu
+
+    row._build_snooze_menu = build
+    row.snooze_button.click()
+    assert dropped == [1]
+    assert card._popup_open is False
+
+
 def test_the_snooze_menu_lists_only_the_offered_kinds(qtbot):
     """The built menu carries one action per kind the row still offers, in
     kind order, and the gate hides the button when nothing is left."""
