@@ -14,10 +14,22 @@ import jdatetime
 
 from config import APP_CONFIG
 
+_ARABIC_INDIC_DIGITS = "٠١٢٣٤٥٦٧٨٩"  # U+0660 - U+0669
+
+# Only the decimal digit sets the app normalizes: a translation table leaves
+# every other character - including nondecimal digits like «²», which
+# ``isdigit()`` accepts while ``int()`` refuses - untouched.
+_TO_PERSIAN_DIGITS = str.maketrans({
+    **{ch: APP_CONFIG.PERSIAN_DIGITS[i]
+       for i, ch in enumerate("0123456789")},
+    **{ch: APP_CONFIG.PERSIAN_DIGITS[i]
+       for i, ch in enumerate(_ARABIC_INDIC_DIGITS)},
+})
+
 def to_persian_digits(s: str) -> str:
-    """Convert all English digits in a string to Persian digits."""
+    """Convert ASCII and Arabic-Indic digits in a string to Persian digits."""
     s = str(s) if not isinstance(s, str) else s
-    return "".join(APP_CONFIG.PERSIAN_DIGITS[int(ch)] if ch.isdigit() else ch for ch in s)
+    return s.translate(_TO_PERSIAN_DIGITS)
 
 def from_persian_digits(s: str) -> str:
     """Convert all Persian digits in a string to English digits."""
@@ -72,8 +84,6 @@ def format_gregorian_numeric(jdate: jdatetime.date) -> str:
 # a search that fails on «علي» vs «علی» reads as "the event is gone". Both sides
 # of the comparison go through this map, so the spellings converge on one form
 # instead of the query having to match the stored text exactly.
-
-_ARABIC_INDIC_DIGITS = "٠١٢٣٤٥٦٧٨٩"  # U+0660 - U+0669
 
 _SEARCH_NORMALIZE_MAP = {
     # Persian digits -> Latin

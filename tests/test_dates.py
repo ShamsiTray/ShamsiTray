@@ -54,6 +54,14 @@ def test_digit_conversion_preserves_non_digits():
     assert from_persian_digits("۴۲") == "42"
 
 
+def test_digit_conversion_normalizes_arabic_indic_and_keeps_nondecimal_digits():
+    assert to_persian_digits("٠١٢٣٤٥٦٧٨٩") == "۰۱۲۳۴۵۶۷۸۹"
+    # «²» is a digit to str.isdigit() but not an integer digit: translate
+    # must leave it untouched instead of raising ValueError.
+    assert to_persian_digits("روز ² [ ٩ محرم ]") == "روز ² [ ۹ محرم ]"
+    assert to_persian_digits("²³") == "²³"
+
+
 # --- names ---
 
 def test_month_and_weekday_names():

@@ -1523,6 +1523,8 @@ def test_split_lunar_date():
     assert split_lunar_date("تاسوعای حسینی [ ۹ محرم ]") == ("تاسوعای حسینی", "۹ محرم")
     assert split_lunar_date("عیدنوروز") == ("عیدنوروز", "")
     assert split_lunar_date("") == ("", "")
+    # Nondecimal digits survive; Arabic-Indic digits normalize to Persian.
+    assert split_lunar_date("روز ² [ ٩ محرم ]") == ("روز ²", "۹ محرم")
 
 
 def test_holiday_viewer_lunar_date_rides_its_title_line():
