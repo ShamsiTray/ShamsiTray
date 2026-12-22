@@ -148,16 +148,24 @@ def test_the_reminder_panel_never_yields_height_to_the_text_floor(tray, qtbot):
 
 def test_the_past_date_gate_restores_the_overlay_state(tray, qtbot):
     manager, editor = _open_editor(tray, qtbot)
+    today = jdatetime.date.today()
+    # A month/day that cannot clamp when the year changes: Esfand 30 would
+    # clamp to 29 in a non-leap year, so restoring only the year would leave
+    # the date behind today and fail the gate assertion for the wrong reason.
+    safe = jdatetime.date(today.year, 1, 15)
+    if safe < today:
+        safe = jdatetime.date(today.year + 1, 1, 15)
+    editor.date_row.set_date(safe)
+    qtbot.wait(20)
     off = _rect(editor)
     _click(editor.reminder_checkbox, qtbot)
     on = _rect(editor)
-    today = jdatetime.date.today()
 
     # A real typed year lands the event behind today, which switches the
     # reminder gate off and disables it.
     editor.year_input.setFocus()
     QTest.keyClick(editor.year_input, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
-    QTest.keyClicks(editor.year_input, str(today.year - 1))
+    QTest.keyClicks(editor.year_input, str(safe.year - 1))
     qtbot.wait(40)
     assert editor.event_date() < today
     assert not editor.reminder_checkbox.isChecked()
@@ -166,7 +174,7 @@ def test_the_past_date_gate_restores_the_overlay_state(tray, qtbot):
 
     # Back to a live day: the tick is restored and the height is the same.
     QTest.keyClick(editor.year_input, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
-    QTest.keyClicks(editor.year_input, str(today.year))
+    QTest.keyClicks(editor.year_input, str(safe.year))
     qtbot.wait(40)
     assert editor.event_date() >= today
     assert editor.reminder_checkbox.isChecked()

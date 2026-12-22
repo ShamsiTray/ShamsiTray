@@ -89,6 +89,10 @@ def redirect_boot_failure_log(tmp_path, monkeypatch):
 
     monkeypatch.setattr(pc, "boot_log_path",
                         lambda: tmp_path / pc.BOOT_LOG_NAME)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def silent_reminder_pings(monkeypatch):
     """Keep the reminder card's ping off the host audio in tests.
 

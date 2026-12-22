@@ -351,13 +351,16 @@ def test_a_muted_reminder_makes_no_play_at_all(method):
     assert player.calls == []
 
 
-def test_the_mci_route_does_not_block_the_caller():
+def test_the_mci_route_does_not_block_the_caller(monkeypatch):
     """A blocking MCI play never runs on the caller's thread: the ping returns
     while the sound is still going, which is what keeps the card responsive."""
     import threading
     import time
 
     _assigned()
+    # No host WAV dependency: the MCI route's up-front readability check must
+    # not fail on a machine without the stock calendar sound.
+    monkeypatch.setattr(ns, "_wav_bytes", lambda path: b"RIFF")
     player = _RecordingPlayer()
     player.block = threading.Event()
     player.started = threading.Event()
