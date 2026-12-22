@@ -8,8 +8,10 @@ search view, the keycap grid and the theme ink. The F1 tests fire the real
 application-wide shortcut, so the binding is proven rather than the signal it
 emits.
 """
+import gc
 import statistics
 import time
+import weakref
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, Qt
@@ -1040,6 +1042,22 @@ def test_search_matches_across_sections_and_names_the_section(qtbot):
     assert window.results_count.text().startswith(to_persian_digits(len(rows)))
 
 
+def test_a_closed_searched_window_is_released():
+    """Result cards must not keep a closed help window alive: a lambda that
+    captures the window would leave every searched window allocated."""
+    window = HelpWindow()
+    window.show()
+    _search(window, "ctrl")
+    assert window._result_rows()
+    reference = weakref.ref(window)
+    window.close()
+    del window
+    gc.collect()
+    QApplication.processEvents()
+    gc.collect()
+    assert reference() is None
+
+
 def test_the_results_count_rides_the_top_of_the_scrolled_results(qtbot):
     """The count is the results page's first row, not a fixed band above the
     column: it scrolls away with the rows it counts. It is a quiet 13px line
@@ -1213,6 +1231,16 @@ def test_a_match_across_a_separator_marks_the_word_whole():
             'style="background-color:#123456;">')
         end = marked.index("</span>", start)
         assert marked[start:end] in ("نمی\u200cشود", "نمی شود")
+
+
+def test_a_character_folded_to_several_is_marked_once():
+    """Case folding can expand one source character (ß -> ss); a single-letter
+    match inside that expansion marks the source character once, never twice."""
+    marked = _highlight_html("Straße", _normalize("s"), "#123456")
+    opening = '<span style="background-color:#123456;">'
+    assert marked.replace(opening, "").replace("</span>", "") == "Straße"
+    assert f"{opening}S</span>" in marked
+    assert f"{opening}ß</span>" in marked
 
 
 def test_search_answers_the_same_wherever_the_word_is_spaced(qtbot):
@@ -1496,8 +1524,9 @@ def test_the_version_reads_at_the_rail_foot(qtbot):
     window.show()
     QApplication.processEvents()
     label = window.version_label
-    assert label.text() == f"نسخه {to_persian_digits(APP_CONFIG.APP_VERSION)}"
-    assert label.accessibleName() == "نسخه برنامه"
+    expected = f"نسخه {to_persian_digits(APP_CONFIG.APP_VERSION)}"
+    assert label.text() == expected
+    assert label.accessibleName() == expected
     assert label.focusPolicy() == Qt.FocusPolicy.NoFocus  # reading matter
     assert label.objectName() == "HelpVersionLabel"
 
@@ -1576,14 +1605,23 @@ def test_an_applied_theme_restyles_an_open_help_window(tray, monkeypatch):
 
 def test_the_tray_row_opens_the_same_window(tray, qtbot):
     menu = tray.contextMenu()
+    menu.popup(menu.pos())
+    qtbot.wait(20)
     row = next(action.defaultWidget() for action in menu.actions()
                if hasattr(action, "defaultWidget")
                and getattr(action.defaultWidget(), "label", None) is not None
                and action.defaultWidget().label.text() == "راهنما")
-    row.triggered.emit()
-    qtbot.wait(160)  # close_menu_then defers the open past the menu's dismissal
-    assert tray.help_window is not None
-    assert tray.help_window.isVisible()
+    try:
+        assert menu.isVisible()
+        QTest.mouseClick(row, Qt.MouseButton.LeftButton,
+                         pos=row.rect().center())
+        # close_menu_then defers the open past the menu's dismissal.
+        assert tray.help_window is None
+        qtbot.wait(160)
+        assert tray.help_window is not None
+        assert tray.help_window.isVisible()
+    finally:
+        menu.close()
 
 
 def test_f1_opens_the_help_window_from_the_calendar(tray, qtbot):

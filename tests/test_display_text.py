@@ -83,10 +83,25 @@ def test_a_trailing_joiner_stays_out_of_the_isolate():
     assert f"{LRI}ShamsiTraySetup{PDI}-" in rtl_display_text(text)
 
 
+def test_a_date_format_with_a_comma_is_one_isolate():
+    """``Mon DD, YYYY`` is one date token: splitting at the comma lets the RTL
+    paragraph put the year before the month and day."""
+    token = "Mon DD, YYYY"
+    text = f"قالب {token} عوض می‌شود."
+    start = text.index(token)
+    assert latin_runs(text) == [(start, start + len(token))]
+    display = rtl_display_text(text)
+    assert f"{LRI}{token}{PDI}" in display
+    stripped = _isolated_body(display).replace(LRI, "").replace(PDI, "")
+    assert stripped == text
+
+
 def test_a_space_only_continues_a_run_into_more_token_material():
     assert latin_runs("Esc همیشه") == [(0, 3)]
     assert latin_runs("Esc: پس") == [(0, 3)]
     assert latin_runs("Esc (F1)") == [(0, 3), (5, 7)]
+    assert latin_runs("Esc,") == [(0, 3)]
+    assert rtl_display_text("«Esc,»") == f"{RLM}«{LRI}Esc{PDI},»"
 
 
 def test_preparation_is_idempotent_and_balanced():

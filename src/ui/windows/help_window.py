@@ -370,7 +370,13 @@ def _highlight_html(text: str, needle: str, highlight: str,
         pieces.append(f'<span style="{style}">'
                       f'{_escape(text[start:end])}</span>')
         cursor = end
-        position = folded.find(needle, position + len(needle))
+        # A source character can fold to several (case folding's ß -> ss), so
+        # the next match must start after every folded character this one
+        # already marked.
+        next_position = position + len(needle)
+        while next_position < len(spans) and spans[next_position][0] < end:
+            next_position += 1
+        position = folded.find(needle, next_position)
     pieces.append(_escape(text[cursor:]))
     return "".join(pieces)
 
@@ -529,7 +535,7 @@ class _WrappedLabel(QLabel):
 class _SearchResultRow(KeyboardFocusRingMixin, QFrame):
     """One search hit: its section, its term and the matching line."""
 
-    activated = Signal()
+    activated = Signal(int)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -581,7 +587,7 @@ class _SearchResultRow(KeyboardFocusRingMixin, QFrame):
     def mouseReleaseEvent(self, event):
         if (event.button() == Qt.MouseButton.LeftButton
                 and self.rect().contains(event.position().toPoint())):
-            self.activated.emit()
+            self.activated.emit(self.section_index)
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -589,7 +595,7 @@ class _SearchResultRow(KeyboardFocusRingMixin, QFrame):
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter,
                            Qt.Key.Key_Space) and not event.isAutoRepeat():
-            self.activated.emit()
+            self.activated.emit(self.section_index)
             event.accept()
             return
         super().keyPressEvent(event)
@@ -792,8 +798,8 @@ class HelpWindow(BaseFramelessWindow):
         # bottom-right corner - rather than in the tray menu: it is an
         # occasional question, while the menu's height is paid on every open.
         # Reading matter only, so it is no Tab stop.
-        self.version_label = QLabel(
-            f"نسخه {to_persian_digits(APP_CONFIG.APP_VERSION)}")
+        version_text = f"نسخه {to_persian_digits(APP_CONFIG.APP_VERSION)}"
+        self.version_label = QLabel(version_text)
         self.version_label.setObjectName("HelpVersionLabel")
         self.version_label.setTextFormat(Qt.TextFormat.PlainText)
         # The rail's rows inset their own ink by this much inside the column;
@@ -806,7 +812,7 @@ class HelpWindow(BaseFramelessWindow):
         # rows are sections the reader picks, and a right-aligned footer read as
         # one more row. Centring says "this is the foot of the column".
         self.version_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.version_label.setAccessibleName("نسخه برنامه")
+        self.version_label.setAccessibleName(version_text)
         rail_column.addWidget(self.version_label)
         body.addLayout(rail_column)
 
@@ -1320,8 +1326,7 @@ class HelpWindow(BaseFramelessWindow):
         """
         while position >= len(self._result_pool):
             card = _SearchResultRow(self._results_rows)
-            card.activated.connect(
-                lambda card=card: self._jump_to_section(card.section_index))
+            card.activated.connect(self._jump_to_section)
             self._results_rows_layout.addWidget(card)
             card.hide()
             self._result_pool.append(card)
