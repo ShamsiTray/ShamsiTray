@@ -2430,6 +2430,74 @@ def test_a_snooze_menu_whose_row_is_dropped_mid_exec_does_not_raise(
     assert card._popup_open is False
 
 
+@pytest.mark.parametrize("key", [Qt.Key.Key_Escape, Qt.Key.Key_Return,
+                                  Qt.Key.Key_Enter, Qt.Key.Key_Space])
+def test_keyboard_closing_the_snooze_menu_rearms_the_button_ring(
+        qtbot, monkeypatch, key):
+    """Qt restores popup focus with PopupFocusReason, which clears the
+    keyboard ring; a menu closed from the keyboard must leave the snooze
+    button visibly keyboard-focused."""
+    card = ReminderCard()
+    qtbot.addWidget(card)
+    first = _due(DUE_KEY, FAKE_TODAY, fire_at=FAKE_NOW - datetime.timedelta(hours=3))
+    card.reconcile([first], FAKE_NOW)
+    card.show()
+    card.activateWindow()
+    QApplication.processEvents()
+    button = card._rows[0].snooze_button
+    seen = []
+
+    class KeyboardClosingMenu(QMenu):
+        def exec(self, *args, **kwargs):
+            seen.append(1)
+            QTest.keyClick(self, key)
+            button.clearFocus()
+            button.setFocus(Qt.FocusReason.PopupFocusReason)
+            QApplication.processEvents()
+            return None
+
+    monkeypatch.setattr(reminder_card_module, "PaintedSeparatorMenu",
+                        KeyboardClosingMenu)
+    button.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    assert button._keyboard_focused is True
+    button.click()
+    assert seen == [1]
+    assert button.hasFocus()
+    assert button._keyboard_focused is True
+    assert bool(button.property("keyboardFocused")) is True
+
+
+def test_mouse_closing_the_snooze_menu_leaves_the_ring_unarmed(qtbot, monkeypatch):
+    """A pointer-closed menu restores the same popup focus reason, but the
+    click did not come from the keyboard: no ring is re-armed."""
+    card = ReminderCard()
+    qtbot.addWidget(card)
+    first = _due(DUE_KEY, FAKE_TODAY, fire_at=FAKE_NOW - datetime.timedelta(hours=3))
+    card.reconcile([first], FAKE_NOW)
+    card.show()
+    card.activateWindow()
+    QApplication.processEvents()
+    button = card._rows[0].snooze_button
+
+    class MouseClosingMenu(QMenu):
+        def exec(self, *args, **kwargs):
+            button.clearFocus()
+            button.setFocus(Qt.FocusReason.PopupFocusReason)
+            QApplication.processEvents()
+            return None
+
+    monkeypatch.setattr(reminder_card_module, "PaintedSeparatorMenu",
+                        MouseClosingMenu)
+    button.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    assert button._keyboard_focused is True
+    button.click()
+    assert button.hasFocus()
+    assert button._keyboard_focused is False
+    assert bool(button.property("keyboardFocused")) is False
+
+
 def test_the_snooze_menu_lists_only_the_offered_kinds(qtbot):
     """The built menu carries one action per kind the row still offers, in
     kind order, and the gate hides the button when nothing is left."""

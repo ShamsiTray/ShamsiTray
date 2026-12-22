@@ -565,6 +565,9 @@ class CalendarDayCell(KeyboardFocusRingMixin, ClickableLabel):
             self._show_day_menu(QContextMenuEvent(
                 QContextMenuEvent.Reason.Keyboard, pos, self.mapToGlobal(pos)),
                 open_submenu="copy")
+            focused = QApplication.focusWidget()
+            if isinstance(focused, CalendarDayCell):
+                focused._apply_keyboard_focus(True)
             event.accept()
             return
         if (event.key() == Qt.Key.Key_D
