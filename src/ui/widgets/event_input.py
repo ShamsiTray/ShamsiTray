@@ -179,6 +179,16 @@ class _RingButton(KeyboardFocusRingMixin, QPushButton):
     focus ring reads this class's focus-reason property, so a click never
     outlines the button."""
 
+    activate_on_return = True
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if self.activate_on_return and not event.isAutoRepeat():
+                self.click()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
 
 class RTLTextEdit(QTextEdit):
     """A QTextEdit with right-to-left layout and placeholder text support."""

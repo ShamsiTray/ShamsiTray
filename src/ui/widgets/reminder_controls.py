@@ -416,6 +416,16 @@ class _ChipButton(KeyboardFocusRingMixin, TooltipButton):
         self.setCheckable(False)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        # QAbstractButton::focusInEvent calls fixFocusPolicy(), which
+        # overwrites the exclusive group's selection-derived policies. The
+        # picker restores them after native focus settles (see below).
+        self._restore_focus_policies = None
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        restore = self._restore_focus_policies
+        if callable(restore):
+            restore()
 
     def keyPressEvent(self, event):
         """Enter picks the chip like Space does.
@@ -424,11 +434,12 @@ class _ChipButton(KeyboardFocusRingMixin, TooltipButton):
         auto-default rule); these chips live in the card and the wide
         editor's form, so the key fell through to the editor above - where
         it now means «تأیید» on the reminder page. A focused chip must answer
-        the one key every user tries on a button.
+        the one key every user tries on a button, and a held key must stay
+        consumed without activating again.
         """
-        if (event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
-                and not event.isAutoRepeat()):
-            self.click()
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if not event.isAutoRepeat():
+                self.click()
             event.accept()
             return
         super().keyPressEvent(event)
@@ -779,6 +790,7 @@ class LeadChipPicker(QWidget):
             self._chips[days] = chip
             self._chips_flow.addWidget(chip)
         self._custom_chip = _ChipButton(CUSTOM_LEAD_CAPTION)
+        self._custom_chip._restore_focus_policies = self._sync_chip_focus_policies
         self._custom_chip.setCheckable(True)
         self._custom_chip.setFixedHeight(self.CHIP_HEIGHT_PX)
         self._custom_chip_width = chip_width_for_caption(
@@ -856,6 +868,7 @@ class LeadChipPicker(QWidget):
 
     def _make_chip(self, days: int) -> _ChipButton:
         chip = _ChipButton(reminder_lead_short_label(days))
+        chip._restore_focus_policies = self._sync_chip_focus_policies
         chip.setCheckable(True)
         chip.setFixedHeight(self.CHIP_HEIGHT_PX)
         self._chip_widths[days] = chip_width_for_caption(chip.text(),
