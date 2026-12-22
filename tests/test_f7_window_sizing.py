@@ -49,11 +49,11 @@ def test_tool_window_fits_the_work_area(tray, qtbot, opener, attribute):
         button = window.apply_button
         rect = button.rect().translated(button.mapTo(window, QPoint()))
         assert window.rect().contains(rect)
-        if area.height() >= 510:
+        if window.height() >= 501:
             panel = window.calendar_panel
             visible = panel.visibleRegion().boundingRect()
             assert visible == panel.rect()
-        elif window.height() < 531:
+        else:
             scroll = next(area for area in window.findChildren(QScrollArea)
                           if area.widget() is window.calendar_panel)
             assert scroll.verticalScrollBar().maximum() > 0

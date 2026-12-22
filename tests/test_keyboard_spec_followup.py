@@ -114,6 +114,7 @@ def test_danger_confirmation_escape_still_declines(qtbot):
     QApplication.setActiveWindow(dialog)
     QTest.keyClick(dialog, Qt.Key.Key_Escape)
     assert dialog.result() == dialog.DialogCode.Rejected
+    assert not dialog.isVisible()
 
 
 def _ordinary_update_dialog():
@@ -154,6 +155,7 @@ def test_ordinary_confirmation_escape_still_declines(qtbot):
     QTest.keyClick(dialog, Qt.Key.Key_Escape)
     assert dialog.result() == dialog.DialogCode.Rejected
     assert dialog.choice is None
+    assert not dialog.isVisible()
 
 
 def test_ordinary_confirmation_tab_reaches_an_action(qtbot):
