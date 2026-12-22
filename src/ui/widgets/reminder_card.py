@@ -43,7 +43,7 @@ from datetime import datetime
 from typing import List, Optional, Sequence
 
 import jdatetime
-from PySide6.QtCore import QEvent, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon, QPainter
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLayout, QMenu,
                                QScrollArea, QVBoxLayout,
@@ -72,6 +72,27 @@ from utils.ui_helpers import (CoverVerdict, FocusRingButton, HWND_TOPMOST,
                               win32_has_topmost_style, win32_z_move)
 
 logger = setup_logging(__name__)
+
+# The keys that close the «بعداً» menu from the keyboard: Escape dismisses it,
+# Return/Space/Enter trigger the active action. Watching only these keeps a
+# menu closed by mouse unarmed when the popup's focus restore lands on the
+# snooze button with PopupFocusReason.
+_MENU_CLOSING_KEYS = frozenset((Qt.Key.Key_Escape, Qt.Key.Key_Return,
+                                Qt.Key.Key_Enter, Qt.Key.Key_Space))
+
+
+class _MenuKeyTracker(QObject):
+    """Record whether a keypress on the menu closed it."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.keyboard_closed = False
+
+    def eventFilter(self, watched, event):
+        if (event.type() == QEvent.Type.KeyPress
+                and event.key() in _MENU_CLOSING_KEYS):
+            self.keyboard_closed = True
+        return False
 
 # The opt-in Z-order probe: with this variable set, every keep-alive decision
 # dumps the windows above the card (class, process, rect, flags) to the log.
@@ -438,9 +459,22 @@ class ReminderRow(QFrame):
             begin()
         menu.aboutToShow.connect(lambda: self._place_menu_above_the_card(menu))
         menu.aboutToHide.connect(lambda: end() if end is not None else None)
+        key_tracker = _MenuKeyTracker(menu)
+        menu.installEventFilter(key_tracker)
         try:
             menu.exec(self.snooze_button.mapToGlobal(
                 self.snooze_button.rect().center()))
+            # Escape and keyboard activation restore focus to the snooze
+            # button with PopupFocusReason, which the keyboard-ring mixin
+            # excludes; re-arm the ring for a keyboard close only.
+            if key_tracker.keyboard_closed:
+                try:
+                    if self.snooze_button.hasFocus():
+                        self.snooze_button.arm_keyboard_ring()
+                except RuntimeError:
+                    # A reconcile pass during the exec loop can drop this row
+                    # and its button before the menu loop returns.
+                    pass
         finally:
             # Both the hide signal and this guard end the pause; the card's
             # ``_end_card_popup`` is idempotent, so the second one is a no-op.

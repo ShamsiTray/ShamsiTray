@@ -169,14 +169,32 @@ def _day_cell(qtbot):
 
 
 def test_ctrl_c_opens_the_day_menu_on_its_copy_rows(qtbot, monkeypatch):
-    """Ctrl+C takes the day's date with the user: one keystroke, the menu
-    already standing on its copy rows."""
+    """Ctrl+C takes the day's date with the user: one keystroke, the real day
+    menu opens on its copy submenu, and the cell's keyboard ring survives the
+    popup focus restore (PopupFocusReason clears it)."""
     cell = _day_cell(qtbot)
-    asks = []
-    monkeypatch.setattr(cell, "_show_day_menu",
-                        lambda event, **kwargs: asks.append(kwargs))
+    cell.activateWindow()
+    cell.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    seen = []
+
+    class CapturingExecMenu(_StubExecMenu):
+        def exec(self, *args, **kwargs):
+            seen.append((self, cell._deferred_submenu))
+            # Qt restores focus to the cell with PopupFocusReason when the
+            # menu closes; the mixin excludes that reason from the ring.
+            cell.clearFocus()
+            cell.setFocus(Qt.FocusReason.PopupFocusReason)
+            return None
+
+    monkeypatch.setattr(_day_cell_module, "CenteredTextMenu", CapturingExecMenu)
     QTest.keyClick(cell, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
-    assert asks == [{"open_submenu": "copy"}]
+    assert len(seen) == 1
+    menu, deferred = seen[0]
+    assert deferred is not None and deferred[0] is menu
+    assert deferred[1] is _copy_title_action(menu).menu()
+    assert cell.hasFocus()
+    assert cell._keyboard_focused is True
 
 
 def test_ctrl_d_opens_the_distance_notice(qtbot):
