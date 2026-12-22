@@ -45,17 +45,20 @@ from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
                              QStackedWidget, QVBoxLayout, QWidget)
 
 from config import APP_CONFIG
+from ui.widgets.arrow_navigation import (ArrowMember, ArrowRow,
+                                         install_arrow_rows)
 from ui.widgets.calendar_switch import CALENDAR_GREGORIAN, CalendarSwitch
 from ui.widgets.copy_accessibility import AccessibleCopyMixin
 from ui.widgets.event_input import DateSelectorRow, GregorianDateSelectorRow
-from ui.widgets.tooltip import COPIED_TEXT, CustomTooltip, TooltipButton
+from ui.widgets.tooltip import (COPIED_TEXT, CustomTooltip, FocusTooltipButton)
 from ui.widgets.window_chrome import WindowTitleBar, apply_windows_styles
 from utils.date_utils import (describe_date_distance, describe_gregorian_distance,
                               format_distance_total_months, format_distance_units,
                               format_distance_weeks, from_persian_digits,
                               to_persian_digits, year_range_hint)
 from utils.logger import setup_logging
-from utils.ui_helpers import KeyboardFocusRingMixin, error_color, legible_on, mix_colors
+from utils.ui_helpers import (KeyboardFocusRingMixin, error_color, focus_ring_ink,
+                              keyboard_focus_ring_css, legible_on, mix_colors)
 from .base_window import BaseFramelessWindow
 
 logger = setup_logging(__name__)
@@ -316,7 +319,7 @@ class DateDistanceWindow(BaseFramelessWindow):
         # frames before the window opens - and the states with no result offer
         # no copy: shown beside the results (_recompute), hidden in
         # _reset_result, so the first open starts hidden.
-        self.copy_all_button = TooltipButton(APP_CONFIG.FAS.FA_COPY)
+        self.copy_all_button = FocusTooltipButton(APP_CONFIG.FAS.FA_COPY)
         self.copy_all_button.setToolTip("کپی همه")
         self.copy_all_button.setAccessibleName("کپی همه")
         self.copy_all_button.setFixedSize(COPY_ALL_BUTTON_PX, COPY_ALL_BUTTON_PX)
@@ -360,6 +363,7 @@ class DateDistanceWindow(BaseFramelessWindow):
         self._recompute()
         self._apply_windows_styles()
         self.set_keyboard_entry_seat(self.calendar_switch.jalali_button)
+        self._install_arrow_maps()
         self.chain_tab_order(
             self.calendar_switch.jalali_button, self.calendar_switch.gregorian_button,
             *(field for row in self._all_rows()
@@ -368,6 +372,25 @@ class DateDistanceWindow(BaseFramelessWindow):
             self.result_months, self.result_weeks,
             self.title_bar.minimize_button, self.title_bar.exit_button)
         self.add_keyboard_shortcut("Ctrl+Shift+C", self._copy_results_shortcut)
+
+    def _install_arrow_maps(self) -> None:
+        """The distance window's declared lines: the
+        caption pair and the result column. A result line that says nothing is
+        hidden, and hidden lines are skipped, so the column is exactly as long
+        as the answer is. «کپی همه» keeps its Tab seat in the card corner and
+        is in no line, as the map states."""
+        self._arrow_group = install_arrow_rows(self, [
+            ArrowRow(self.title_bar.minimize_button, self.title_bar.exit_button),
+            # The caption's ↑ has nothing above it; its ↓ reaches this first
+            # declared content line. The climb back is pinned to the caption's
+            # minimize (the control nearest the card's centre column) so the
+            # target cannot shift with the chrome's own width.
+            ArrowRow(ArrowMember(self.hero_row,
+                                 up=self.title_bar.minimize_button)),
+            ArrowRow(self.result_breakdown),
+            ArrowRow(self.result_months),
+            ArrowRow(self.result_weeks),
+        ])
 
     def _copy_results_shortcut(self):
         if self.copy_all_button.isVisible():
@@ -408,15 +431,16 @@ class DateDistanceWindow(BaseFramelessWindow):
         self._equalize_field_widths()
         font = f"font-family: '{APP_CONFIG.FONT_FAMILY}';"
         plain = "background: transparent; border: none;"
-        # The copy lines' :focus ring rides their own per-state clause, the
-        # same rule pattern the «کپی همه» button paints its ring with.
-        focus_ring = (f"border: 1px solid {palette['ACCENT_COLOR']}; "
-                      f"border-radius: {FOCUS_RING_RADIUS_PX}px;")
         # One raised surface in both themes, halfway between the window and
         # the input fill. Secondary text uses the weekday-name tone (the
         # palette's legible muted colour); GREY_COLOR is too faint on the card.
         card_bg = mix_colors(palette['BACKGROUND_COLOR'], palette['INPUT_BG_COLOR'], 0.5)
         muted = palette['WEEKDAY_NAMES_COLOR']
+        # The copy lines' :focus ring rides their own per-state clause, the
+        # same rule pattern the «کپی همه» button paints its ring with. Both
+        # are resolved from the card's own fill (the ground under them).
+        focus_ring = (f"border: 1px solid {focus_ring_ink(card_bg, card_bg)}; "
+                      f"border-radius: {FOCUS_RING_RADIUS_PX}px;")
         # The copy lines wear the converter's copy-row wash (its update_styles
         # owns the recipe): a hover affordance on the lines that copy, and
         # nothing on the message or the year hint, which copy nothing.
@@ -476,7 +500,7 @@ class DateDistanceWindow(BaseFramelessWindow):
             f"border-radius: {COPY_ALL_BUTTON_RADIUS_PX}px; background-color: transparent; }}"
             f"QPushButton:hover {{ background-color: {palette['HOVER_BG']}; }}"
             f"QPushButton:pressed {{ background-color: {palette['HOVER_BG']}; }}"
-            f"QPushButton:focus {{ border: 1px solid {palette['ACCENT_COLOR']}; }}")
+            + keyboard_focus_ring_css("QPushButton", palette, ground=card_bg))
         self._equalize_field_widths()
 
     def _equalize_field_widths(self):

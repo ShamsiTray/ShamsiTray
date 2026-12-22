@@ -46,27 +46,30 @@ import jdatetime
 from PySide6.QtCore import QEvent, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon, QPainter
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLayout, QMenu,
-                               QPushButton, QScrollArea, QVBoxLayout,
+                               QScrollArea, QVBoxLayout,
                                QWidget)
 
 from config import APP_CONFIG
 from core.reminder_engine import (SNOOZE_DAY_KIND, SNOOZE_HOUR_KIND,
                                   SNOOZE_MINUTES_KIND, SNOOZE_KINDS,
                                   CollapsedDue, is_late)
+from ui.widgets.arrow_navigation import (NO_TARGET, ArrowMember, ArrowRow,
+                                         install_arrow_rows)
 from ui.widgets.menu_widgets import PaintedSeparatorMenu
 from ui.widgets.reminder_controls import reminder_span_color
 from ui.widgets.snooze_progress import SnoozeProgress
-from ui.widgets.tooltip import TooltipButton
+from ui.widgets.tooltip import FocusTooltipButton
 from utils.date_utils import (format_jalali_day_month, format_jalali_long,
                               to_persian_digits)
 from utils.event_io import anchored, truncate_preview
 from utils.logger import setup_logging
-from utils.ui_helpers import (CoverVerdict, HWND_TOPMOST, HoverDriverMixin,
-                              accent_button_stylesheet, legible_on,
-                              mix_colors, muted_ink, paint_rounded_card,
-                              process_exe_name, scrollbar_stylesheet,
-                              win32_cover_verdict, win32_has_topmost_style,
-                              win32_z_move)
+from utils.ui_helpers import (CoverVerdict, FocusRingButton, HWND_TOPMOST,
+                              HoverDriverMixin, accent_button_stylesheet,
+                              focus_ring_ink, keyboard_focus_ring_css,
+                              legible_on, mix_colors, muted_ink,
+                              paint_rounded_card, process_exe_name,
+                              scrollbar_stylesheet, win32_cover_verdict,
+                              win32_has_topmost_style, win32_z_move)
 
 logger = setup_logging(__name__)
 
@@ -170,7 +173,10 @@ def undo_button_stylesheet(palette: dict) -> str:
         "border: 2px solid transparent; border-radius: 8px; "
         f"padding: 8px 18px; font-family: '{font}'; font-weight: bold; }}"
         f"QPushButton:hover {{ background-color: {hover}; }}"
-        f"QPushButton:pressed {{ background-color: {pressed}; }}")
+        f"QPushButton:pressed {{ background-color: {pressed}; }}"
+        + keyboard_focus_ring_css(
+            "QPushButton", palette,
+            color=focus_ring_ink(wash, palette['BACKGROUND_COLOR'])))
 
 
 def confirmation_glyph_stylesheet(palette: dict) -> str:
@@ -224,7 +230,7 @@ class SnoozeConfirmation(QFrame):
         self.label.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.label)
         layout.addStretch(1)
-        self.undo_button = QPushButton(UNDO_SNOOZE_ACTION_NAME)
+        self.undo_button = FocusRingButton(UNDO_SNOOZE_ACTION_NAME)
         self.undo_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.undo_button.clicked.connect(self._undo)
         layout.addWidget(self.undo_button)
@@ -347,11 +353,11 @@ class ReminderRow(QFrame):
             self.setAccessibleDescription(self._late_text)
         layout.addLayout(text_box, 1)
 
-        self.jump_button = TooltipButton(APP_CONFIG.FAS.FA_CALENDAR_DAY)
+        self.jump_button = FocusTooltipButton(APP_CONFIG.FAS.FA_CALENDAR_DAY)
         self.jump_button.setToolTip(JUMP_ACTION_NAME)
-        self.snooze_button = TooltipButton(APP_CONFIG.FAS.FA_CLOCK)
+        self.snooze_button = FocusTooltipButton(APP_CONFIG.FAS.FA_CLOCK)
         self.snooze_button.setToolTip(SNOOZE_ACTION_NAME)
-        self.ack_button = TooltipButton(APP_CONFIG.FAS.FA_XMARK)
+        self.ack_button = FocusTooltipButton(APP_CONFIG.FAS.FA_XMARK)
         self.ack_button.setToolTip(CLOSE_ROW_ACTION_NAME)
         for button in (self.jump_button, self.snooze_button, self.ack_button):
             button.setFixedSize(34, 34)
@@ -522,12 +528,16 @@ class ReminderRow(QFrame):
             f"color: {late_ink}; font-family: '{font}'; font-size: 12px; "
             "background: transparent; border: none;")
         icon_base = (f"font-family: '{APP_CONFIG.FONT_AWESOME_FAMILY}'; font-size: 14px; "
-                     "border: none; border-radius: 17px; background: transparent;")
+                     "border: 1px solid transparent; border-radius: 17px; background: transparent;")
         for button in (self.jump_button, self.snooze_button, self.ack_button):
             button.setStyleSheet(
                 f"QPushButton {{ color: {palette['GREY_COLOR']}; {icon_base} }}"
                 f"QPushButton:hover {{ color: {palette['TEXT_COLOR']}; "
-                f"background-color: {palette['HOVER_BG']}; }}")
+                f"background-color: {palette['HOVER_BG']}; }}"
+                + keyboard_focus_ring_css(
+                    "QPushButton", palette,
+                    color=focus_ring_ink(palette['INPUT_BG_COLOR'],
+                                         palette['INPUT_BG_COLOR'])))
 
 
 class ReminderCard(HoverDriverMixin, QWidget):
@@ -667,7 +677,7 @@ class ReminderCard(HoverDriverMixin, QWidget):
         self.footer_row = QWidget()
         footer = QHBoxLayout(self.footer_row)
         footer.setContentsMargins(0, 4, 0, 0)
-        self.ack_all_button = QPushButton("باشه")
+        self.ack_all_button = FocusRingButton("باشه")
         self.ack_all_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.ack_all_button.clicked.connect(self._ack_all)
         footer.addStretch()
@@ -691,7 +701,7 @@ class ReminderCard(HoverDriverMixin, QWidget):
         self.confirmation_label.setWordWrap(True)
         confirm_layout.addWidget(self.confirmation_label)
         confirm_layout.addStretch(1)
-        self.undo_snooze_button = QPushButton(UNDO_SNOOZE_ACTION_NAME)
+        self.undo_snooze_button = FocusRingButton(UNDO_SNOOZE_ACTION_NAME)
         self.undo_snooze_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.undo_snooze_button.clicked.connect(self._undo_clicked)
         confirm_layout.addWidget(self.undo_snooze_button)
@@ -745,7 +755,36 @@ class ReminderCard(HoverDriverMixin, QWidget):
         # so a parentless top-level window never keeps its owner alive; see
         # set_anchor.
         self._anchor = None
+        self._install_arrow_maps()
         self.update_styles()
+
+    def _install_arrow_maps(self) -> None:
+        """The card's declared lines.
+
+        Each entry is one line - «✕» · «بعداً» · «نمایش در تقویم» for a due row,
+        a lone «بازگردانی» for an in-place snooze line - and «باشه» sits in a
+        line of its own under the rows, so ↑ from it reaches the nearest
+        control of the last row and ↓ has nowhere to go. Rows are re-declared
+        from ``_entries`` after every rebuild.
+        """
+        self._arrow_group = install_arrow_rows(self, [])
+        self._refresh_arrow_rows()
+
+    def _refresh_arrow_rows(self) -> None:
+        rows = []
+        for entry in self._entries:
+            if isinstance(entry, SnoozeConfirmation):
+                rows.append(ArrowRow(entry.undo_button))
+            else:
+                rows.append(ArrowRow(entry.ack_button, entry.snooze_button,
+                                     entry.jump_button))
+        rows.append(ArrowRow(self.ack_all_button))
+        # The lone confirmation's «بازگردانی» owns the whole card when it shows
+        # (the rows and footer are hidden), so it is a dead end in both
+        # directions; while hidden the map skips it.
+        rows.append(ArrowRow(ArrowMember(self.undo_snooze_button,
+                                         up=NO_TARGET, down=NO_TARGET)))
+        self._arrow_group.set_rows(rows)
 
     # --- geometry ----------------------------------------------------------------
 
@@ -1127,6 +1166,7 @@ class ReminderCard(HoverDriverMixin, QWidget):
             self.rows_layout.addWidget(entry)
             entry.show()
             self._wire_entry(entry)
+        self._refresh_arrow_rows()
         self._fit_rows_height()
 
     def _wire_entry(self, entry) -> None:

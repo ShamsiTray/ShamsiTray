@@ -11,6 +11,7 @@ import pytest
 from config import APP_CONFIG
 from tests.qt_mousing import press, release
 from ui.widgets.checkbox import CustomCheckbox, IconCheckboxActionWidget
+from utils.ui_helpers import contrast_ratio
 
 
 def _ink_columns(label) -> list:
@@ -310,7 +311,10 @@ def test_custom_checkbox_paints_the_focus_ring_on_keyboard_focus(qtbot):
 
     def render():
         pixmap = QPixmap(box.size())
-        pixmap.fill(QColor(255, 255, 255))
+        # The ground the widget really sits on: the ring is resolved against
+        # the window background (a white fill here would hide a white ink and
+        # the comparison would pass for the wrong reason).
+        pixmap.fill(QColor(APP_CONFIG.get_current_palette()["BACKGROUND_COLOR"]))
         # Children-only: the default DrawWindowBackground would wash the
         # whole rect with the palette's Window fill under the ink.
         box.render(pixmap, renderFlags=QWidget.RenderFlag.DrawChildren)
@@ -332,6 +336,10 @@ def test_custom_checkbox_paints_the_focus_ring_on_keyboard_focus(qtbot):
     assert focused != unfocused
     ring = box._focus_ring_rect()
     assert box.rect().adjusted(0, 0, -1, -1).contains(ring)
+    # The ink the eye follows clears the ground floor.
+    ground = QColor(APP_CONFIG.get_current_palette()["BACKGROUND_COLOR"])
+    ink = focused.pixelColor(ring.center().x(), ring.top())
+    assert contrast_ratio(ink, ground) >= 4.5, ink.name()
 
 
 def test_custom_checkbox_mouse_click_focus_never_paints_the_ring(qtbot):
@@ -344,7 +352,7 @@ def test_custom_checkbox_mouse_click_focus_never_paints_the_ring(qtbot):
 
     def render():
         pixmap = QPixmap(box.size())
-        pixmap.fill(QColor(255, 255, 255))
+        pixmap.fill(QColor(APP_CONFIG.get_current_palette()["BACKGROUND_COLOR"]))
         box.render(pixmap, renderFlags=QWidget.RenderFlag.DrawChildren)
         return pixmap.toImage()
 

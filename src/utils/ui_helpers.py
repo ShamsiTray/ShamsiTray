@@ -1437,13 +1437,22 @@ def focus_next_within(root, forward: bool) -> bool:
 
 
 def keyboard_focus_ring_css(selector: str, palette: dict,
-                            color: Optional[str] = None) -> str:
+                            color: Optional[str] = None, *,
+                            fill: Optional[str] = None,
+                            ground: Optional[str] = None) -> str:
     """The ``:focus`` clause gated to keyboard focus: a mouse click never
     draws the ring. The widget carries a 1px base border (transparent when
     its resting look has none) so the ring swaps the border color without
-    moving any geometry. ``color`` defaults to the theme accent."""
-    ink = color if color is not None else legible_on(
-        palette['ACCENT_COLOR'], palette['BACKGROUND_COLOR'], 3.0)
+    moving any geometry.
+
+    ``color`` overrides the ink; otherwise it is resolved through
+    ``focus_ring_ink`` from the control's ``fill`` and the ``ground`` it sits
+    on (both defaulting to the window background)."""
+    if color is not None:
+        ink = color
+    else:
+        surface = ground if ground is not None else palette['BACKGROUND_COLOR']
+        ink = focus_ring_ink(fill if fill is not None else surface, surface)
     native_outline = " outline: none;" if selector == "QPushButton" else ""
     return (f'{selector}[{KEYBOARD_FOCUS_PROPERTY}="true"]:focus '
             f'{{ border-color: {ink};{native_outline} }}')
@@ -1451,7 +1460,8 @@ def keyboard_focus_ring_css(selector: str, palette: dict,
 
 def accent_button_stylesheet(palette: dict, *, padding: str = "8px 18px",
                              font_size: Optional[int] = None,
-                             radius: int = 8) -> str:
+                             radius: int = 8,
+                             ground: Optional[str] = None) -> str:
     """Shared primary (accent) button style: lightens on hover, darkens on press,
     dimmed when disabled.
 
@@ -1482,6 +1492,7 @@ def accent_button_stylesheet(palette: dict, *, padding: str = "8px 18px",
                                     palette['BACKGROUND_COLOR'], 0.45))
     disabled_text = rgba_string(text_color, 0.43)
     font_rule = f" font-size: {font_size}px;" if font_size else ""
+    surface = ground if ground is not None else palette['BACKGROUND_COLOR']
     return (
         f"QPushButton {{ background-color: {base.name()}; color: {text_color}; border: 2px solid transparent; border-radius: {radius}px; padding: {padding};{font_rule} font-family: '{APP_CONFIG.FONT_FAMILY}'; font-weight: bold; }}"
         f"QPushButton:hover {{ background-color: {hover_color.name()}; color: {hover_text}; }}"
@@ -1490,33 +1501,36 @@ def accent_button_stylesheet(palette: dict, *, padding: str = "8px 18px",
         # The border sits at the button's outside edge, against the window,
         # not just against the button fill.
         + keyboard_focus_ring_css(
-            "QPushButton", palette, color=max(
-                ("#000000", "#ffffff"),
-                key=lambda ink: contrast_ratio(QColor(ink), QColor(palette["BACKGROUND_COLOR"])))))
+            "QPushButton", palette,
+            color=focus_ring_ink(base.name(), surface)))
 
 
-def ghost_button_stylesheet(palette: dict, *, padding: str = "8px 18px") -> str:
+def ghost_button_stylesheet(palette: dict, *, padding: str = "8px 18px",
+                            ground: Optional[str] = None) -> str:
     """Shared neutral outline button (accent on hover) for secondary actions.
 
     Destructive actions keep ``danger_button_stylesheet``; import/export and
     similar low-emphasis buttons use this so red never implies "click me".
     """
+    surface = ground if ground is not None else palette['BACKGROUND_COLOR']
     return (
         f"QPushButton {{ background-color: transparent; color: {palette['TEXT_COLOR']}; border: 1px solid {palette['CALENDAR_BORDER_COLOR']}; border-radius: 8px; padding: {padding}; font-family: '{APP_CONFIG.FONT_FAMILY}'; font-weight: bold; }}"
         f"QPushButton:hover {{ border-color: {palette['ACCENT_COLOR']}; color: {palette['ACCENT_COLOR']}; }}"
         f"QPushButton:pressed {{ background-color: {palette['HOVER_BG']}; }}"
-        + keyboard_focus_ring_css("QPushButton", palette))
+        + keyboard_focus_ring_css("QPushButton", palette, ground=surface))
 
 
-def danger_button_stylesheet(palette: dict) -> str:
+def danger_button_stylesheet(palette: dict, *, ground: Optional[str] = None) -> str:
     """Shared destructive (holiday-red) button style for cancel/delete actions."""
     base = QColor(palette['HOLIDAY_COLOR'])
+    surface = ground if ground is not None else palette['BACKGROUND_COLOR']
     return (
         f"QPushButton {{ background-color: {base.darker(120).name()}; color: white; border: 1px solid transparent; border-radius: 8px; padding: 8px 18px; font-family: '{APP_CONFIG.FONT_FAMILY}'; font-weight: bold; }}"
         f"QPushButton:hover {{ background-color: {base.darker(110).name()}; }}"
         f"QPushButton:pressed {{ background-color: {base.darker(140).name()}; }}"
         + keyboard_focus_ring_css(
-            "QPushButton", palette, color=legible_on("white", base.darker(120).name(), 3.0)))
+            "QPushButton", palette,
+            color=focus_ring_ink(base.darker(120).name(), surface)))
 
 
 # One value owns both bottom insets of a scrolled tool-window list: the
@@ -1642,7 +1656,10 @@ def nav_button_stylesheet(palette: dict, bg_color: str, *, is_today_button: bool
         return (f"QPushButton {{ background-color: {base_color.name()}; color: {label_color}; border: 1px solid transparent; border-radius: 8px; }}"
                 f"QPushButton:hover {{ background-color: {hover_color}; }}"
                 f"QPushButton:pressed {{ background-color: {pressed_color}; }}"
-                + keyboard_focus_ring_css("QPushButton", palette, color=label_color))
+                + keyboard_focus_ring_css(
+                    "QPushButton", palette,
+                    color=focus_ring_ink(base_color.name(),
+                                         palette['BACKGROUND_COLOR'])))
     hover_color = QColor(bg_color).darker(120).name() if bg_color != "transparent" else palette['HOVER_BG']
     return (f"QPushButton {{ background-color: {bg_color}; color: {text_color}; border: 1px solid transparent; border-radius: 8px; }}"
             f"QPushButton:hover {{ background-color: {hover_color}; }}"
@@ -1801,6 +1818,51 @@ def legible_on(color_hex: str, background_hex: str, min_ratio: float = 3.0) -> s
             return returned
         color = color.lighter(112) if lighten else color.darker(112)
     return color.name()
+
+
+# The focus ring's two floors. The ring is a 1px line on the control's outer
+# edge with TWO neighbours: the control's own fill inside it and the ground
+# outside it. Text-sized ink needs 4.5:1 against the ground - that outline is
+# what the eye follows - while 1.5:1 against the fill keeps it from dissolving
+# into the button it surrounds. Where fill and ground sit at opposite extremes
+# no single ink clears both, and the ground wins: the ring reads as a halo on
+# the control's silhouette.
+FOCUS_RING_GROUND_MIN = 4.5
+FOCUS_RING_FILL_MIN = 1.5
+
+
+def focus_ring_ink(fill: Optional[str], ground: str) -> str:
+    """The one ink for a keyboard focus ring.
+
+    Replaces the three competing policies the app grew (ground-only black or
+    white, white floored against a danger button's red fill, and the button's
+    own label ink): the ring touches both colours, so both get a vote. For any
+    ground one of black/white clears 4.58:1, so the ground floor is always
+    satisfiable; the fill floor then picks between the two when it can.
+
+    ``fill`` may be ``None``, ``"transparent"`` or an ``rgba(...)`` string - the
+    control has no opaque fill of its own and the ground is its inside
+    neighbour too.
+    """
+    ground_color = QColor(ground)
+    fill_color = QColor(fill) if fill and fill != "transparent" and QColor(fill).isValid() else ground_color
+
+    def ground_ratio(ink: str) -> float:
+        return contrast_ratio(QColor(ink), ground_color)
+
+    def fill_ratio(ink: str) -> float:
+        return contrast_ratio(QColor(ink), fill_color)
+
+    candidates = ("#000000", "#ffffff")
+    best = max(candidates, key=ground_ratio)
+    if ground_ratio(best) >= FOCUS_RING_GROUND_MIN and fill_ratio(best) >= FOCUS_RING_FILL_MIN:
+        return best
+    alternative = "#ffffff" if best == "#000000" else "#000000"
+    if (ground_ratio(alternative) >= FOCUS_RING_GROUND_MIN
+            and fill_ratio(alternative) >= FOCUS_RING_FILL_MIN):
+        return alternative
+    return best
+
 
 
 # The contrast floor a MUTED ink must clear: small, normal-weight text (the

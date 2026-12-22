@@ -11,6 +11,7 @@ from PySide6.QtGui import QColor, QPainter, QPainterPath, QRegularExpressionVali
 from PySide6.QtWidgets import QLabel, QLineEdit, QVBoxLayout, QWidget, QHBoxLayout
 
 from config import APP_CONFIG
+from ui.widgets.arrow_navigation import ArrowRow, install_arrow_rows
 from ui.widgets.event_input import MONTH_ACCESSIBLE_NAME, YEAR_ACCESSIBLE_NAME
 from utils.date_utils import (from_persian_digits, persian_month_name,
                               to_persian_digits, year_range_hint)
@@ -144,6 +145,12 @@ class GoToDateWindow(YearRangeValidationMixin, QWidget):
         self.cancel_button = FocusRingButton("لغو")
         button_layout.addWidget(self.confirm_button)
         button_layout.addWidget(self.cancel_button)
+        # One visual line: the confirm is added first
+        # and so sits on the right under RTL, making the left-to-right walk
+        # «لغو» · «تأیید». The year field and the month combo keep their own
+        # caret and list keys and are in no line.
+        install_arrow_rows(self, [ArrowRow(self.cancel_button,
+                                           self.confirm_button)])
 
         self.confirm_button.clicked.connect(self._on_confirm)
         self.cancel_button.clicked.connect(self.close)

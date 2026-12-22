@@ -185,9 +185,10 @@ def test_manager_reminder_focus_survives_toggle_and_theme_change(tray, qtbot):
     assert editor._reminder_focus_outline.isVisible()
     tray._gallery_commit_theme("catppuccin_latte")
     assert editor._reminder_focus_outline.isVisible()
-    from utils.ui_helpers import legible_on
+    from utils.ui_helpers import focus_ring_ink
     palette = APP_CONFIG.get_current_palette()
-    ink = legible_on(palette["ACCENT_COLOR"], palette["BACKGROUND_COLOR"], 3.0)
+    ink = focus_ring_ink(palette["BACKGROUND_COLOR"],
+                         palette["BACKGROUND_COLOR"])
     assert ink in editor._reminder_focus_outline.styleSheet()
     editor.text_edit.setFocus(Qt.FocusReason.TabFocusReason)
     assert editor._reminder_focus_outline.isHidden()

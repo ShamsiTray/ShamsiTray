@@ -23,7 +23,8 @@ from utils.date_utils import (
     format_jalali_numeric,
 )
 from utils.event_io import events_on_date
-from utils.ui_helpers import KeyboardFocusRingMixin, clamp_popup_to_work_area, legible_on
+from utils.ui_helpers import (KeyboardFocusRingMixin, clamp_popup_to_work_area,
+                              focus_ring_ink)
 from .menu_widgets import (CenteredTextMenu, MenuActionWidget,
                            attach_centered_submenu)
 from .tooltip import COPIED_TEXT, TOOLTIP_DELAY_MS, CustomTooltip
@@ -168,12 +169,13 @@ class ClickableLabel(QLabel):
         self._tooltip_timer.setSingleShot(True)
         self._tooltip_timer.timeout.connect(self._show_custom_tooltip)
         self._context_menu_open = False
-        # The Delete key opens the menu and lands on its delete submenu one
-        # turn later: the menu must be up before the submenu can pop over it.
-        self._delete_menu_timer = QTimer(self)
-        self._delete_menu_timer.setSingleShot(True)
-        self._delete_menu_timer.timeout.connect(self._open_delete_submenu)
-        self._delete_menu_target = None
+        # A shortcut can name the submenu its menu must land on (Delete →
+        # «حذف رویداد», Ctrl+C → «کپی تاریخ»): the menu must be up before the
+        # submenu can pop over it, so the ask rides one turn of a child timer.
+        self._submenu_timer = QTimer(self)
+        self._submenu_timer.setSingleShot(True)
+        self._submenu_timer.timeout.connect(self._open_deferred_submenu)
+        self._deferred_submenu = None
 
     def mousePressEvent(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -233,7 +235,7 @@ class ClickableLabel(QLabel):
     def contextMenuEvent(self, event: QContextMenuEvent):
         self._show_day_menu(event)
 
-    def _show_day_menu(self, event: QContextMenuEvent, *, open_delete=False):
+    def _show_day_menu(self, event: QContextMenuEvent, *, open_submenu=None):
         if not self.jalali_date or not self.text():
             return
 
@@ -251,7 +253,7 @@ class ClickableLabel(QLabel):
         # that change the day itself.
         menu.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
 
-        self._build_copy_date_menu(menu, menu_date)
+        copy_menu = self._build_copy_date_menu(menu, menu_date)
 
         menu.addSeparator()
 
@@ -286,6 +288,9 @@ class ClickableLabel(QLabel):
             if day_events:
                 menu.addSeparator()
 
+        # Only a day holding SEVERAL events gets a delete submenu (one event
+        # deletes straight from the menu row; the Delete key skips the menu).
+        delete_menu = None
         if len(day_events) == 1:
             key, entry = day_events[0]
             edit_event_widget = MenuActionWidget("ویرایش رویداد", menu)
@@ -319,17 +324,19 @@ class ClickableLabel(QLabel):
                 menu, "حذف رویداد", day_events,
                 lambda key, _entry: self._emit_after_menu_close(
                     menu, self.remove_event_requested_specific, key))
-            if open_delete:
-                self._delete_menu_target = (menu, delete_menu)
-                self._delete_menu_timer.start(0)
+
+        deferred = {"delete": delete_menu, "copy": copy_menu}.get(open_submenu)
+        if deferred is not None:
+            self._deferred_submenu = (menu, deferred)
+            self._submenu_timer.start(0)
 
         distance_widget.triggered.connect(
             lambda: self._emit_after_menu_close(menu, self.distance_requested,
                                                 menu_date))
 
         menu.exec(clamp_popup_to_work_area(menu, self.mapToGlobal(event.pos())))
-        self._delete_menu_timer.stop()
-        self._delete_menu_target = None
+        self._submenu_timer.stop()
+        self._deferred_submenu = None
         # The menu and its submenus are parented on this cell, so without this
         # every right-click leaves a whole menu tree behind. The
         # feedback and deferred emissions outlive exec through their own child
@@ -346,10 +353,11 @@ class ClickableLabel(QLabel):
         if callable(normalize_hover):
             normalize_hover()
 
-    def _open_delete_submenu(self):
-        if self._delete_menu_target is None:
+    def _open_deferred_submenu(self):
+        """Open the submenu a shortcut named, once the menu is up."""
+        if self._deferred_submenu is None:
             return
-        menu, submenu = self._delete_menu_target
+        menu, submenu = self._deferred_submenu
         if not menu.isVisible():
             return
         action = submenu.menuAction()
@@ -461,10 +469,9 @@ class CalendarGrid(QWidget):
 def _paint_action_focus(widget, ground):
     if not widget.hasFocus() or not widget._keyboard_focused:
         return
-    palette = APP_CONFIG.get_current_palette()
     painter = QPainter(widget)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setPen(QPen(QColor(legible_on(palette["ACCENT_COLOR"], ground, 3.0)), 1))
+    painter.setPen(QPen(QColor(focus_ring_ink(ground, ground)), 1))
     painter.setBrush(Qt.BrushStyle.NoBrush)
     painter.drawRoundedRect(QRectF(widget.rect()).adjusted(1.5, 1.5, -1.5, -1.5), 6, 6)
     painter.end()
@@ -547,7 +554,22 @@ class CalendarDayCell(KeyboardFocusRingMixin, ClickableLabel):
                 pos = self.rect().center()
                 self._show_day_menu(QContextMenuEvent(
                     QContextMenuEvent.Reason.Keyboard, pos, self.mapToGlobal(pos)),
-                    open_delete=True)
+                    open_submenu="delete")
+            event.accept()
+            return
+        if (event.key() == Qt.Key.Key_C
+                and event.modifiers() == Qt.KeyboardModifier.ControlModifier):
+            # Ctrl+C takes the day's date with the user, so the menu opens
+            # already on its copy rows - one keystroke, then the format's row.
+            pos = self.rect().center()
+            self._show_day_menu(QContextMenuEvent(
+                QContextMenuEvent.Reason.Keyboard, pos, self.mapToGlobal(pos)),
+                open_submenu="copy")
+            event.accept()
+            return
+        if (event.key() == Qt.Key.Key_D
+                and event.modifiers() == Qt.KeyboardModifier.ControlModifier):
+            self.distance_requested.emit(self.jalali_date)
             event.accept()
             return
         if (event.key() == Qt.Key.Key_N
@@ -595,7 +617,8 @@ class CalendarDayCell(KeyboardFocusRingMixin, ClickableLabel):
             try:
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
                 ring_color = getattr(self.window(), "day_focus_ring_color", None)
-                ink = ring_color(self) if callable(ring_color) else APP_CONFIG.get_current_palette()["ACCENT_COLOR"]
+                ink = (ring_color(self) if callable(ring_color)
+                       else APP_CONFIG.get_current_palette()["ACCENT_COLOR"])
                 painter.setPen(QPen(QColor(ink), 1))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawRoundedRect(QRectF(self.rect()).adjusted(2.5, 2.5, -2.5, -2.5), 6, 6)

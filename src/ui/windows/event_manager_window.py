@@ -47,6 +47,7 @@ from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel,
 from config import APP_CONFIG
 from core.reminder_engine import occurrence_acked
 from ui.widgets.checkbox import CustomCheckbox
+from ui.widgets.arrow_navigation import ArrowRow, install_arrow_rows
 from ui.widgets.confirm_dialog import ConfirmDialog
 from ui.widgets.event_input import (EventInputWidget, _ElidingLabel,
                                     delete_confirmation_message, recurrence_label,
@@ -617,6 +618,7 @@ class EventManagerWindow(BaseFramelessWindow):
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
 
         self._setup_ui()
+        self._install_arrow_maps()
         self.update_styles()
         self.refresh_list()
         apply_windows_styles(self)
@@ -894,6 +896,7 @@ class EventManagerWindow(BaseFramelessWindow):
         shown = len(target)
 
         self._chain_row_actions()
+        self._refresh_arrow_rows()
 
         total = len(self.user_events)
         # An unchecked show-past filter DOES hide rows, so it counts as narrowing -
@@ -968,6 +971,30 @@ class EventManagerWindow(BaseFramelessWindow):
         self.rows_layout.removeWidget(row)
         row.setParent(None)
         row.deleteLater()
+
+    def _install_arrow_maps(self) -> None:
+        """The manager's declared lines.
+
+        The caption bar is one line («افزودن رویداد» · minimize · close) and the
+        footer another (اimport · export). Each event row contributes its own
+        two-button line, rebuilt with the list, so ↑/↓ walk the rows by their
+        buttons while ←/→ stay inside one event.
+        """
+        self._arrow_group = install_arrow_rows(self, [])
+        self._refresh_arrow_rows()
+
+    def _refresh_arrow_rows(self) -> None:
+        """Re-declare the rows after a rebuild.
+
+        The group is one filter on the host, so a rebuilt list updates the
+        declared members rather than growing a filter per refresh.
+        """
+        rows = [ArrowRow(self.add_button, self.title_bar.minimize_button,
+                         self.title_bar.exit_button)]
+        rows.extend(ArrowRow(row.delete_button, row.edit_button)
+                    for row in self._rows)
+        rows.append(ArrowRow(self.import_button, self.export_button))
+        self._arrow_group.set_rows(rows)
 
     def _chain_row_actions(self) -> None:
         """Keep import/export reachable before a potentially long list of actions."""

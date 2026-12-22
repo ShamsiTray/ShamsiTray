@@ -3,7 +3,7 @@ import datetime
 
 import jdatetime
 import pytest
-from PySide6.QtCore import QPoint
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QLabel
 
@@ -442,6 +442,34 @@ def test_enter_does_not_convert_while_the_button_is_disabled(window):
     window.year_input.returnPressed.emit()
 
     assert not window.status_message.isVisible()
+    assert not window.output_widget.isVisible()
+
+
+@pytest.mark.parametrize("field", ["day_combo", "month_combo"])
+def test_enter_on_a_date_list_presses_convert(window, field):
+    """Enter on the day or month list converts, the year field's own rule.
+
+    A closed combo ignores Return, so the one key a form's user presses after
+    filling the row did nothing here while the year field already converted.
+    """
+    from PySide6.QtTest import QTest
+
+    set_jalali_input(window, "۱۴۰۴", 0, "۱")
+    window.output_widget.hide()
+    widget = getattr(window, field)
+    widget.setFocus()
+    QTest.keyClick(widget, Qt.Key.Key_Return)
+    assert window.output_widget.isVisible()
+
+
+def test_enter_on_a_date_list_is_swallowed_by_a_disabled_convert(window):
+    """Through the BUTTON, like the year field: an unusable year greys تبدیل,
+    and the key must not convert around it."""
+    from PySide6.QtTest import QTest
+
+    window.year_input.clear()
+    assert not window.convert_button.isEnabled()
+    QTest.keyClick(window.day_combo, Qt.Key.Key_Return)
     assert not window.output_widget.isVisible()
 
 
