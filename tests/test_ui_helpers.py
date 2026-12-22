@@ -646,9 +646,14 @@ def test_calendar_switch_rings_clear_their_own_ground_in_every_theme(qtbot, monk
     for theme, _, palette in APP_CONFIG.theme_catalog():
         monkeypatch.setattr(type(APP_CONFIG), "current_palette", palette)
         switch.update_styles()
+        sheet = switch.styleSheet()
+        assert f'QPushButton[{KEYBOARD_FOCUS_PROPERTY}="true"]:focus {{' in sheet, theme
+        assert (f'QPushButton[{KEYBOARD_FOCUS_PROPERTY}="true"]:focus:checked {{'
+                in sheet), theme
+        clauses = sheet.split(f'{KEYBOARD_FOCUS_PROPERTY}="true"]:focus')[1:]
+        assert len(clauses) == 2, (theme, clauses)
         ground = QColor(palette["INPUT_BG_COLOR"])
-        for index, clause in enumerate(
-                switch.styleSheet().split(f'{KEYBOARD_FOCUS_PROPERTY}="true"]:focus')[1:]):
+        for index, clause in enumerate(clauses):
             ink = QColor(clause.split("border-color:", 1)[1].split(";", 1)[0].strip())
             if contrast_ratio(ink, ground) < 4.5:
                 failures.append((theme, index, ink.name()))

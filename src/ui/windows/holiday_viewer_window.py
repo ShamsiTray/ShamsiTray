@@ -587,7 +587,9 @@ class HolidayViewerWindow(BaseFramelessWindow):
             f"QPushButton:hover {{ border-color: {palette['ACCENT_COLOR']}; color: {palette['ACCENT_COLOR']}; }}"
             f"QPushButton:pressed {{ background-color: {palette['HOVER_BG']}; }}"
             f"QPushButton:disabled {{ background-color: transparent; color: {palette['GREY_COLOR']}; border-color: {palette['CALENDAR_BORDER_COLOR']}; }}"
-            + keyboard_focus_ring_css("QPushButton", palette))
+            + keyboard_focus_ring_css("QPushButton", palette,
+                                      fill=palette["INPUT_BG_COLOR"],
+                                      ground=palette["BACKGROUND_COLOR"]))
         for button in (self.prev_year_btn, self.next_year_btn):
             button.setStyleSheet(nav_style)
             button.setFixedSize(32, 36)

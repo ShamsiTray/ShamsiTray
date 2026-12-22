@@ -45,7 +45,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
                              QStackedWidget, QVBoxLayout, QWidget)
 
 from config import APP_CONFIG
-from ui.widgets.arrow_navigation import (ArrowMember, ArrowRow,
+from ui.widgets.arrow_navigation import (NO_TARGET, ArrowMember, ArrowRow,
                                          install_arrow_rows)
 from ui.widgets.calendar_switch import CALENDAR_GREGORIAN, CalendarSwitch
 from ui.widgets.copy_accessibility import AccessibleCopyMixin
@@ -377,8 +377,9 @@ class DateDistanceWindow(BaseFramelessWindow):
         """The distance window's declared lines: the
         caption pair and the result column. A result line that says nothing is
         hidden, and hidden lines are skipped, so the column is exactly as long
-        as the answer is. «کپی همه» keeps its Tab seat in the card corner and
-        is in no line, as the map states."""
+        as the answer is. «کپی همه» keeps its Tab seat in the card corner as
+        its own dead-end line, so bare arrows stop there instead of falling
+        through to Qt's geometric walk."""
         self._arrow_group = install_arrow_rows(self, [
             ArrowRow(self.title_bar.minimize_button, self.title_bar.exit_button),
             # The caption's ↑ has nothing above it; its ↓ reaches this first
@@ -389,7 +390,9 @@ class DateDistanceWindow(BaseFramelessWindow):
                                  up=self.title_bar.minimize_button)),
             ArrowRow(self.result_breakdown),
             ArrowRow(self.result_months),
-            ArrowRow(self.result_weeks),
+            ArrowRow(ArrowMember(self.result_weeks, down=NO_TARGET)),
+            ArrowRow(ArrowMember(self.copy_all_button,
+                                 up=NO_TARGET, down=NO_TARGET)),
         ])
 
     def _copy_results_shortcut(self):
