@@ -1557,6 +1557,47 @@ def test_enter_on_the_reminder_page_confirms_it(qtbot):
     assert editor.reminder()["days_before"] == 7
 
 
+def test_return_on_the_focused_back_button_discards_the_page(qtbot):
+    """Return on the focused «بازگشت» runs that button's own click, so it
+    discards the page's picks instead of reaching the editor's confirm."""
+    editor = _compact_editor_with_reminder(qtbot)  # «همان روز»
+    editor._open_reminder_page()
+    QApplication.processEvents()
+    editor.lead_picker.set_value(7)
+    QApplication.processEvents()
+    cancel = editor.cancel_button
+    assert cancel.text() == "بازگشت"
+    cancel.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is cancel
+    QTest.keyClick(cancel, Qt.Key.Key_Return)
+    QApplication.processEvents()
+    assert editor._reminder_stack.currentWidget() is editor._reminder_home_page
+    assert editor.reminder()["days_before"] == 0
+    assert editor.lead_picker.value() == 0
+
+
+def test_held_return_on_a_lead_chip_never_confirms_the_page(qtbot):
+    """A held Return on a chip activates it once: the repeat is consumed by
+    the button, not passed to the editor as «تأیید»."""
+    editor = _compact_editor_with_reminder(qtbot)  # «همان روز»
+    editor._open_reminder_page()
+    QApplication.processEvents()
+    chip = editor.lead_picker._chips[1]  # «۱ روز»
+    chip.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    QTest.keyClick(chip, Qt.Key.Key_Return)
+    QApplication.processEvents()
+    assert chip.isChecked()
+    assert editor._reminder_stack.currentWidget() is editor._reminder_scroll
+    repeated = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return,
+                         Qt.KeyboardModifier.NoModifier, "", True, 1)
+    QApplication.sendEvent(chip, repeated)
+    QApplication.processEvents()
+    assert editor._reminder_stack.currentWidget() is editor._reminder_scroll
+    assert editor.lead_picker.value() == 1
+
+
 def test_enter_on_a_lead_chip_picks_it_instead_of_confirming(qtbot):
     """The chip under the keyboard answers Enter itself: a button's one
     expected key must never fall through to the page's «تأیید»."""
@@ -1570,6 +1611,61 @@ def test_enter_on_a_lead_chip_picks_it_instead_of_confirming(qtbot):
     assert chip.isChecked()
     assert editor.lead_picker.value() == 1
     assert editor._reminder_stack.currentWidget() is editor._reminder_scroll
+
+
+def test_arrow_focus_on_a_lead_chip_keeps_the_group_policies(qtbot):
+    """Qt's native focus-in rewrites an exclusive group's focus policies; the
+    arrow walk must leave the selected chip the row's Tab stop and restore
+    the selection-derived policies after the move."""
+    editor = _compact_editor_with_reminder(qtbot)  # «همان روز»
+    editor._open_reminder_page()
+    QApplication.processEvents()
+    picker = editor.lead_picker
+    selected, other = picker._chips[0], picker._chips[1]
+    selected.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    QTest.keyClick(selected, Qt.Key.Key_Left)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is other
+    assert selected.isChecked() and not other.isChecked()
+    assert selected.focusPolicy() == Qt.FocusPolicy.StrongFocus
+    assert other.focusPolicy() == Qt.FocusPolicy.ClickFocus
+    assert picker._custom_chip.focusPolicy() == Qt.FocusPolicy.ClickFocus
+    # Tab leaves the row at the clock and Shift+Tab comes back to the checked
+    # chip, not to the arrow-focused unchecked one.
+    QTest.keyClick(other, Qt.Key.Key_Tab)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is editor.time_field._hour_cell
+    QTest.keyClick(QApplication.focusWidget(), Qt.Key.Key_Backtab)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is selected
+
+
+def test_inline_lead_chip_arrow_focus_keeps_the_tab_stop(qtbot):
+    """The wide editor's chips stay Tab-only: an arrow onto an unchecked chip
+    must not turn it into the row's Tab stop or strip the checked chip."""
+    editor = EventInputWidget(reminder_single_line=True)
+    qtbot.addWidget(editor)
+    editor.show()
+    QApplication.processEvents()
+    anchor = jdatetime.date.today() + jdatetime.timedelta(days=20)
+    editor.set_data("متن", RECURRENCE_NONE, False, anchor=anchor,
+                    reminder={"days_before": 0, "time": "10:30"})
+    editor.date_row.set_date(anchor)
+    QApplication.processEvents()
+    picker = editor.lead_picker
+    selected, other = picker._chips[0], picker._chips[1]
+    selected.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    QTest.keyClick(selected, Qt.Key.Key_Left)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is other
+    assert selected.focusPolicy() == Qt.FocusPolicy.TabFocus
+    assert other.focusPolicy() == Qt.FocusPolicy.NoFocus
+    assert picker._custom_chip.focusPolicy() == Qt.FocusPolicy.NoFocus
+    QTest.keyClick(other, Qt.Key.Key_Right)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is selected
 
 
 def test_arrow_focus_lights_the_reminder_gate_outline(qtbot):
