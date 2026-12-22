@@ -104,6 +104,13 @@ def test_delete_card_enter_agrees(tray, qtbot):
     assert calendar._pending_remove is None
 
 
+def test_delete_card_opened_by_keyboard_rings_its_confirm_button(tray, qtbot):
+    _calendar, _key, overlay = _open_remove_overlay(tray, qtbot)
+    assert overlay.confirm_button.hasFocus()
+    assert overlay.confirm_button._keyboard_focused is True
+    assert overlay.confirm_button.property("keyboardFocused") is True
+
+
 def test_delete_card_tab_walk_is_its_two_buttons_only(tray, qtbot):
     """The event preview is reading matter, not a Tab stop."""
     calendar, _key, overlay = _open_remove_overlay(tray, qtbot)

@@ -1870,6 +1870,33 @@ def test_picker_arrows_walk_with_the_reading_direction(gallery):
     assert grid.currentRow() == grid.count() - 1
 
 
+def test_picker_key_resumes_the_focus_ring_after_a_pointer_click(gallery):
+    """A pointer click clears the ring without moving focus; the next key
+    re-arms it, because focusInEvent never fires again on the same widget."""
+    from PySide6.QtCore import QEvent, QPoint
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtTest import QTest
+    from ui.windows.theme_gallery_window import card_art_rect
+
+    window, _calls = gallery
+    grid = window.grid
+    grid.setCurrentRow(0)
+    rect = grid.visualRect(grid.indexFromItem(grid.item(0)))
+    center = card_art_rect(rect).center()
+    QTest.mouseClick(grid.viewport(), Qt.MouseButton.LeftButton,
+                     pos=QPoint(int(center.x()), int(center.y())))
+    assert grid._keyboard_focused is False
+    assert grid.property("keyboardFocused") is not True
+    row = grid.currentRow()
+    QApplication.sendEvent(grid, QKeyEvent(
+        QEvent.Type.KeyPress, Qt.Key.Key_Left,
+        Qt.KeyboardModifier.NoModifier))
+    assert grid.currentRow() == row + 1
+    assert grid._keyboard_focused is True
+    assert grid.property("keyboardFocused") is True
+    assert grid.empty_label.property("keyboardFocused") is True
+
+
 def test_enter_applies_the_card_the_walk_parked_on(gallery):
     """Enter is the keyboard's «اعمال»: the walk previews what it parks on,
     so Enter commits exactly the card under the selection - the keyboard twin

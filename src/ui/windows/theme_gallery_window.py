@@ -431,6 +431,10 @@ class _PickerGrid(KeyboardFocusRingMixin, QListWidget):
         super().mouseDoubleClickEvent(event)
 
     def keyPressEvent(self, event):
+        # A key press resumes keyboard navigation after a pointer click
+        # cleared the ring: the grid keeps focus across both, so focusInEvent
+        # does not fire again to re-arm the outline.
+        self._arm_keyboard_navigation()
         # Space is the star badge's keyboard twin: it toggles the CURRENT
         # card's favorite over the same signal the badge clicks use, and
         # never falls through to the stock space (scroll/selection) - a
@@ -468,6 +472,11 @@ class _PickerGrid(KeyboardFocusRingMixin, QListWidget):
             event.accept()
             return
         super().keyPressEvent(event)
+
+    def _arm_keyboard_navigation(self):
+        self._apply_keyboard_focus(True)
+        self._sync_empty_focus()
+        self.viewport().update()
 
     @contextmanager
     def hold_viewport(self):

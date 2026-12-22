@@ -173,6 +173,23 @@ def test_a_click_on_a_plain_part_of_the_card_keeps_the_caret_where_it_was(qtbot)
     assert editor.text_edit.toPlainText() == "draft"
 
 
+def test_a_click_on_the_calendar_editor_title_keeps_the_caret_in_the_text_box(
+        tray, qtbot):
+    """The calendar ancestor is not click-focusable: clicking the editor's
+    own furniture must not pull focus out of its text box."""
+    calendar, editor = _open_calendar_editor(tray, qtbot)
+    QTest.mouseClick(editor.text_edit, Qt.MouseButton.LeftButton)
+    qtbot.wait(10)
+    assert editor.text_edit.hasFocus()
+    QTest.keyClicks(editor.text_edit, "draft")
+    QTest.mouseClick(editor.title_label, Qt.MouseButton.LeftButton)
+    qtbot.wait(10)
+    assert editor.text_edit.hasFocus()
+    QTest.keyClicks(editor.text_edit, "2")
+    qtbot.wait(10)
+    assert editor.text_edit.toPlainText() == "draft2"
+
+
 # --- the go-to-date card -----------------------------------------------------
 
 
