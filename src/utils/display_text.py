@@ -36,15 +36,19 @@ _JOINERS = "+._/\\-"
 # A space only continues a run when more token material follows it, so
 # ``ShamsiTray Portable`` (one name) stays one run while ``Esc همیشه`` splits.
 _SPACE_GAP = re.compile(r" +(?=[A-Za-z0-9" + re.escape(_JOINERS) + "])")
+# A comma inside a date format such as ``Mon DD, YYYY`` joins the two Latin
+# pieces; a trailing ``Esc,`` keeps the comma outside the isolate.
+_COMMA_GAP = re.compile(r", *(?=[A-Za-z0-9])")
 
 
 def latin_runs(text: str) -> List[Tuple[int, int]]:
     """The ``(start, end)`` intervals of the Latin/ASCII tokens in ``text``.
 
     A run opens on an ASCII letter or digit and continues over letters,
-    digits, the joiners above and spaces that are followed by more of the same
-    - so a two-word Latin name reads as one token while a Latin word followed
-    by Persian text ends there. A trailing joiner stays outside the run:
+    digits, the joiners above, spaces that are followed by more of the same,
+    and a comma followed by more token material - so a two-word Latin name or
+    a date format reads as one token while a Latin word followed by Persian
+    text ends there. A trailing joiner or comma stays outside the run:
     ``«Esc,»`` isolates ``Esc`` and leaves the comma to the paragraph.
     """
     runs: List[Tuple[int, int]] = []
@@ -60,6 +64,11 @@ def latin_runs(text: str) -> List[Tuple[int, int]]:
             if char.isascii() and (char.isalnum() or char in _JOINERS):
                 end += 1
                 continue
+            if char == ",":
+                comma_gap = _COMMA_GAP.match(text, end)
+                if comma_gap:
+                    end = comma_gap.end()
+                    continue
             if char == " " and _SPACE_GAP.match(text, end):
                 end = _SPACE_GAP.match(text, end).end()
                 continue
