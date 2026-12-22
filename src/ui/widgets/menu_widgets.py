@@ -304,6 +304,10 @@ class TrayMenu(_ThemeAwareMenu):
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            if event.isAutoRepeat():
+                # A held key must not toggle a keep-open row back and forth.
+                event.accept()
+                return
             action = self.activeAction()
             if action is not None and action.isEnabled():
                 if action.property("keepMenuOpen"):

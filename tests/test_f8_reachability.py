@@ -49,10 +49,14 @@ def test_calendar_space_with_card_up_does_not_page_month(tray, qtbot):
     overlay = calendar._notice_overlay
     qtbot.wait(20)
     assert overlay.confirm_button.hasFocus()
+    display_date = calendar.display_date
     QTest.keyClick(QApplication.focusWidget(), Qt.Key.Key_Space)
     qtbot.wait(20)
     assert (calendar.current_date.year, calendar.current_date.month) == month
+    assert calendar.display_date == display_date
     assert not overlay.isVisible()
+    assert calendar.left_arrow_btn.hasFocus()
+    assert calendar.left_arrow_btn.property("keyboardFocused") is True
 
 
 def test_calendar_notice_tab_stays_in_overlay_and_restores_focus(tray, qtbot):
@@ -67,6 +71,26 @@ def test_calendar_notice_tab_stays_in_overlay_and_restores_focus(tray, qtbot):
         assert overlay.isAncestorOf(QApplication.focusWidget())
     QTest.keyClick(QApplication.focusWidget(), Qt.Key.Key_Escape)
     assert calendar.today_btn.hasFocus()
+    assert calendar.today_btn.property("keyboardFocused") is True
+
+
+def test_keyboard_closed_editor_returns_ringed_focus_to_its_day(tray, qtbot):
+    calendar = tray.calendar_widget
+    calendar.show()
+    _activate(calendar, qtbot)
+    cell = next(c for row in calendar.day_labels for c in row
+                if c.jalali_date == calendar.current_date)
+    cell.setFocus(Qt.FocusReason.TabFocusReason)
+    QTest.keyClick(cell, Qt.Key.Key_N)
+    qtbot.wait(20)
+    editor = calendar.event_input_widget
+    assert editor.isVisible()
+    assert editor.entry_focus.hasFocus()
+    QTest.keyClick(editor.entry_focus, Qt.Key.Key_Escape)
+    qtbot.wait(20)
+    assert not editor.isVisible()
+    assert cell.hasFocus()
+    assert cell._keyboard_focused is True
 
 
 def test_calendar_go_to_escape_leaves_calendar_open(tray, qtbot):
@@ -331,6 +355,36 @@ def test_tray_toggle_keyboard_activation_stays_open(tray, qtbot, key):
         menu.setActiveAction(action)
         QTest.keyClick(menu, key)
         assert widget.isChecked() != initial
+        assert menu.isVisible()
+    finally:
+        menu.close()
+
+
+@pytest.mark.parametrize("key", [Qt.Key.Key_Return, Qt.Key.Key_Space])
+def test_tray_toggle_ignores_key_auto_repeat(tray, qtbot, key):
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QKeyEvent
+
+    from ui.widgets.checkbox import IconCheckboxActionWidget
+
+    menu = tray.contextMenu()
+    menu.popup(menu.pos())
+    qtbot.wait(20)
+    action = next(a for a in menu.actions()
+                  if hasattr(a, "defaultWidget")
+                  and isinstance(a.defaultWidget(), IconCheckboxActionWidget))
+    widget = action.defaultWidget()
+    try:
+        initial = widget.isChecked()
+        menu.setActiveAction(action)
+        QTest.keyClick(menu, key)
+        toggled = widget.isChecked()
+        assert toggled != initial
+        repeated = QKeyEvent(QEvent.Type.KeyPress, key,
+                             Qt.KeyboardModifier.NoModifier, "", True, 1)
+        QApplication.sendEvent(menu, repeated)
+        assert widget.isChecked() == toggled, (
+            "holding the key must not toggle the row again")
         assert menu.isVisible()
     finally:
         menu.close()
