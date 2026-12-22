@@ -312,6 +312,20 @@ def test_distance_hidden_result_lines_are_skipped(distance, qtbot):
                  distance.title_bar.exit_button)
 
 
+def test_distance_hero_row_never_climbs_onto_copy_all(distance, qtbot):
+    """A one-day answer shows the hero line alone: ↓ from it stays put
+    instead of skipping the hidden secondary lines into the corner button."""
+    distance.to_row.year_input.setText(to_persian_digits(1382))
+    distance.to_row.month_combo.setCurrentIndex(5)
+    distance.to_row.day_combo.setCurrentIndex(2)
+    assert distance.hero_row.isVisible()
+    assert distance.result_weeks.isHidden()
+    assert distance.copy_all_button.isVisible()
+    _assert_step(qtbot, distance.hero_row, Qt.Key.Key_Down, distance.hero_row)
+    _assert_step(qtbot, distance.hero_row, Qt.Key.Key_Up,
+                 distance.title_bar.minimize_button)
+
+
 @pytest.fixture
 def holiday_viewer(qtbot):
     # Three years so the stepper's both ends are live; opening on the middle
