@@ -378,8 +378,9 @@ class DateDistanceWindow(BaseFramelessWindow):
         caption pair and the result column. A result line that says nothing is
         hidden, and hidden lines are skipped, so the column is exactly as long
         as the answer is. «کپی همه» keeps its Tab seat in the card corner as
-        its own dead-end line, so bare arrows stop there instead of falling
-        through to Qt's geometric walk."""
+        its own one-member group: the result column's walk can never reach it,
+        and its own arrows stop there instead of falling through to Qt's
+        geometric walk."""
         self._arrow_group = install_arrow_rows(self, [
             ArrowRow(self.title_bar.minimize_button, self.title_bar.exit_button),
             # The caption's ↑ has nothing above it; its ↓ reaches this first
@@ -391,6 +392,8 @@ class DateDistanceWindow(BaseFramelessWindow):
             ArrowRow(self.result_breakdown),
             ArrowRow(self.result_months),
             ArrowRow(ArrowMember(self.result_weeks, down=NO_TARGET)),
+        ])
+        self._copy_all_group = install_arrow_rows(self, [
             ArrowRow(ArrowMember(self.copy_all_button,
                                  up=NO_TARGET, down=NO_TARGET)),
         ])
