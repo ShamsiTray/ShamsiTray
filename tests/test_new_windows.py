@@ -1490,6 +1490,23 @@ def test_holiday_viewer_summary_sits_on_a_distinct_chip():
     window.close()
 
 
+def test_holiday_viewer_stepper_ring_clears_its_own_field_fill(qtbot, monkeypatch):
+    """The year steppers draw on INPUT_BG, so their ring must clear that
+    fill as well as the window ground: a ground that accepts both inks while
+    the fill rejects one must pick the ink that clears both."""
+    palette = dict(APP_CONFIG.get_current_palette())
+    palette["BACKGROUND_COLOR"] = "#757575"
+    palette["INPUT_BG_COLOR"] = "#ffffff"
+    monkeypatch.setattr(type(APP_CONFIG), "current_palette", palette)
+    window = HolidayViewerWindow({1403: {(1, 1): ["عید"]}})
+    qtbot.addWidget(window)
+    sheet = window.prev_year_btn.styleSheet()
+    ink = QColor(sheet.split('keyboardFocused="true"]:focus', 1)[1]
+                 .split("border-color:", 1)[1].split(";", 1)[0].strip())
+    assert contrast_ratio(ink, QColor(palette["BACKGROUND_COLOR"])) >= 4.5
+    assert contrast_ratio(ink, QColor(palette["INPUT_BG_COLOR"])) >= 1.5
+
+
 def test_summary_accent_reads_against_the_chip_fill():
     """The printed numbers read against the chip's own INPUT_BG fill, not the
     window behind it: the raw dark accent is ~2.5:1 on that fill, and a

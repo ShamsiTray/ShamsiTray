@@ -26,6 +26,7 @@ from ui.widgets.event_input import EventInputWidget
 from ui.widgets.go_to_date import GoToDateWindow
 from ui.widgets.reminder_card import ReminderCard, SnoozeConfirmation
 from utils.date_utils import to_persian_digits
+from utils.ui_helpers import KEYBOARD_FOCUS_PROPERTY
 
 
 def _activate(widget):
@@ -287,6 +288,10 @@ DISTANCE_EDGES = [
     ("result_weeks", Qt.Key.Key_Right, "result_weeks"),
     ("result_weeks", Qt.Key.Key_Up, "result_months"),
     ("result_weeks", Qt.Key.Key_Down, "result_weeks"),
+    ("copy_all_button", Qt.Key.Key_Left, "copy_all_button"),
+    ("copy_all_button", Qt.Key.Key_Right, "copy_all_button"),
+    ("copy_all_button", Qt.Key.Key_Up, "copy_all_button"),
+    ("copy_all_button", Qt.Key.Key_Down, "copy_all_button"),
 ]
 
 
@@ -395,6 +400,20 @@ def test_manager_row_walks_its_own_two_buttons(manager, qtbot):
     _assert_step(qtbot, edit_button, Qt.Key.Key_Right, edit_button)
 
 
+def test_manager_row_arrow_arms_the_action_ring(manager, qtbot):
+    """An arrow walk onto a manager row action lights its keyboard ring: the
+    buttons carry the ring mixin and their style has the gated focus rule."""
+    delete_button, edit_button = _manager_buttons(manager._rows[0])
+    _assert_step(qtbot, delete_button, Qt.Key.Key_Right, edit_button)
+    assert edit_button._keyboard_focused is True
+    assert bool(edit_button.property(KEYBOARD_FOCUS_PROPERTY)) is True
+    assert f'QPushButton[{KEYBOARD_FOCUS_PROPERTY}="true"]:focus' in edit_button.styleSheet()
+    _assert_step(qtbot, edit_button, Qt.Key.Key_Left, delete_button)
+    assert delete_button._keyboard_focused is True
+    assert bool(delete_button.property(KEYBOARD_FOCUS_PROPERTY)) is True
+    assert f'QPushButton[{KEYBOARD_FOCUS_PROPERTY}="true"]:focus' in delete_button.styleSheet()
+
+
 def test_manager_caption_walks_add_minimize_close(manager, qtbot):
     """The caption is one line: «افزودن رویداد» · minimize · close."""
     add = manager.add_button
@@ -444,8 +463,8 @@ def test_manager_vertical_walks_the_row_grid(manager, qtbot):
 
 
 def test_manager_down_reveals_the_row_it_focuses(tray, qtbot):
-    """A walk down a list longer than its viewport must bring the target into
-    view - focus the user cannot see reads as nothing happening."""
+    """A walk down a list longer than its viewport must bring each target
+    row into view - focus the user cannot see reads as nothing happening."""
     today = jdatetime.date.today()
     for offset in range(14):
         tray.add_user_event(today + datetime.timedelta(days=offset + 1),
@@ -455,18 +474,13 @@ def test_manager_down_reveals_the_row_it_focuses(tray, qtbot):
     _activate(window)
     qtbot.waitUntil(lambda: len(window._rows) == 14)
     viewport = window.scroll_area.viewport()
-    first_visible = window._rows[0]
-    first_visible.edit_button.setFocus(Qt.FocusReason.TabFocusReason)
-    landed = 0
-    for _ in range(8):
+    window._rows[0].edit_button.setFocus(Qt.FocusReason.TabFocusReason)
+    for index in range(1, 9):
         QTest.keyClick(QApplication.focusWidget(), Qt.Key.Key_Down)
         target = QApplication.focusWidget()
-        assert any(target in _manager_buttons(row) for row in window._rows)
+        assert target in _manager_buttons(window._rows[index]), index
         point = target.mapTo(viewport, target.rect().center())
-        assert viewport.rect().contains(point), "the focused row is off screen"
-        if target is not first_visible.edit_button:
-            landed += 1
-    assert landed >= 4
+        assert viewport.rect().contains(point), ("the focused row is off screen", index)
 
 
 REMINDER_NOW = datetime.datetime(2025, 10, 10, 12, 0)

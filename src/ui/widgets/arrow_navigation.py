@@ -30,7 +30,10 @@ import weakref
 from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtWidgets import QWidget
 
+from utils.logger import setup_logging
 from utils.ui_helpers import arm_keyboard_focus
+
+logger = setup_logging(__name__)
 
 _ARROW_KEYS = {
     Qt.Key.Key_Left: "left",
