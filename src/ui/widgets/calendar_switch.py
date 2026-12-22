@@ -10,9 +10,8 @@ from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtWidgets import QFrame, QHBoxLayout
 
 from config import APP_CONFIG
-from PySide6.QtGui import QColor
 
-from utils.ui_helpers import FocusRingButton, contrast_ratio, legible_on, palette_on_accent_text
+from utils.ui_helpers import FocusRingButton, focus_ring_ink, palette_on_accent_text
 
 CALENDAR_JALALI = "jalali"
 CALENDAR_GREGORIAN = "gregorian"
@@ -73,9 +72,9 @@ class CalendarSwitch(QFrame):
     def update_styles(self) -> None:
         palette = APP_CONFIG.get_current_palette()
         font = f"font-family: '{APP_CONFIG.FONT_FAMILY}';"
-        idle_ring = legible_on(palette["ACCENT_COLOR"], palette["INPUT_BG_COLOR"], 3.0)
-        checked_ring = max(("#000000", "#ffffff"),
-                           key=lambda ink: contrast_ratio(QColor(ink), QColor(palette["INPUT_BG_COLOR"])))
+        ground = palette["INPUT_BG_COLOR"]
+        idle_ring = focus_ring_ink(ground, ground)
+        checked_ring = focus_ring_ink(palette["ACCENT_COLOR"], ground)
         self.setStyleSheet(
             f"QFrame#CalendarSwitch {{ background-color: {palette['INPUT_BG_COLOR']}; "
             f"border: 1px solid {palette['CALENDAR_BORDER_COLOR']}; border-radius: 11px; }}"

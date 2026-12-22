@@ -30,10 +30,12 @@ from utils.event_io import (RECURRENCE_MODES, RECURRENCE_NONE, REMINDER_FIELD,
                             recurrence_of_key, recurrences_on_date,
                             target_key_for, truncate_preview)
 from utils.logger import setup_logging
-from utils.ui_helpers import (FocusRingButton, clamp_popup_to_work_area, contrast_ratio,
-                              focus_next_within, legible_on,
+from utils.ui_helpers import (FocusRingButton, clamp_popup_to_work_area,
+                              contrast_ratio, focus_next_within, legible_on,
                               mix_colors, nav_button_stylesheet,
                               rgba_string, win32_set_topmost)
+from ui.widgets.arrow_navigation import (ArrowMember, ArrowRow,
+                                         install_arrow_rows)
 from ui.widgets.calendar_day_cell import (CalendarDateAction, CalendarDayCell,
                                           CalendarGrid, CalendarHeaderAction, ClickableLabel)
 from ui.widgets.tooltip import FocusTooltipButton
@@ -193,11 +195,26 @@ class PersianCalendarWidget(BaseFramelessWindow):
         QWidget.setTabOrder(self.month_year_control, self.left_arrow_btn)
         QWidget.setTabOrder(self.left_arrow_btn, self.today_btn)
         QWidget.setTabOrder(self.today_btn, self.gregorian_date_label)
+        self._install_arrow_maps()
         self.update_styles()
         self.fill_calendar_grid()
         self.add_keyboard_shortcut("Ctrl+G", self._go_to_shortcut)
         self.add_keyboard_shortcut("Ctrl+PgUp", self._previous_year_shortcut)
         self.add_keyboard_shortcut("Ctrl+PgDown", self._next_year_shortcut)
+
+    def _install_arrow_maps(self) -> None:
+        """The popup's declared lines: the header and
+        the sub-bar each walk as one line, and the vertical edges are pinned
+        to the control the map names instead of a nearest-centre guess. The
+        date grid keeps its own day/week walk and is in neither line."""
+        self._arrow_group = install_arrow_rows(self, [
+            ArrowRow(self.left_arrow_btn,
+                     ArrowMember(self.month_year_control, down=self.today_btn),
+                     ArrowMember(self.right_arrow_btn, down=self.today_btn)),
+            ArrowRow(ArrowMember(self.gregorian_date_label,
+                                 up=self.left_arrow_btn),
+                     ArrowMember(self.today_btn, up=self.right_arrow_btn)),
+        ])
 
     def _go_to_shortcut(self):
         if not self.has_open_sub_window():

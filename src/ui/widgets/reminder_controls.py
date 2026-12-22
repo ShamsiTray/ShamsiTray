@@ -57,9 +57,11 @@ from config import APP_CONFIG
 from utils.date_utils import from_persian_digits, to_persian_digits
 from utils.event_io import (REMINDER_DAILY_FIELD, REMINDER_MAX_DAYS_BEFORE,
                             normalize_reminder)
-from utils.ui_helpers import (KeyboardFocusRingMixin, error_color,
+from utils.ui_helpers import (KEYBOARD_FOCUS_PROPERTY, KeyboardFocusRingMixin,
+                              error_color, focus_ring_ink,
                               keyboard_focus_ring_css, muted_ink,
                               palette_on_accent_text)
+from .arrow_navigation import ArrowMember
 from .checkbox import CustomCheckbox
 from .tooltip import TooltipButton
 
@@ -402,13 +404,34 @@ class _ChipButton(KeyboardFocusRingMixin, TooltipButton):
 
     The chip recipe's focus ring is keyboard-only (the shared ring mixin's
     property gates the ``:focus`` clause), so a click never outlines it.
+    ``StrongFocus`` is what makes a click land ON the chip: with Tab-only
+    focus the click left the keyboard on the scrolling page host, and the
+    next Tab walked out of the picker from there. In an exclusive group Qt
+    keeps the unchecked chips click-focusable and the checked one tab-reachable,
+    so the row is still one Tab stop and the arrows are its walk.
     """
 
     def __init__(self, caption: str, parent=None):
         super().__init__(caption, parent)
         self.setCheckable(False)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def keyPressEvent(self, event):
+        """Enter picks the chip like Space does.
+
+        A plain button only consumes Return inside a dialog (its
+        auto-default rule); these chips live in the card and the wide
+        editor's form, so the key fell through to the editor above - where
+        it now means «تأیید» on the reminder page. A focused chip must answer
+        the one key every user tries on a button.
+        """
+        if (event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+                and not event.isAutoRepeat()):
+            self.click()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 _CHIP_HEIGHT_PX = 26
@@ -454,7 +477,8 @@ def chip_width_for_caption(caption: str, padding_px: Optional[int] = None) -> in
 
 def _chip_stylesheet(padding_px: Optional[int] = None,
                      font_family: Optional[str] = None,
-                     radius_px: Optional[int] = None) -> str:
+                     radius_px: Optional[int] = None,
+                     ground: Optional[str] = None) -> str:
     """The shared chip recipe: pill border, accent when checked, hover wash,
     grey when disabled (the stepper's end-of-range buttons' own look), and
     a keyboard-only focus ring - the recipe's base 1px border just swaps
@@ -471,6 +495,7 @@ def _chip_stylesheet(padding_px: Optional[int] = None,
     if font_family is None:
         font_family = APP_CONFIG.FONT_FAMILY
     palette = APP_CONFIG.get_current_palette()
+    surface = ground if ground is not None else palette['BACKGROUND_COLOR']
     radius = _CHIP_HEIGHT_PX // 2 if radius_px is None else radius_px
     return (
         "QPushButton {"
@@ -487,7 +512,13 @@ def _chip_stylesheet(padding_px: Optional[int] = None,
         "QPushButton:disabled {"
         f" color: {palette['GREY_COLOR']}; background-color: transparent;"
         f" border-color: {palette['CALENDAR_BORDER_COLOR']}; }}"
-        + keyboard_focus_ring_css("QPushButton", palette))
+        + keyboard_focus_ring_css("QPushButton", palette,
+                                  fill=palette['INPUT_BG_COLOR'], ground=surface)
+        # A checked chip's fill IS the accent, and its resting border is the
+        # accent too - the generic ring would merely repaint that same line.
+        + (f"QPushButton[{KEYBOARD_FOCUS_PROPERTY}=\"true\"]:focus:checked "
+           f"{{ border-color: "
+           f"{focus_ring_ink(palette['ACCENT_COLOR'], surface)}; }}"))
 
 
 class _HoldStepButton(_ChipButton):
@@ -766,6 +797,7 @@ class LeadChipPicker(QWidget):
         # always on, so a freshly ticked checkbox never tears - the stepper
         # is a refinement of the current choice, not the resting state.
         self._chips[LEAD_PRESETS[0]].setChecked(True)
+        self._sync_chip_focus_policies()
         self._build_stepper()
 
         layout = QHBoxLayout(self) if inline_stepper else QVBoxLayout(self)
@@ -789,6 +821,38 @@ class LeadChipPicker(QWidget):
         self.setSizePolicy(QSizePolicy.Policy.Preferred,
                            QSizePolicy.Policy.Fixed)
         self._plan_row()
+
+    def arrow_members(self) -> List[ArrowMember]:
+        """The chip row in visual left-to-right order, for the arrow map.
+
+        The flow lays its items in reading order and mirrors under RTL, so
+        the first-added preset sits at the RIGHT edge: reading the row left
+        to right reverses both the presets and the custom chip's place at
+        their end.
+
+        ``tab_chain=False``: the chips are one exclusive group, so Qt keeps
+        only the checked one in the Tab chain (radio semantics) - the arrows
+        are how a keyboard moves inside such a group, and every chip must be
+        a target for them.
+        """
+        return [ArrowMember(chip, tab_chain=False)
+                for chip in (self._custom_chip,
+                             *(self._chips[days]
+                               for days in reversed(LEAD_PRESETS)))]
+
+    def stepper_arrow_members(self) -> List[ArrowMember]:
+        """The stepper's buttons in visual left-to-right order.
+
+        «−» leads the row's reading order under RTL, so it sits at the RIGHT
+        edge - «+» is the leftmost control.
+
+        The value box between them is deliberately NOT a member: it is a text
+        field, and this app keeps text fields out of the arrow graph so the
+        caret keys stay theirs. Tab is how the box is
+        reached, and inside it ↑/↓ step the lead.
+        """
+        return [ArrowMember(self._plus_button),
+                ArrowMember(self._minus_button)]
 
     def _make_chip(self, days: int) -> _ChipButton:
         chip = _ChipButton(reminder_lead_short_label(days))
@@ -914,26 +978,12 @@ class LeadChipPicker(QWidget):
         box's live clamp keeps its shown value in range)."""
         return self._days
 
-    def focus_target(self):
-        """The control a page switch lands the keyboard on: the chip that
-        carries the selection.
-
-        The held chip is the picker's one always-visible control (a preset
-        the ceiling has since hidden keeps its seat, and the custom value
-        chip holds an off-preset lead), so it is the honest landing spot
-        after the sub-page opens - unlike the stepper's box, which can sit
-        inside a closed stepper while the page remembers it as its focus
-        child."""
-        for chip in self._chips.values():
-            if chip.isChecked():
-                return chip
-        return self._custom_chip
-
     def _on_chip_toggled(self, checked: bool) -> None:
         # Exclusive group: one click toggles two chips; the handler is
         # idempotent, so the doubled emission is harmless.
         if not checked or self._writing:
             return
+        self._sync_chip_focus_policies()
         chip = self.sender()
         if chip is self._custom_chip:
             # A chip pick is another action: it ends a live refusal, and a
@@ -1058,6 +1108,30 @@ class LeadChipPicker(QWidget):
             chip.setChecked(True)
         else:
             self._custom_chip.setChecked(True)
+        self._sync_chip_focus_policies()
+
+    def _sync_chip_focus_policies(self) -> None:
+        """Keep the exclusive group's one Tab stop on the chip that carries
+        the value.
+
+        Qt applies its own radio-group policy only when a button is toggled
+        by the user, so a programmatic selection (a stored lead, a step, the
+        add flow's prefill) left the Tab stop behind on the chip the group
+        used to hold - and the page's first Tab then entered the row at the
+        wrong pill.
+
+        The wide row shares its line with the value box, so its chips stay
+        Tab-only: a click there is a refinement of the digits being typed and
+        must leave the caret in the box. The compact page's chips take a
+        click's focus, because the next Tab has to walk on from the row the
+        click just picked.
+        """
+        checked_policy, other_policy = (
+            (Qt.FocusPolicy.TabFocus, Qt.FocusPolicy.NoFocus)
+            if self._inline_stepper
+            else (Qt.FocusPolicy.StrongFocus, Qt.FocusPolicy.ClickFocus))
+        for chip in (*self._chips.values(), self._custom_chip):
+            chip.setFocusPolicy(checked_policy if chip.isChecked() else other_policy)
 
     def _sync_chips(self) -> None:
         """The chips' mirror of ``_days``, silent (a programmatic sync).
@@ -1522,7 +1596,8 @@ class LeadChipPicker(QWidget):
             f" border: 1px solid {palette['ACCENT_COLOR']}; }}"
             "QLineEdit[limitHit=\"true\"] {"
             f" border: 1px solid {error_color(palette)}; }}"
-            + keyboard_focus_ring_css("QLineEdit", palette))
+            + keyboard_focus_ring_css("QLineEdit", palette,
+                                      fill=palette['INPUT_BG_COLOR']))
         # «روز قبل» reads as part of the box's value sentence, in the
         # headings' quiet grey (the same floor: both print on the card).
         self._lead_word_label.setStyleSheet(
@@ -1707,7 +1782,8 @@ def _line_edit_stylesheet() -> str:
             f" font-family: '{APP_CONFIG.FONT_FAMILY}'; font-size: {_CELL_FONT_PX}px;"
             f" selection-background-color: {palette['ACCENT_COLOR']};"
             f" selection-color: {palette_on_accent_text(palette)}; }}"
-            + keyboard_focus_ring_css("QLineEdit", palette))
+            + keyboard_focus_ring_css("QLineEdit", palette,
+                                      fill=palette['INPUT_BG_COLOR']))
 
 
 # The clock's digits arrive in any script a Persian keyboard produces:
@@ -1752,6 +1828,13 @@ class _TimeCell(KeyboardFocusRingMixin, QLineEdit):
         # focus move, which walks hour -> minute -> out.
         if key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
             field._step_cell(self, 1 if key == Qt.Key.Key_Up else -1)
+            event.accept()
+            return
+        # PageUp/PageDown step too. The compact sub-page declares the clock
+        # as an arrow line, so ↑/↓ are the walk there; this pair is what
+        # keeps a keyboard able to move the value without typing it.
+        if key in (Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
+            field._step_cell(self, 1 if key == Qt.Key.Key_PageUp else -1)
             event.accept()
             return
         if key == Qt.Key.Key_Left:
@@ -1844,10 +1927,10 @@ class TimeField(QWidget):
     minutes 6-9), a second digit completes the cell and advances, a pair
     that would push a cell past its ceiling restarts through the same
     «0X» rule (so «۲۵» can never stand), Backspace on an empty cell walks
-    back, Left/Right/Tab move between cells, Up/Down and the wheel step
-    the focused cell with wrap, and a paste of «HH:MM» fills both. An
-    empty or half-typed cell reads as no time: ``time()`` answers None
-    and the save blocks while the user is still in the field. Enter,
+    back, Left/Right/Tab move between cells, Up/Down, PageUp/PageDown and
+    the wheel step the focused cell with wrap, and a paste of «HH:MM» fills
+    both. An empty or half-typed cell reads as no time: ``time()`` answers
+    None and the save blocks while the user is still in the field. Enter,
     Tab and a focus-out commit the cell first - one digit pads to «0X»
     (hours 1 -> 01, minutes 1 -> 01), an empty cell comes back from the
     last valid value - and Enter then walks to the next cell, the press
@@ -2035,6 +2118,20 @@ class TimeField(QWidget):
             target = self._minute_cell
         target.setFocus()
         target.selectAll()
+
+    # --- arrow map ----------------------------------------------------------
+
+    def arrow_members(self) -> List[ArrowMember]:
+        """The two cells in visual left-to-right order, for the arrow map.
+
+        The clock is one line of its own on the compact sub-page, which
+        without it walked straight from the lead chips to the time presets
+        and left the hour:minute unreachable by arrows. The two cells keep
+        ←/→ between themselves and ↑/↓ for stepping wherever the field is in
+        no line (the wide manager editor); inside this line the bare arrows
+        are the walk, so PageUp/PageDown answer the stepping there.
+        """
+        return [ArrowMember(self._hour_cell), ArrowMember(self._minute_cell)]
 
     # --- events -------------------------------------------------------------
 
@@ -2284,6 +2381,11 @@ class TimePresetRow(QWidget):
             chip.clicked.connect(lambda _=False, value=hhmm: self.chosen.emit(value))
             flow.addWidget(chip)
             self._chips.append(chip)
+
+    def arrow_members(self) -> List[ArrowMember]:
+        """The preset chips in visual left-to-right order (the row mirrors
+        under RTL, so the first preset sits at the reading edge)."""
+        return [ArrowMember(chip) for chip in reversed(self._chips)]
 
     def refresh_styles(self) -> None:
         sheet = _chip_stylesheet(padding_px=_PRESET_PADDING_PX)

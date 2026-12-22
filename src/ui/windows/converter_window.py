@@ -9,7 +9,7 @@ dynamic day/month population, and calculates elapsed time from the present.
 import datetime
 
 import jdatetime
-from PySide6.QtCore import QPoint, QRectF, Qt, QRegularExpression
+from PySide6.QtCore import QEvent, QPoint, QRectF, Qt, QRegularExpression
 from PySide6.QtGui import (QColor, QCursor, QFont, QPainter, QPalette,
                            QPen, QRegularExpressionValidator)
 from PySide6.QtWidgets import (QComboBox, QFrame, QGridLayout,
@@ -17,6 +17,8 @@ from PySide6.QtWidgets import (QComboBox, QFrame, QGridLayout,
                             QVBoxLayout, QWidget, QGraphicsOpacityEffect)
 
 from config import APP_CONFIG
+from ui.widgets.arrow_navigation import (NO_TARGET, ArrowMember, ArrowRow,
+                                         install_arrow_rows)
 from ui.widgets.calendar_switch import CALENDAR_JALALI, CalendarSwitch
 from ui.widgets.copy_accessibility import AccessibleCopyMixin
 from ui.widgets.event_input import (DAY_ACCESSIBLE_NAME, MONTH_ACCESSIBLE_NAME,
@@ -32,7 +34,7 @@ from utils.date_utils import (describe_date_distance, distance_status_word,
 from utils.logger import setup_logging
 from utils.ui_helpers import (DigitsFirstCombo, FocusRingButton, KeyboardFocusRingMixin, WorkAreaCombo, YearRangeValidationMixin,
                               accent_button_stylesheet, combo_stylesheet,
-                              error_color, legible_on, set_popup_pixel_scroll)
+                              error_color, focus_ring_ink, set_popup_pixel_scroll)
 from ui.widgets.window_chrome import WindowTitleBar, apply_windows_styles
 from .base_window import BaseFramelessWindow
 from ui.widgets.tooltip import CustomTooltip
@@ -55,7 +57,7 @@ class _CopyLabel(AccessibleCopyMixin, KeyboardFocusRingMixin, QLabel):
         super().paintEvent(event)
         if self._keyboard_focused and self.property("copyable") is not False:
             palette = APP_CONFIG.get_current_palette()
-            color = legible_on(palette["ACCENT_COLOR"], palette[self.focus_ground])
+            color = focus_ring_ink(palette[self.focus_ground], palette[self.focus_ground])
             painter = QPainter(self)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(QPen(QColor(color), 1))
@@ -96,6 +98,7 @@ class DateConverterWindow(YearRangeValidationMixin, BaseFramelessWindow):
         self._copy_payloads: dict = {}
 
         self._setup_ui()
+        self._install_arrow_maps()
         self.update_styles()
         self._connect_signals()
 
@@ -186,6 +189,35 @@ class DateConverterWindow(YearRangeValidationMixin, BaseFramelessWindow):
         self.middle_divider.hide()
         self.output_widget.hide()
         self.status_message.hide()
+
+    def _install_arrow_maps(self) -> None:
+        """The converter's declared lines: the caption
+        pair, «تبدیل» alone with its one way out, the two card rows and the
+        elapsed span. The input row's day/month/year fields keep their own
+        caret and list keys and are in no line - Tab is how they are reached -
+        so «تبدیل» climbs from its own field row to the month list, the middle
+        field above it."""
+        self._arrow_group = install_arrow_rows(self, [
+            ArrowRow(self.title_bar.minimize_button, self.title_bar.exit_button),
+            ArrowRow(ArrowMember(self.convert_button, up=self.month_combo,
+                                 down=self.gregorian_date_value_1)),
+            ArrowRow(ArrowMember(self.jalali_date_value_1,
+                                 up=self.convert_button),
+                     ArrowMember(self.gregorian_date_value_1,
+                                 up=self.convert_button)),
+            ArrowRow(ArrowMember(self.jalali_date_value_2,
+                                 up=self.jalali_date_value_1,
+                                 down=self.elapsed_text),
+                     ArrowMember(self.gregorian_date_value_2,
+                                 up=self.gregorian_date_value_1,
+                                 down=self.elapsed_text)),
+            # The span sits centred under both cards, so its width moves with
+            # the sentence: a nearest-centre climb would change target as the
+            # payload changed. It always climbs to the Gregorian long form.
+            ArrowRow(ArrowMember(self.elapsed_text,
+                                 up=self.gregorian_date_value_2,
+                                 down=NO_TARGET)),
+        ])
 
     def _set_combo_items(self, combo: QComboBox, items: list):
         combo.clear()
@@ -473,6 +505,27 @@ class DateConverterWindow(YearRangeValidationMixin, BaseFramelessWindow):
         self.day_combo.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.month_combo.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.year_input.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        # Enter on either list presses «تبدیل» (see ``eventFilter``): a closed
+        # combo does nothing with Return, so the one key a form's user presses
+        # after filling the row was dead here while the year field's own Enter
+        # already converted.
+        self.day_combo.installEventFilter(self)
+        self.month_combo.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        """Enter on the day or month list presses «تبدیل».
+
+        Through the BUTTON, the year field's own Enter precedent: a disabled
+        تبدیل swallows the key exactly like a click would. An open list is a
+        popup window of its own, so its Return never reaches this filter.
+        """
+        if (obj in (self.day_combo, self.month_combo)
+                and event.type() == QEvent.Type.KeyPress
+                and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)):
+            self.convert_button.click()
+            return True
+        return super().eventFilter(obj, event)
+
     def _make_copy_row(self, label: QLabel):
         """Route a result label's left click - or Enter or Space from the
         keyboard - through _copy_to_clipboard."""

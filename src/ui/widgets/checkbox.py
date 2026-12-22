@@ -14,7 +14,7 @@ from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QWidget
 
 from config import APP_CONFIG
-from utils.ui_helpers import KeyboardFocusRingMixin, legible_on
+from utils.ui_helpers import KeyboardFocusRingMixin, focus_ring_ink
 from .menu_widgets import HoverWidget
 
 _BOX_SLOT_PX = 22
@@ -149,8 +149,8 @@ class CustomCheckbox(KeyboardFocusRingMixin, QWidget):
         palette = APP_CONFIG.get_current_palette()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        color = legible_on(palette['ACCENT_COLOR'] if self.isEnabled() else palette['GREY_COLOR'],
-                           palette['BACKGROUND_COLOR'], 3.0)
+        color = focus_ring_ink(palette['BACKGROUND_COLOR'],
+                               palette['BACKGROUND_COLOR'])
         painter.setPen(QPen(QColor(color)))
         painter.drawRoundedRect(self._focus_ring_rect(), 6, 6)
         painter.end()

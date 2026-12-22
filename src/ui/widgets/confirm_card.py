@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton,
                                QScrollArea, QVBoxLayout)
 
 from config import APP_CONFIG
+from ui.widgets.arrow_navigation import ArrowRow, install_arrow_rows
 from utils.ui_helpers import (FocusRingButton, accent_button_stylesheet, danger_button_stylesheet,
                               ghost_button_stylesheet, on_accent_text_color,
                               paint_rounded_card)
@@ -191,6 +192,12 @@ class ConfirmCard:
         if actions is None:
             self.confirm_button = self.buttons[0]
             self.cancel_button = self.buttons[1]
+
+        # The actions are one visual line. The row is
+        # added first-action-on-the-right under RTL, so the left-to-right walk
+        # is the add order reversed; the map pins what Qt's geometric walk
+        # happened to do with two equal buttons and keeps it at three.
+        install_arrow_rows(self, [ArrowRow(*reversed(self.buttons))])
 
         self.update_styles()
         self._pin_message_height()

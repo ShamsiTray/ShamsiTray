@@ -291,6 +291,8 @@ def test_compact_reminder_page_exact_tab_order(tray, qtbot):
     editor._open_reminder_page()
     editor.entry_focus.setFocus(Qt.FocusReason.OtherFocusReason)
     lead = editor.lead_picker
+    # The page's scrolling host is a surface, not a control: it takes no Tab
+    # stop, so the walk goes from the picker straight to the buttons.
     assert _tab_chain(window, qtbot) == [
         *(chip for chip in lead._chips.values() if chip.isVisible() and chip.isEnabled()
           and chip.focusPolicy() & Qt.FocusPolicy.TabFocus),
@@ -298,5 +300,5 @@ def test_compact_reminder_page_exact_tab_order(tray, qtbot):
           and lead._custom_chip.isEnabled()
           and lead._custom_chip.focusPolicy() & Qt.FocusPolicy.TabFocus else []),
         editor.time_field._hour_cell, editor.time_field._minute_cell,
-        *editor.time_presets._chips, editor.daily_checkbox, editor._reminder_scroll,
+        *editor.time_presets._chips, editor.daily_checkbox,
         editor.save_button, editor.cancel_button]

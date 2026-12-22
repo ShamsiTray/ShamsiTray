@@ -18,6 +18,7 @@ from utils.ui_helpers import (COPIED_WASH_ALPHA, ERROR_RED_DARK,
                               MENU_EDGE_MARGIN, TRAY_GLYPH_TO_ICON_RATIO,
                               DigitsFirstCombo, FittingCombo,
                               FramelessDragMixin, KeyboardFocusRingMixin,
+                              FocusRingButton,
                               ReservedRailScrollArea, _error_floor_walk,
                               accent_button_stylesheet, center_combo_items,
                               center_on_screen, clamp_popup_to_work_area,
@@ -26,9 +27,11 @@ from utils.ui_helpers import (COPIED_WASH_ALPHA, ERROR_RED_DARK,
                               danger_button_stylesheet, error_color,
                               error_line_edit_stylesheet,
                               ensure_popup_fits, fit_combo_width,
+                              focus_ring_ink,
                               ghost_button_stylesheet, hover_border_color,
                               keyboard_focus_ring_css, line_edit_stylesheet,
-                              mix_colors, nudge_popup_inside_work_area,
+                              mix_colors, nav_button_stylesheet,
+                              nudge_popup_inside_work_area,
                               on_accent_text_color, paint_rounded_card,
                               palette_on_accent_text, plain_menu_stylesheet,
                               rgba_string, scrollbar_stylesheet,
@@ -473,10 +476,15 @@ def test_accent_button_stylesheet_states(palette):
 
 def test_keyboard_focus_ring_css_gates_the_focus_clause(palette):
     """The ring clause matches only when the widget's focus-reason property
-    says keyboard, and swaps a 1px base border's color (no geometry)."""
+    says keyboard, and swaps a 1px base border's color (no geometry). With
+    no ink given it resolves through ``focus_ring_ink`` against the window
+    background."""
     css = keyboard_focus_ring_css("QLineEdit", palette)
-    assert css == (f'QLineEdit[{KEYBOARD_FOCUS_PROPERTY}="true"]:focus '
-                   f'{{ border-color: {palette["ACCENT_COLOR"]}; }}')
+    assert css.startswith(f'QLineEdit[{KEYBOARD_FOCUS_PROPERTY}="true"]:focus {{ border-color: ')
+    ink = css.split("border-color:", 1)[1].split(";", 1)[0].strip()
+    assert ink == focus_ring_ink(palette["BACKGROUND_COLOR"],
+                                 palette["BACKGROUND_COLOR"])
+    assert contrast_ratio(QColor(ink), QColor(palette["BACKGROUND_COLOR"])) >= 4.5
 
 
 def test_keyboard_focus_ring_mixin_verdict(qtbot):
@@ -570,6 +578,112 @@ def test_danger_button_stylesheet_carries_the_keyboard_only_ring(palette):
     style = danger_button_stylesheet(palette)
     assert "border: 1px solid transparent;" in style
     assert 'QPushButton[keyboardFocused="true"]:focus' in style
+
+
+def _ring_ink_from(sheet: str) -> str:
+    """The ink a stylesheet gives a keyboard-focused control."""
+    clause = sheet.split(f'{KEYBOARD_FOCUS_PROPERTY}="true"]:focus', 1)[1]
+    return clause.split("border-color:", 1)[1].split(";", 1)[0].strip()
+
+
+def _resting_fill_from(sheet: str) -> str:
+    """The fill of a sheet's first (resting) rule, or ``"transparent"``."""
+    rule = sheet.split("{", 1)[1]
+    return rule.split("background-color:", 1)[1].split(";", 1)[0].strip()
+
+
+def test_every_shared_ring_clears_the_ground_it_sits_on_in_every_theme(monkeypatch):
+    """One resolver, one floor: every keyboard ring the shared builders paint
+    must clear 4.5:1 against the ground beside it. The Cyberpunk today pill
+    was invisible because its ring was the label ink on its own accent fill;
+    the sweep walks all 73 themes through every ringed builder so a new theme
+    (or a builder that forgets its ground) fails here instead of on screen.
+
+    The fill floor is conditional by design: where fill and ground sit at
+    opposite extremes no single ink clears both, and the ground wins."""
+    from ui.widgets.reminder_card import undo_button_stylesheet
+    from ui.widgets.reminder_controls import _chip_stylesheet
+
+    failures = []
+    for theme, _, palette in APP_CONFIG.theme_catalog():
+        ground = palette["BACKGROUND_COLOR"]
+        monkeypatch.setattr(type(APP_CONFIG), "current_palette", palette)
+        sheets = {
+            "accent": accent_button_stylesheet(palette),
+            "danger": danger_button_stylesheet(palette),
+            "ghost": ghost_button_stylesheet(palette),
+            "today": nav_button_stylesheet(
+                palette, palette["ACCENT_COLOR"], is_today_button=True),
+            "arrow": nav_button_stylesheet(palette, "transparent"),
+            "close": window_title_button_stylesheets(palette)[0],
+            "minimize": window_title_button_stylesheets(palette)[1],
+            "chip": _chip_stylesheet(),
+            "undo": undo_button_stylesheet(palette),
+        }
+        for name, sheet in sheets.items():
+            ink = QColor(_ring_ink_from(sheet))
+            fill = QColor(_resting_fill_from(sheet))
+            if contrast_ratio(ink, QColor(ground)) < 4.5:
+                failures.append((theme, name, "ground", ink.name(), ground))
+            achievable = [(candidate, contrast_ratio(QColor(candidate), QColor(ground)),
+                           contrast_ratio(QColor(candidate), fill))
+                          for candidate in ("#000000", "#ffffff")]
+            if any(g >= 4.5 and f >= 1.5 for _, g, f in achievable):
+                if contrast_ratio(ink, fill) < 1.5:
+                    failures.append((theme, name, "fill", ink.name(), fill.name()))
+    assert not failures, failures
+
+
+def test_calendar_switch_rings_clear_their_own_ground_in_every_theme(qtbot, monkeypatch):
+    """The switch's two segments ring on two different fills - the unchecked
+    one sits on the switch's own input fill, the checked one on the accent -
+    and both must clear the floor against that switch ground."""
+    from ui.widgets.calendar_switch import CalendarSwitch
+
+    switch = CalendarSwitch()
+    qtbot.addWidget(switch)
+    failures = []
+    for theme, _, palette in APP_CONFIG.theme_catalog():
+        monkeypatch.setattr(type(APP_CONFIG), "current_palette", palette)
+        switch.update_styles()
+        ground = QColor(palette["INPUT_BG_COLOR"])
+        for index, clause in enumerate(
+                switch.styleSheet().split(f'{KEYBOARD_FOCUS_PROPERTY}="true"]:focus')[1:]):
+            ink = QColor(clause.split("border-color:", 1)[1].split(";", 1)[0].strip())
+            if contrast_ratio(ink, ground) < 4.5:
+                failures.append((theme, index, ink.name()))
+    assert not failures, failures
+
+
+@pytest.mark.parametrize("theme", ["cyberpunk_2077", "catppuccin_latte",
+                                   "graphite", "solarized_light"])
+def test_a_painted_ring_is_visible_against_the_window_it_sits_on(qtbot, theme):
+    """The pixel the eye actually sees: the stylesheet's ring column at the
+    control's top edge, grabbed from a real render. Both controls are the
+    audit's worst cases - a filled pill whose ink used to match its own fill,
+    and a danger button whited out against its red."""
+    palette = THEMES[theme]
+    ground = palette["BACKGROUND_COLOR"]
+    for name, sheet in (
+            ("today", nav_button_stylesheet(
+                palette, palette["ACCENT_COLOR"], is_today_button=True)),
+            ("danger", danger_button_stylesheet(palette))):
+        window = QWidget()
+        qtbot.addWidget(window)
+        window.resize(200, 90)
+        window.setStyleSheet(f"background-color: {ground};")
+        button = FocusRingButton("x", window)
+        button.setGeometry(20, 20, 160, 48)
+        button.setStyleSheet(sheet)
+        window.show()
+        QApplication.setActiveWindow(window)
+        button.clearFocus()
+        button.setFocus(Qt.FocusReason.TabFocusReason)
+        qtbot.waitUntil(button.hasFocus)
+        image = button.grab().toImage()
+        ink = image.pixelColor(image.width() // 2, 0)
+        assert contrast_ratio(ink, QColor(ground)) >= 4.5, (
+            theme, name, ink.name(), ground)
 
 
 def _accent_button_hover_rule(palette, accent: str) -> tuple:

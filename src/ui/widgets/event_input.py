@@ -63,9 +63,10 @@ from utils.ui_helpers import (DigitsFirstCombo, FittingCombo,
                               YearRangeValidationMixin,
                               accent_button_stylesheet, center_combo_items,
                               combo_stylesheet, danger_button_stylesheet,
-                              error_color, fit_combo_width, legible_on,
+                              error_color, fit_combo_width, focus_ring_ink,
                               keyboard_focus_ring_css,
                               palette_on_accent_text, set_popup_pixel_scroll)
+from .arrow_navigation import ArrowRow, install_arrow_rows
 from .checkbox import CustomCheckbox
 # The reminder panel and its wording: the panel owns the block's rows
 # (lead chips, clock field, presets, daily row, summary) and this module
@@ -118,6 +119,10 @@ DAY_ACCESSIBLE_NAME = "روز"
 # with the keyboard here instead of in the text box, and a reader must be able
 # to say where it landed - an unnamed focusable pane announces as nothing.
 CARD_ACCESSIBLE_NAME = "کارت رویداد"
+# The reminder sub-page's own seat, one page in: opening the page lands the
+# keyboard here so the first Tab enters the picker at its selection, and a
+# reader hears the page rather than an unnamed pane.
+REMINDER_PAGE_ACCESSIBLE_NAME = "تنظیم یادآوری"
 # A Jalali year starts in the Gregorian year this much later (1405 begins in
 # 2026), so the Gregorian row spans the same supported stretch of history.
 JALALI_TO_GREGORIAN_YEAR_OFFSET = 621
@@ -606,6 +611,24 @@ def _invalidate_layout_tree(layout) -> None:
         _invalidate_layout_tree(item.layout())
 
 
+class _ReminderGateCheckbox(CustomCheckbox):
+    """The «یادآوری» gate.
+
+    In the wide editor its keyboard ring spans the glyph and the caption as
+    one outline, so the host paints it (``externalFocusOutline``) - and only
+    the host knows the row it must cover. Tab's reason reaches the host
+    through its event filter; an arrow move focuses with
+    ``OtherFocusReason``, which that test deliberately refuses, so the walk's
+    own ring hook is mirrored here as a signal.
+    """
+
+    ring_armed = Signal()
+
+    def arm_keyboard_ring(self) -> None:
+        super().arm_keyboard_ring()
+        self.ring_armed.emit()
+
+
 class _PinnedStack(QStackedWidget):
     """The compact card's two pages under one height, settled per state.
 
@@ -760,7 +783,7 @@ class EventInputWidget(QWidget):
         # chain row, and the live summary line. The editor's gate lives in
         # _refresh_reminder_gating (the daily row exists only while the lead
         # gives the chain days to repeat over).
-        self.reminder_checkbox = CustomCheckbox("یادآوری")
+        self.reminder_checkbox = _ReminderGateCheckbox("یادآوری")
         self.lead_panel = ReminderPanel(wide=reminder_single_line)
         self.lead_picker = self.lead_panel.lead_picker
         self.time_field = self.lead_panel.time_field
@@ -800,6 +823,11 @@ class EventInputWidget(QWidget):
             self._reminder_focus_outline.hide()
             self.reminder_checkbox.setProperty("externalFocusOutline", True)
             self.reminder_checkbox.installEventFilter(self)
+            # An arrow move lights the same outline Tab's focus does (the
+            # filter above only sees keyboard REASONS, and the walk focuses
+            # with OtherFocusReason).
+            self.reminder_checkbox.ring_armed.connect(
+                self._show_reminder_focus_outline)
             reminder_label.installEventFilter(self)
             label_width = self._reminder_label_column_width()
             for label in self._reminder_row_labels:
@@ -989,10 +1017,51 @@ class EventInputWidget(QWidget):
         # before any set_data call reaches _apply_reminder.
         self._on_reminder_toggled()
         self._update_save_button_state()
+        self._install_arrow_maps()
 
     def focus_entry(self) -> None:
         """Hand the keyboard to the card's own seat (see ``entry_focus``)."""
         self.entry_focus.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _install_arrow_maps(self) -> None:
+        """The editor's declared lines.
+
+        The text box, the recurrence combo and the date row's fields keep
+        their own arrow walks, so they are never part of a line. The wide
+        editor puts the stepper on the chips' own line (it is inline there)
+        and leaves the clock out of every line, so ↑/↓ keep stepping it
+        there; the compact sub-page opens the stepper below the chips and
+        gives the clock a line of its own, so the walk never skips the
+        hour:minute - the two shapes declare different lines for the same
+        controls. Rows that are hidden right now (another stack page, a
+        closed stepper, a spent chip) drop out of the walk on their own.
+        """
+        chips = self.lead_picker.arrow_members()
+        stepper = self.lead_picker.stepper_arrow_members()
+        clock = self.time_field.arrow_members()
+        presets = self.time_presets.arrow_members()
+        buttons = ArrowRow(self.cancel_button, self.save_button)
+        if self._reminder_single_line:
+            rows = [
+                ArrowRow(self.remove_after_finish_checkbox),
+                ArrowRow(self.reminder_checkbox),
+                ArrowRow(*stepper, *chips),
+                ArrowRow(*presets),
+                ArrowRow(self.daily_checkbox),
+                buttons,
+            ]
+        else:
+            rows = [
+                ArrowRow(self.remove_after_finish_checkbox),
+                ArrowRow(self._reminder_pill, self.reminder_checkbox),
+                ArrowRow(*chips),
+                ArrowRow(*stepper),
+                ArrowRow(*clock),
+                ArrowRow(*presets),
+                ArrowRow(self.daily_checkbox),
+                buttons,
+            ]
+        self._arrow_group = install_arrow_rows(self, rows)
 
     # --- compact card pages ---------------------------------------------------
 
@@ -1045,6 +1114,19 @@ class EventInputWidget(QWidget):
         home_layout.addStretch()
 
         self._reminder_page = QWidget(self)
+        # The page's own entry seat, the card's ``entry_focus`` one page
+        # down: opening the page lands the keyboard here, so the first Tab
+        # ENTERS the picker at its selection instead of skipping past a
+        # control that already held the focus. A seat of its own rather than
+        # the page's focus policy - Qt hands a click to the nearest focusable
+        # ancestor, and a focusable page would take the caret out of a clock
+        # cell from any click that landed on a heading.
+        self._reminder_page_focus = QWidget(self._reminder_page)
+        self._reminder_page_focus.setFixedSize(0, 0)
+        self._reminder_page_focus.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self._reminder_page_focus.setAccessibleName(REMINDER_PAGE_ACCESSIBLE_NAME)
+        self._reminder_page_focus.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         page_layout = QVBoxLayout(self._reminder_page)
         page_layout.setContentsMargins(0, 0, 0, 0)
         page_layout.setSpacing(self.COMPACT_SPACING)
@@ -1072,6 +1154,12 @@ class EventInputWidget(QWidget):
         # scrolling sideways.
         self._reminder_scroll = QScrollArea(self)
         self._reminder_scroll.setWidgetResizable(True)
+        # The page host is a surface, not a control: as a Tab stop it took the
+        # click that landed on a chip and answered ↑/↓ by scrolling the page,
+        # so the walk read as broken. The keyboard scrolls it through
+        # ``reveal_within_scroll_area`` instead, when a walked-to control is
+        # out of view.
+        self._reminder_scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._reminder_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._reminder_scroll.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -1282,15 +1370,17 @@ class EventInputWidget(QWidget):
             self._park_focus_in_reminder_page()
 
     def _park_focus_in_reminder_page(self):
-        """Land the keyboard on the chip that holds the value.
+        """Land the keyboard on the page's own seat, not on a control.
 
-        The page is a session of its own, so the keyboard starts on the
-        control the session edits instead of wherever Qt's focus walk
-        lands when the home page hides - that walk can reach the stepper's
-        box inside a closed stepper, leaving focus on a control nobody can
-        see, where a typed digit changes a lead the user is not looking
-        at."""
-        self.lead_picker.focus_target().setFocus(Qt.FocusReason.OtherFocusReason)
+        The page is a session of its own, so the keyboard starts on the page
+        rather than wherever Qt's focus walk lands when the home page hides -
+        that walk can reach the stepper's box inside a closed stepper, leaving
+        focus on a control nobody can see, where a typed digit changes a lead
+        the user is not looking at. The seat is deliberately not the chip
+        carrying the value: a control that already holds the focus is a
+        control the first Tab skips, so the user's Tab entered the picker
+        after the row instead of at it."""
+        self._reminder_page_focus.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _close_reminder_page(self):
         if self._reminder_stack is not None:
@@ -1383,17 +1473,29 @@ class EventInputWidget(QWidget):
         self.reminder_shape_changed.emit()
 
     def keyPressEvent(self, event):
-        """Esc on the reminder sub-page discards the page's picks like the
-        «بازگشت» button (the entry snapshot is restored) and the press is
-        consumed, so it never reaches the popup hosting the editor while
-        that page is up. On the home page and in the wide shape, Esc is
-        the cancel button's keyboard twin."""
+        """Esc and Enter on the reminder sub-page.
+
+        Esc discards the page's picks like «بازگشت» (the entry snapshot is
+        restored), and Enter commits them like «تأیید» - the two bottom
+        buttons' keyboard twins - and both presses are consumed, so neither
+        reaches the popup hosting the editor while that page is up. The
+        chips, the clock cells, the presets and the daily switch answer
+        Enter themselves first (a key event reaches this handler only when
+        the focused control refused it), so Enter still works the control
+        under the keyboard. On the home page and in the wide shape Esc is
+        the cancel button's twin and Enter is left to the focused control.
+        """
+        on_sub_page = (self._reminder_stack is not None
+                       and self._reminder_stack.currentWidget() is self._reminder_scroll)
         if event.key() == Qt.Key.Key_Escape:
-            if (self._reminder_stack is not None
-                    and self._reminder_stack.currentWidget() is self._reminder_scroll):
+            if on_sub_page:
                 self._discard_reminder_page()
             else:
                 self.canceled.emit()
+            event.accept()
+            return
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and on_sub_page:
+            self._commit_reminder_page()
             event.accept()
             return
         super().keyPressEvent(event)
@@ -1409,7 +1511,8 @@ class EventInputWidget(QWidget):
             "QFrame#ReminderPill:hover {"
             f" background-color: {palette['HOVER_BG']};"
             f" border-color: {palette['ACCENT_COLOR']}; }}"
-            + keyboard_focus_ring_css("QFrame#ReminderPill", palette))
+            + keyboard_focus_ring_css("QFrame#ReminderPill", palette,
+                                      fill=palette['INPUT_BG_COLOR']))
         self._reminder_pill.bell_label.setStyleSheet(
             f"color: {palette['ACCENT_COLOR']};"
             f" font-family: '{APP_CONFIG.FONT_AWESOME_FAMILY}';"
@@ -2492,7 +2595,8 @@ class EventInputWidget(QWidget):
         icon_rect.moveTopLeft(icon.mapTo(self, icon_rect.topLeft()))
         bounds = label_rect.united(icon_rect).adjusted(-4, -3, 4, 3)
         palette = APP_CONFIG.get_current_palette()
-        ink = legible_on(palette["ACCENT_COLOR"], palette["BACKGROUND_COLOR"], 3.0)
+        ink = focus_ring_ink(palette["BACKGROUND_COLOR"],
+                             palette["BACKGROUND_COLOR"])
         self._reminder_focus_outline.setStyleSheet(
             f"QFrame {{ background: transparent; border: 1px solid {ink}; border-radius: 6px; }}")
         self._reminder_focus_outline.setGeometry(bounds)

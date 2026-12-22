@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (QFrame, QGraphicsOpacityEffect,
                              QWidget)
 
 from config import APP_CONFIG
+from ui.widgets.arrow_navigation import ArrowRow, install_arrow_rows
 from ui.widgets.tooltip import FocusTooltipButton
 from ui.widgets.window_chrome import WindowTitleBar, apply_windows_styles
 from utils.date_utils import (describe_date_distance, persian_month_name,
@@ -203,6 +204,7 @@ class HolidayViewerWindow(BaseFramelessWindow):
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
 
         self._setup_ui()
+        self._install_arrow_maps()
         self.update_styles()
         apply_windows_styles(self)
         self.set_keyboard_entry_seat(self.prev_year_btn)
@@ -213,6 +215,18 @@ class HolidayViewerWindow(BaseFramelessWindow):
             self.add_keyboard_shortcut(sequence, self._go_to_prev_year)
         for sequence in ("Ctrl+Left", "PgDown"):
             self.add_keyboard_shortcut(sequence, self._go_to_next_year)
+
+    def _install_arrow_maps(self) -> None:
+        """The caption bar is the header row: one line,
+        left to right «سال بعد» · «سال قبل» · minimize · close. The year combo
+        physically sits between the two stepper buttons but owns its own list
+        keys, so it is in no line and «سال بعد» → «سال قبل» steps straight
+        across it — the buttons answer with the year the combo shows."""
+        self._arrow_group = install_arrow_rows(self, [
+            ArrowRow(self.next_year_btn, self.prev_year_btn,
+                     self.title_bar.minimize_button,
+                     self.title_bar.exit_button),
+        ])
 
     def set_holidays(self, holidays_cache: Dict[int, Dict[Tuple[int, int], List[str]]]):
         """Swap the holiday cache and rebuild the visible year.

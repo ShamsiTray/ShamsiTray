@@ -1463,33 +1463,135 @@ def test_reopening_the_page_parks_focus_on_a_visible_control(qtbot):
     focused = QApplication.focusWidget()
     assert focused is not None, "the page switch left no focus owner at all"
     assert focused.isVisible(), "focus sat on a control the switch hid"
-    assert focused is editor.lead_picker.focus_target()
+    assert focused is editor._reminder_page_focus
 
 
-def test_the_page_parks_focus_on_the_chip_holding_the_value(qtbot):
-    """The picker's landing spot is the chip carrying the selection - the
-    preset that is lit, or the «…» chip relabeled to the custom value - so
-    the value the user picked is where the keyboard comes back to."""
+def test_the_page_opens_with_no_control_focused(qtbot):
+    """The page opens on its own seat, not on the chip carrying the value: a
+    control that already holds the focus is a control the first Tab skips, so
+    the user's Tab walked on past the row they meant to enter."""
     editor = _compact_editor_with_reminder(qtbot)
     editor.lead_picker.set_value(14)
     QApplication.processEvents()
     editor._open_reminder_page()
     QApplication.processEvents()
-    assert editor.lead_picker.focus_target() is editor.lead_picker._custom_chip
+    assert QApplication.focusWidget() is editor._reminder_page_focus
+    assert editor.lead_picker._value_edit.hasFocus() is False
+    QTest.keyClick(editor._reminder_page_focus, Qt.Key.Key_Tab)
+    QApplication.processEvents()
     assert QApplication.focusWidget() is editor.lead_picker._custom_chip
-    assert editor.lead_picker._custom_chip.isVisible()
+    assert editor.lead_picker._custom_chip.isChecked()
 
 
-def test_a_pointer_opened_page_parks_focus_without_a_ring(qtbot):
-    """S6: the same switch by pointer - the page still lands on a real
-    control, but the pointer drives, so nothing wears the keyboard ring."""
+def test_a_pointer_opened_page_leaves_the_picker_to_the_first_tab(qtbot):
+    """The same open by pointer: the click's own focus is gone with the home
+    page, the seat holds nothing visible, and the first Tab enters the picker
+    at the checked chip without arming a ring on the way."""
     editor = _compact_editor_with_reminder(qtbot)
     QTest.mouseClick(editor._reminder_pill, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
-    target = editor.lead_picker.focus_target()
-    assert QApplication.focusWidget() is target
+    assert QApplication.focusWidget() is editor._reminder_page_focus
+    QTest.keyClick(editor._reminder_page_focus, Qt.Key.Key_Tab)
+    QApplication.processEvents()
+    target = QApplication.focusWidget()
+    assert target is editor.lead_picker._chips[0]
     assert target.isVisible()
-    assert target.property("keyboardFocused") is not True
+    assert target.property("keyboardFocused") is True
+
+
+def test_a_click_on_a_lead_chip_keeps_the_keyboard_on_the_chip(qtbot):
+    """A click has to leave the keyboard on the chip it picked. With the chips
+    Tab-only the press landed on the page's scrolling host, so the next Tab
+    walked out of the picker from there and arrived on «تأیید» - the row the
+    user had just clicked was skipped."""
+    editor = _compact_editor_with_reminder(qtbot)  # «همان روز»
+    editor._open_reminder_page()
+    QApplication.processEvents()
+    chip = editor.lead_picker._chips[7]
+    QTest.mouseClick(chip, Qt.MouseButton.LeftButton, pos=chip.rect().center())
+    QApplication.processEvents()
+    assert chip.isChecked()
+    assert QApplication.focusWidget() is chip
+    QTest.keyClick(chip, Qt.Key.Key_Tab)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is editor.time_field._hour_cell
+
+
+def test_the_reminder_page_host_is_not_a_tab_stop(qtbot):
+    """The scrolling page is a surface, not a control: as a Tab stop it took
+    the click that landed on a chip and answered ↑/↓ by scrolling instead of
+    walking the declared rows."""
+    editor = _compact_editor_with_reminder(qtbot)
+    editor._open_reminder_page()
+    QApplication.processEvents()
+    assert (editor._reminder_scroll.focusPolicy()
+            == Qt.FocusPolicy.NoFocus)
+    chip = editor.lead_picker._chips[7]
+    chip.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    QTest.keyClick(chip, Qt.Key.Key_Down)
+    QApplication.processEvents()
+    # The closed stepper drops out, so the chip line's ↓ lands on the clock.
+    assert QApplication.focusWidget() in (editor.time_field._hour_cell,
+                                          editor.time_field._minute_cell)
+    previous = editor._reminder_scroll.verticalScrollBar().value()
+    QTest.keyClick(QApplication.focusWidget(), Qt.Key.Key_Up)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is not editor._reminder_scroll
+    assert editor._reminder_scroll.verticalScrollBar().value() == previous
+
+
+def test_enter_on_the_reminder_page_confirms_it(qtbot):
+    """Enter on the sub-page is «تأیید»: the page had no keyboard way to
+    commit, so a user who had picked a lead and a time had to find the button
+    with the mouse or Tab to it."""
+    editor = _compact_editor_with_reminder(qtbot)  # «همان روز»
+    editor._open_reminder_page()
+    QApplication.processEvents()
+    editor.lead_picker.set_value(7)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is editor._reminder_page_focus
+    QTest.keyClick(editor._reminder_page_focus, Qt.Key.Key_Return)
+    QApplication.processEvents()
+    assert editor._reminder_stack.currentWidget() is editor._reminder_home_page
+    assert editor.reminder()["days_before"] == 7
+
+
+def test_enter_on_a_lead_chip_picks_it_instead_of_confirming(qtbot):
+    """The chip under the keyboard answers Enter itself: a button's one
+    expected key must never fall through to the page's «تأیید»."""
+    editor = _compact_editor_with_reminder(qtbot)  # «همان روز»
+    editor._open_reminder_page()
+    QApplication.processEvents()
+    chip = editor.lead_picker._chips[1]  # «۱ روز»
+    chip.setFocus(Qt.FocusReason.TabFocusReason)
+    QTest.keyClick(chip, Qt.Key.Key_Return)
+    QApplication.processEvents()
+    assert chip.isChecked()
+    assert editor.lead_picker.value() == 1
+    assert editor._reminder_stack.currentWidget() is editor._reminder_scroll
+
+
+def test_arrow_focus_lights_the_reminder_gate_outline(qtbot):
+    """The wide editor's reminder gate paints its ring as one outline over
+    the glyph and the caption, and the host owns it. Tab's reason reached
+    the host; an arrow move focuses with OtherFocusReason and lit nothing, so
+    ↓ from «حذف پس از گذشت تاریخ» landed on a focused control with no ring."""
+    editor = EventInputWidget(reminder_single_line=True)
+    qtbot.addWidget(editor)
+    editor.show()
+    editor.reminder_checkbox.setChecked(True)
+    QApplication.processEvents()
+    editor.remove_after_finish_checkbox.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    assert editor._reminder_focus_outline.isHidden()
+    QTest.keyClick(editor.remove_after_finish_checkbox, Qt.Key.Key_Down)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is editor.reminder_checkbox
+    assert not editor._reminder_focus_outline.isHidden()
+    QTest.mouseClick(editor.reminder_checkbox, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert editor._reminder_focus_outline.isHidden()
 
 
 def test_closing_the_page_never_leaves_focus_on_a_hidden_control(qtbot):
@@ -2776,7 +2878,10 @@ def test_the_ceiling_notice_clears_when_the_clock_moves(qtbot, monkeypatch,
 
     _refuse_past_the_ceiling(qtbot, editor)
     fields._hour_cell.setFocus()
-    QTest.keyClick(fields._hour_cell, Qt.Key.Key_Up)
+    # The compact sub-page declares the clock as an arrow line, so bare ↑
+    # belongs to the walk there; PageUp/PageDown are its stepping keys.
+    QTest.keyClick(fields._hour_cell,
+                   Qt.Key.Key_Up if wide else Qt.Key.Key_PageUp)
     QApplication.processEvents()
     assert fields.time() == "13:00"
     _assert_notice_gone(editor)

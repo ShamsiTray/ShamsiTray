@@ -6,6 +6,7 @@ from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import (QAction, QColor, QContextMenuEvent, QCursor, QFont, QFontMetrics,
                            QImage, QPainter, QPixmap)
 from PySide6.QtWidgets import QApplication, QMenu, QWidget, QWidgetAction
+from PySide6.QtTest import QTest
 
 from config import APP_CONFIG
 from tests.qt_mousing import press
@@ -150,6 +151,56 @@ def test_context_menu_requires_date_and_text(cell):
                               cell.mapToGlobal(QPoint(5, 5)))
     cell.contextMenuEvent(event)
     assert cell._context_menu_open is False
+
+
+def _day_cell(qtbot):
+    """A shown, focused day cell: the keyboard shortcuts live on it."""
+    from ui.widgets.calendar_day_cell import CalendarDayCell
+
+    cell = CalendarDayCell()
+    qtbot.addWidget(cell)
+    cell.jalali_date = jdatetime.date(1404, 5, 2)
+    cell.setText("۵")
+    cell.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+    cell.show()
+    qtbot.waitExposed(cell)
+    cell.setFocus(Qt.FocusReason.TabFocusReason)
+    return cell
+
+
+def test_ctrl_c_opens_the_day_menu_on_its_copy_rows(qtbot, monkeypatch):
+    """Ctrl+C takes the day's date with the user: one keystroke, the menu
+    already standing on its copy rows."""
+    cell = _day_cell(qtbot)
+    asks = []
+    monkeypatch.setattr(cell, "_show_day_menu",
+                        lambda event, **kwargs: asks.append(kwargs))
+    QTest.keyClick(cell, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+    assert asks == [{"open_submenu": "copy"}]
+
+
+def test_ctrl_d_opens_the_distance_notice(qtbot):
+    """Ctrl+D asks how far off the day is, without the menu's rows."""
+    cell = _day_cell(qtbot)
+    seen = []
+    cell.distance_requested.connect(seen.append)
+    QTest.keyClick(cell, Qt.Key.Key_D, Qt.KeyboardModifier.ControlModifier)
+    assert seen == [cell.jalali_date]
+
+
+def test_plain_letters_are_left_alone(qtbot, monkeypatch):
+    """Only the Ctrl pair is a shortcut: the bare letters stay free, so a
+    future day-navigation key cannot collide with them."""
+    cell = _day_cell(qtbot)
+    asks = []
+    distances = []
+    monkeypatch.setattr(cell, "_show_day_menu",
+                        lambda event, **kwargs: asks.append(kwargs))
+    cell.distance_requested.connect(distances.append)
+    QTest.keyClick(cell, Qt.Key.Key_C)
+    QTest.keyClick(cell, Qt.Key.Key_D)
+    assert asks == []
+    assert distances == []
 
 
 def test_context_menu_add_action_emits_after_menu_closes(qtbot, cell, open_menu):
