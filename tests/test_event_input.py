@@ -1561,10 +1561,13 @@ def test_return_on_the_focused_back_button_discards_the_page(qtbot):
     """Return on the focused «بازگشت» runs that button's own click, so it
     discards the page's picks instead of reaching the editor's confirm."""
     editor = _compact_editor_with_reminder(qtbot)  # «همان روز»
-    editor._open_reminder_page()
+    QTest.mouseClick(editor._reminder_pill, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
-    editor.lead_picker.set_value(7)
+    week = editor.lead_picker._chips[7]
+    QTest.mouseClick(week, Qt.MouseButton.LeftButton,
+                     pos=week.rect().center())
     QApplication.processEvents()
+    assert editor.lead_picker.value() == 7
     cancel = editor.cancel_button
     assert cancel.text() == "بازگشت"
     cancel.setFocus(Qt.FocusReason.TabFocusReason)
@@ -1581,7 +1584,7 @@ def test_held_return_on_a_lead_chip_never_confirms_the_page(qtbot):
     """A held Return on a chip activates it once: the repeat is consumed by
     the button, not passed to the editor as «تأیید»."""
     editor = _compact_editor_with_reminder(qtbot)  # «همان روز»
-    editor._open_reminder_page()
+    QTest.mouseClick(editor._reminder_pill, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
     chip = editor.lead_picker._chips[1]  # «۱ روز»
     chip.setFocus(Qt.FocusReason.TabFocusReason)
@@ -1618,7 +1621,7 @@ def test_arrow_focus_on_a_lead_chip_keeps_the_group_policies(qtbot):
     arrow walk must leave the selected chip the row's Tab stop and restore
     the selection-derived policies after the move."""
     editor = _compact_editor_with_reminder(qtbot)  # «همان روز»
-    editor._open_reminder_page()
+    QTest.mouseClick(editor._reminder_pill, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
     picker = editor.lead_picker
     selected, other = picker._chips[0], picker._chips[1]
