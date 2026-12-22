@@ -89,8 +89,12 @@ class _MenuKeyTracker(QObject):
         self.keyboard_closed = False
 
     def eventFilter(self, watched, event):
-        if (event.type() == QEvent.Type.KeyPress
-                and event.key() in _MENU_CLOSING_KEYS):
+        if event.type() == QEvent.Type.MouseButtonPress:
+            # A later pointer action closes the menu: that close is not a
+            # keyboard close, whatever key was pressed while it was open.
+            self.keyboard_closed = False
+        elif (event.type() == QEvent.Type.KeyPress
+              and event.key() in _MENU_CLOSING_KEYS):
             self.keyboard_closed = True
         return False
 
