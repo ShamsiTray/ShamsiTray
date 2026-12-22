@@ -181,6 +181,12 @@ def test_ctrl_c_opens_the_day_menu_on_its_copy_rows(qtbot, monkeypatch):
     class CapturingExecMenu(_StubExecMenu):
         def exec(self, *args, **kwargs):
             seen.append((self, cell._deferred_submenu))
+            self.popup(QPoint(0, 0))
+            QTest.qWait(0)
+            copy_menu = _copy_title_action(self).menu()
+            opened.append((copy_menu.isVisible(),
+                           copy_menu.geometry().isValid()))
+            self.close()
             # Qt restores focus to the cell with PopupFocusReason when the
             # menu closes; the mixin excludes that reason from the ring.
             cell.clearFocus()
@@ -188,11 +194,13 @@ def test_ctrl_c_opens_the_day_menu_on_its_copy_rows(qtbot, monkeypatch):
             return None
 
     monkeypatch.setattr(_day_cell_module, "CenteredTextMenu", CapturingExecMenu)
+    opened = []
     QTest.keyClick(cell, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
     assert len(seen) == 1
     menu, deferred = seen[0]
     assert deferred is not None and deferred[0] is menu
     assert deferred[1] is _copy_title_action(menu).menu()
+    assert opened == [(True, True)]
     assert cell.hasFocus()
     assert cell._keyboard_focused is True
 
