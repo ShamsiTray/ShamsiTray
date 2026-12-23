@@ -90,9 +90,24 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
         raise FreezeError(f"{path} is not valid JSON: {e}") from e
 
 
+RECURSION_LIMIT = 5000
+# The limit must be raised in the interpreter running PyInstaller: setting it
+# in this process would leave the child at the default.
+_RECURSION_WRAPPER = (
+    "import sys; "
+    f"sys.setrecursionlimit({RECURSION_LIMIT}); "
+    "from PyInstaller.__main__ import run; run()"
+)
+
+
+def _non_pyinstaller_options(config: dict) -> dict:
+    options = config.get("nonPyinstallerOptions")
+    return options if isinstance(options, dict) else {}
+
+
 def _entries(config: dict) -> list:
     """The configuration's options, refusing the kinds a script cannot honour."""
-    non_pyinstaller = config.get("nonPyinstallerOptions") or {}
+    non_pyinstaller = _non_pyinstaller_options(config)
     manual = str(non_pyinstaller.get("manualArguments") or "").strip()
     if manual:
         # Silently dropping extra arguments would freeze a tree that differs
@@ -111,7 +126,10 @@ def build_command(config: dict, *, dist_dir: Path,
     Path-like values are made absolute against the repository root, so the
     produced command does not depend on where it is run from.
     """
-    command = [sys.executable, "-m", "PyInstaller"]
+    if _non_pyinstaller_options(config).get("increaseRecursionLimit"):
+        command = [sys.executable, "-c", _RECURSION_WRAPPER]
+    else:
+        command = [sys.executable, "-m", "PyInstaller"]
     positional = []
     for entry in _entries(config):
         dest = entry.get("optionDest")
@@ -173,11 +191,6 @@ def build(argv: Optional[Sequence[str]] = None,
         work_dir=(ROOT / "build" / "pyi-work").resolve(),
         spec_dir=(ROOT / "build" / "pyi-spec").resolve(),
     )
-
-    # auto-py-to-exe's own non-PyInstaller option: a deep import graph
-    # otherwise aborts the freeze with a recursion error.
-    if (config.get("nonPyInstallerOptions") or {}).get("increaseRecursionLimit"):
-        sys.setrecursionlimit(5000)
 
     if args.check_only:
         print(shlex.join(command))
