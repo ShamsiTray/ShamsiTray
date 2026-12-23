@@ -253,11 +253,32 @@ def test_update_swaps_verifies_and_relaunches(staged):
     backup = staged.backup_path()
     assert (backup / pc.APP_EXE_NAME).read_bytes() == OLD_EXE
     assert not (backup / pc.PORTABLE_DATA_DIR_NAME).exists()
+    retired = json.loads(
+        (backup / pc.RETIRED_BACKUP_MARKER_NAME).read_text(encoding="utf-8"))
+    assert retired == {"protocol": pc.UPDATER_PROTOCOL_VERSION,
+                       "target_version": TARGET}
     assert not staged.stage_path().exists()
     # The new app launched from its own folder.
     (argv, kwargs) = staged.launches[0]
     assert argv == [str(staged.app_dir / pc.APP_EXE_NAME)]
     assert kwargs["cwd"] == str(staged.app_dir)
+
+
+def test_a_failed_retired_marker_write_still_succeeds_and_keeps_backup(
+        staged, monkeypatch):
+    """The update itself is already proven live; a marker write failure only
+    means the next boot treats the backup as unverified and leaves it in
+    place for the user."""
+    def refuse_marker(backup, target_version):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pc, "write_retired_backup_marker", refuse_marker)
+
+    assert staged.run() == um.UPDATED_EXIT
+    assert not staged.boxes
+    assert staged.backup_path().is_dir()
+    assert not (staged.backup_path()
+                / pc.RETIRED_BACKUP_MARKER_NAME).exists()
 
 
 def test_the_staged_tree_carries_the_marker_before_it_is_published(

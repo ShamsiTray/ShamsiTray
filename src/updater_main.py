@@ -983,6 +983,16 @@ def _apply_update(app_dir: Path, record: dict, record_path: Path,
                                  boot_failure)
         return fail(code, reason)
 
+    # The launched copy confirmed readiness, so the retired tree is final.
+    # Mark it as this installation's own before the ownership marker goes away
+    # in finally: a later boot may delete it only with that proof, while a
+    # failure here leaves the backup in place for the user to keep or move.
+    try:
+        pc.write_retired_backup_marker(backup, record["target_version"])
+    except OSError as e:
+        _log(f"could not mark the retired backup {backup} ({e}); it will be "
+             "kept beside the app")
+
     return _finish_success(app_dir, record)
 
 

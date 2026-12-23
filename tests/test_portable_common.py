@@ -1721,6 +1721,19 @@ def test_a_note_naming_neither_end_is_consumed_silently(tmp_path):
     assert not pc.update_handoff_path(app).exists()
 
 
+def test_a_note_with_invalid_utf8_is_removed_instead_of_aborting(tmp_path):
+    """A torn note (invalid bytes) must not abort the boot: it is consumed
+    like any other malformed note, and the next call sees no note."""
+    app = _portable_tree(tmp_path)
+    (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
+    path = pc.update_handoff_path(app)
+    path.write_bytes(b"\xff")
+
+    assert pc.take_update_announcement(app, "1.4.4") is None
+    assert not path.exists()
+    assert pc.take_update_announcement(app, "1.4.4") is None
+
+
 def test_a_torn_note_is_consumed_instead_of_lingering(tmp_path):
     app = _portable_tree(tmp_path)
     (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
@@ -1735,31 +1748,43 @@ def test_a_torn_note_is_consumed_instead_of_lingering(tmp_path):
 
 # --- the superseded backup ------------------------------------------------------
 
-def test_the_retired_tree_is_removed_after_a_good_boot(tmp_path):
+def _retired_backup(app, target="1.4.4", name=None):
+    """A genuine `.old` sibling as the updater leaves it after success: no
+    Data (the store rides the live folder), the old exe, and the retired
+    marker naming the version the swap installed."""
+    backup = app.with_name(name or f"{app.name}{pc.BACKUP_SUFFIX}")
+    backup.mkdir()
+    (backup / pc.APP_EXE_NAME).write_bytes(b"MZ-old")
+    pc.write_retired_backup_marker(backup, target)
+    return backup
+
+
+def test_the_retired_tree_is_removed_after_a_good_boot(tmp_path, monkeypatch):
     """The `.old` backup is the rollback window for exactly one successful
     boot; after it the folder is ~115 MB of dead program files, and the
     updater refuses the next update while one is left. The chain is walked
-    because running a backup by hand produces `.old.old`."""
+    because running a backup by hand produces `.old.old`, and each retired
+    sibling carries its own updater marker."""
     app = _portable_tree(tmp_path)
     (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
-    backup = tmp_path / "ShamsiTray.old"
-    (backup / pc.PORTABLE_DATA_DIR_NAME).mkdir(parents=True)
-    (backup / pc.PORTABLE_DATA_DIR_NAME / "settings.json").write_text("{}", encoding="utf-8")
-    older = tmp_path / "ShamsiTray.old.old"
-    older.mkdir()
+    backup = _retired_backup(app)
+    older = _retired_backup(app, name=f"{app.name}.old.old")
     # The bundle's manifest rides read-only; the walk forces it.
     manifest = older / pc.MANIFEST_NAME
     manifest.write_text("x\n", encoding="utf-8")
     os.chmod(manifest, stat.S_IREAD)
+    monkeypatch.setattr(pc, "read_file_version", lambda path: (1, 4, 3, 0))
 
     assert pc.clean_superseded_backup(app, "1.4.4") is True
     assert not backup.exists()
     assert not older.exists()
 
 
-def test_the_backup_survives_without_the_marker_or_during_a_swap(tmp_path):
+def test_the_backup_survives_without_the_marker_or_during_a_swap(
+        tmp_path, monkeypatch):
     """Two refusals: a dev checkout or installed copy has no marker, and a
     pending record means a swap is in flight right now."""
+    monkeypatch.setattr(pc, "read_file_version", lambda path: (1, 4, 3, 0))
     plain = tmp_path / "Installed"
     backup = tmp_path / "Installed.old"
     plain.mkdir()
@@ -1769,8 +1794,7 @@ def test_the_backup_survives_without_the_marker_or_during_a_swap(tmp_path):
 
     portable = _portable_tree(tmp_path)
     (portable / pc.PORTABLE_DATA_DIR_NAME).mkdir()
-    pending = tmp_path / "ShamsiTray.old"
-    pending.mkdir()
+    pending = _retired_backup(portable, name="ShamsiTray.old")
     (portable / pc.PORTABLE_DATA_DIR_NAME / pc.PENDING_UPDATE_FILE).write_text(
         "{}", encoding="utf-8")
     assert pc.clean_superseded_backup(portable, "1.4.4") is False
@@ -1782,8 +1806,7 @@ def test_a_backup_running_this_version_is_left_alone(tmp_path, monkeypatch):
     not a retired one - deleting it would destroy the user's duplicate."""
     app = _portable_tree(tmp_path)
     (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
-    backup = tmp_path / "ShamsiTray.old"
-    backup.mkdir()
+    backup = _retired_backup(app)
     monkeypatch.setattr(pc, "read_file_version", lambda path: (1, 4, 4, 0))
 
     assert pc.clean_superseded_backup(app, "1.4.4") is False
@@ -1792,6 +1815,120 @@ def test_a_backup_running_this_version_is_left_alone(tmp_path, monkeypatch):
     monkeypatch.setattr(pc, "read_file_version", lambda path: (1, 4, 3, 0))
     assert pc.clean_superseded_backup(app, "1.4.4") is True
     assert not backup.exists()
+
+
+def test_an_unverified_backup_is_left_alone(tmp_path, monkeypatch):
+    """An unrelated ShamsiTray.old folder (no exe, or an old exe with no
+    updater retirement proof) was never produced by this installation's
+    update; startup cleanup must not delete it or its files."""
+    app = _portable_tree(tmp_path)
+    (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
+    stranger = app.with_name(f"{app.name}{pc.BACKUP_SUFFIX}")
+    (stranger / pc.PORTABLE_DATA_DIR_NAME).mkdir(parents=True)
+    (stranger / pc.PORTABLE_DATA_DIR_NAME / "settings.json").write_text(
+        '{"user": true}', encoding="utf-8")
+    monkeypatch.setattr(pc, "read_file_version", lambda path: None)
+
+    assert pc.clean_superseded_backup(app, "1.4.4") is False
+    assert (stranger / pc.PORTABLE_DATA_DIR_NAME / "settings.json").is_file()
+
+    # Even with an old exe (and the exe readable), no provenance means keep.
+    (stranger / pc.APP_EXE_NAME).write_bytes(b"MZ-old")
+    monkeypatch.setattr(pc, "read_file_version", lambda path: (1, 4, 3, 0))
+    assert pc.clean_superseded_backup(app, "1.4.4") is False
+    assert (stranger / pc.PORTABLE_DATA_DIR_NAME / "settings.json").is_file()
+
+
+def test_a_marked_backup_holding_data_is_never_deleted(tmp_path, monkeypatch):
+    """A completed swap moved the store into the live tree; Data still inside
+    the backup is not the updater's to remove, even when the marker is there."""
+    app = _portable_tree(tmp_path)
+    (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
+    backup = _retired_backup(app)
+    backup_data = backup / pc.PORTABLE_DATA_DIR_NAME
+    backup_data.mkdir()
+    (backup_data / "settings.json").write_text('{"keep": 1}', encoding="utf-8")
+    monkeypatch.setattr(pc, "read_file_version", lambda path: (1, 4, 3, 0))
+
+    assert pc.clean_superseded_backup(app, "1.4.4") is False
+    assert (backup_data / "settings.json").is_file()
+
+
+def test_retirement_provenance_must_match_this_version_and_protocol(
+        tmp_path, monkeypatch):
+    """A sibling carrying a stale or foreign retirement marker (or a missing
+    exe) is unverified: only target == running version under this protocol
+    lets cleanup delete it."""
+    app = _portable_tree(tmp_path)
+    (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
+    backup = _retired_backup(app, target="1.4.4")
+    monkeypatch.setattr(
+        pc, "read_file_version",
+        lambda path: (1, 4, 3, 0) if Path(path).is_file() else None)
+
+    assert pc.clean_superseded_backup(app, "1.4.5") is False
+    assert backup.is_dir()
+
+    marker = backup / pc.RETIRED_BACKUP_MARKER_NAME
+    marker.write_text(json.dumps({
+        "protocol": pc.UPDATER_PROTOCOL_VERSION + 1,
+        "target_version": "1.4.4",
+    }), encoding="utf-8")
+    assert pc.clean_superseded_backup(app, "1.4.4") is False
+    assert backup.is_dir()
+
+    pc.write_retired_backup_marker(backup, "1.4.4")
+    (backup / pc.APP_EXE_NAME).unlink()
+    assert pc.clean_superseded_backup(app, "1.4.4") is False
+    assert backup.is_dir()
+
+
+def test_the_live_ownership_marker_is_also_retirement_provenance(
+        tmp_path, monkeypatch):
+    """While the updater still owns the folder after a successful swap, its
+    ownership marker naming this running version is the same proof and the
+    backup can retire before the marker is removed."""
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(pc, "shared_temp_dir", lambda: temp_dir)
+    app = _portable_tree(tmp_path)
+    (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
+    backup = app.with_name(f"{app.name}{pc.BACKUP_SUFFIX}")
+    backup.mkdir()
+    (backup / pc.APP_EXE_NAME).write_bytes(b"MZ-old")
+    pc.write_update_owner(app, pc.updater_copy_path(app), "1.4.4")
+    monkeypatch.setattr(pc, "read_file_version", lambda path: (1, 4, 3, 0))
+
+    assert pc.clean_superseded_backup(app, "1.4.4") is True
+    assert not backup.exists()
+
+
+def test_rmtree_quiet_reports_a_partial_removal(tmp_path, monkeypatch):
+    """A suppressed retry failure leaves the tree behind: the handler keeps
+    removing the rest of the tree, and the result is False so callers do not
+    log a removal that did not happen."""
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    keep = tree / "locked.bin"
+    gone = tree / "free.bin"
+    keep.write_bytes(b"x")
+    gone.write_bytes(b"y")
+    # A read-only file is what routes removal through the retry handler on
+    # Windows; denying the chmod retry leaves that one entry behind.
+    os.chmod(keep, stat.S_IREAD)
+    real_chmod = os.chmod
+
+    def deny_locked(path, *args, **kwargs):
+        if Path(path) == keep:
+            raise PermissionError("locked")
+        return real_chmod(path, *args, **kwargs)
+
+    monkeypatch.setattr(pc.os, "chmod", deny_locked)
+
+    assert pc._rmtree_quiet(tree) is False
+    assert keep.is_file()
+    assert not gone.exists()
+    real_chmod(keep, stat.S_IWRITE)
 
 
 def test_the_boot_exit_codes_stay_outside_the_updaters_contract():
