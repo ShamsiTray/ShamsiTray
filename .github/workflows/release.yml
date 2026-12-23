@@ -139,11 +139,29 @@ jobs:
           if ($installer.Count -ne 1 -or $portable.Count -ne 1) {
             throw "expected one installer and one portable bundle; found $($installer.Count)/$($portable.Count)"
           }
+          # Re-running this job after the release already exists (for example
+          # when only `feed` failed) must reach `feed`, not fail on create.
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            "Release $tag already exists - leaving it in place."
+            exit 0
+          }
           # --verify-tag: the release must describe the tag that triggered it, not
           # a freshly minted one at whatever HEAD the runner checked out.
           gh release create $tag $installer[0].FullName $portable[0].FullName `
             --repo $env:GITHUB_REPOSITORY --title $tag `
             --notes-file "$env:RUNNER_TEMP/body.md" --verify-tag
+          $createCode = $LASTEXITCODE
+          if ($createCode -ne 0) {
+            # A concurrent run may have published it between the check and
+            # the create: that race belongs to the same successful outcome.
+            gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+            if ($LASTEXITCODE -eq 0) {
+              "Release $tag was published concurrently - leaving it in place."
+            } else {
+              throw "publishing the release failed ($createCode)"
+            }
+          }
 
   feed:
     # The static feed the app reads before it ever asks GitHub's API. It is
@@ -166,6 +184,49 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = $env:GITHUB_REF_NAME
+          function Get-FeedVersionParts([string]$value) {
+            $base = $value.Trim().TrimStart('v', 'V', ' ').Split('-')[0].Trim()
+            if (-not $base) { return $null }
+            $parts = @()
+            foreach ($piece in $base.Split('.')) {
+              if ($piece -notmatch '^\d+$') { return $null }
+              $parts += [int]$piece
+            }
+            return ,$parts
+          }
+          function Test-FeedVersionNewer([string]$candidate, [string]$current) {
+            $leftParts = Get-FeedVersionParts $candidate
+            $rightParts = Get-FeedVersionParts $current
+            if ($null -eq $leftParts -or $null -eq $rightParts) { return $false }
+            $left = @($leftParts)
+            $right = @($rightParts)
+            $width = [Math]::Max($left.Count, $right.Count)
+            for ($i = 0; $i -lt $width; $i++) {
+              $l = if ($i -lt $left.Count) { $left[$i] } else { 0 }
+              $r = if ($i -lt $right.Count) { $right[$i] } else { 0 }
+              if ($l -gt $r) { return $true }
+              if ($l -lt $r) { return $false }
+            }
+            return $false
+          }
+          # A maintenance release published from a tag must never replace a
+          # newer feed already on main: clients trust the feed without asking
+          # the releases API and would stop discovering the newer release.
+          $existingTag = ''
+          $feedPath = Join-Path $PWD 'update.json'
+          if (Test-Path $feedPath) {
+            try {
+              $existingFeed = Get-Content -Path $feedPath -Raw -Encoding utf8 |
+                ConvertFrom-Json
+              $existingTag = [string]$existingFeed.tag
+            } catch {
+              $existingTag = ''
+            }
+          }
+          if ($existingTag -and (Test-FeedVersionNewer $existingTag $tag)) {
+            "update.json already names newer $existingTag; leaving it instead of $tag."
+            exit 0
+          }
           $raw = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$tag"
           if ($LASTEXITCODE -ne 0) { throw "reading the release failed ($LASTEXITCODE)" }
           $release = $raw | ConvertFrom-Json
