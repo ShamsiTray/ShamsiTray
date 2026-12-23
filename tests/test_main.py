@@ -3,6 +3,7 @@ tutorial flow — with every external surface stubbed so main() can run to
 completion inside pytest (it normally ends with app.exec()).
 """
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -227,6 +228,25 @@ def test_self_check_fails_when_the_data_dir_cannot_be_created(stubbed, monkeypat
     monkeypatch.setattr(APP_CONFIG, "ensure_user_data_dirs", lambda: False)
 
     assert _run_self_check_cli(stubbed, monkeypatch) == 1
+
+
+def test_self_check_refuses_an_interrupted_update_layout_without_creating_data(
+        stubbed, monkeypatch, tmp_path):
+    """A portable tree whose store still rides the backup sibling must keep
+    Data absent: a probe that ensured it would make the next real boot skip
+    the restore and leave the user's store behind a backup cleanup can retire."""
+    app_dir = _portable_app_dir(tmp_path)
+    _stub_portable_flavor(monkeypatch, app_dir)
+    backup_data = (app_dir.with_name(app_dir.name + ".old")
+                   / portable_common.PORTABLE_DATA_DIR_NAME)
+    backup_data.mkdir(parents=True)
+    (backup_data / "settings.json").write_text('{"k":1}', encoding="utf-8")
+
+    code = _run_self_check_cli(stubbed, monkeypatch)
+
+    assert code == 1
+    assert not (app_dir / portable_common.PORTABLE_DATA_DIR_NAME).exists()
+    assert (backup_data / "settings.json").is_file()
 
 
 def test_self_check_fails_on_an_unreadable_settings_store(stubbed, monkeypatch):
@@ -1072,6 +1092,59 @@ def test_main_removes_the_installer_the_boot_proves_it_ran(
     assert "برنامه با موفقیت به نسخه ۹.۹.۹ بروزرسانی شد." in messages
 
 
+def test_a_failed_installer_cleanup_stays_quiet_until_a_later_boot_proves_it(
+        stubbed, monkeypatch, tmp_path):
+    """A matching pending target whose setup file could not be removed yet has
+    not been confirmed by cleanup; the generic version-change fallback must
+    not announce it now and then let the cleanup boot announce it again."""
+    import core.update_checker as update_checker_module
+
+    temp = tmp_path / "Temp"
+    temp.mkdir()
+    monkeypatch.setattr(update_checker_module.tempfile, "gettempdir",
+                        lambda: str(temp))
+    payload = temp / "ShamsiTraySetup-9.9.9.exe"
+    payload.write_bytes(b"MZ-setup")
+    monkeypatch.setattr(APP_CONFIG, "APP_VERSION", "9.9.9")
+    monkeypatch.setattr(main_module, "QLockFile", lambda path: _AcceptingLock())
+    _store_last_run_version(tmp_path, "1.4.0")
+
+    from utils.json_settings import JsonSettings
+
+    settings = JsonSettings(APP_CONFIG.SETTINGS_FILE_PATH)
+    settings.setValue(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY,
+                      str(payload))
+    settings.setValue(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY, "9.9.9")
+
+    real_unlink = Path.unlink
+
+    def refusing_unlink(self, *args, **kwargs):
+        if Path(self).resolve() == payload.resolve():
+            raise PermissionError("still running")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", refusing_unlink)
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    assert _update_notices(stubbed) == []
+    settings = JsonSettings(APP_CONFIG.SETTINGS_FILE_PATH)
+    assert settings.value(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
+    assert settings.value(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY) == "9.9.9"
+
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    notices = _update_notices(stubbed)
+    assert len(notices) == 1
+    assert notices[0][0][2] == "برنامه با موفقیت به نسخه ۹.۹.۹ بروزرسانی شد."
+    assert not payload.exists()
+    settings = JsonSettings(APP_CONFIG.SETTINGS_FILE_PATH)
+    assert not settings.value(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
+    assert not settings.value(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY)
+
+
 # --- the lock-before-heal order --------------------------------------------------
 
 def test_main_takes_the_single_instance_lock_before_the_heal(
@@ -1531,10 +1604,11 @@ def test_main_hands_off_after_a_real_heal_of_a_swapped_tree(
 # --- the version-change notice --------------------------------------------------
 
 def _store_last_run_version(tmp_path, version):
-    path = tmp_path / "appdata" / "settings.json"
+    from utils.json_settings import JsonSettings
+
+    path = Path(APP_CONFIG.SETTINGS_FILE_PATH)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY: version}),
-                    encoding="utf-8")
+    JsonSettings(path).setValue(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY, version)
 
 
 def _update_notices(stubbed):
