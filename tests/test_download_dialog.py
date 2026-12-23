@@ -184,11 +184,12 @@ def test_dismiss_does_not_ask_for_the_bubble(qtbot):
 
 
 def test_esc_collapses_the_card_instead_of_aborting(qtbot):
-    """Esc on a running card hides it and keeps the transfer alive.
+    """Esc on a running card asks to hide it and keeps the transfer alive.
 
     Esc is the reflexive "get this out of my way" key; making it abort turned
     one keystroke into a lost download. The controller answers the hide ask
-    with the tray-corner bubble, which is the way back."""
+    with the tray-corner bubble, which is the way back - and decides whether
+    the card hides, so a standalone card stays visible with no bubble."""
     dialog = DownloadUpdateDialog("1.4.0")
     qtbot.addWidget(dialog)
     dialog.show()
@@ -202,7 +203,7 @@ def test_esc_collapses_the_card_instead_of_aborting(qtbot):
 
     assert hidden == [1]
     assert canceled == []
-    assert not dialog.isVisible()
+    assert dialog.isVisible()
 
 
 def test_alt_f4_aborts_the_running_download(qtbot):
@@ -229,8 +230,8 @@ def test_alt_f4_aborts_the_running_download(qtbot):
 
 def test_the_collapse_button_is_the_way_out_of_the_way(qtbot):
     """«ادامه در پسزمینه» is the card's own collapse control: accent-filled
-    (the default read) beside the destructive «لغو», and it hides rather than
-    aborts."""
+    (the default read) beside the destructive «لغو», and it asks to hide
+    rather than aborts; the controller owns the actual hide."""
     dialog = DownloadUpdateDialog("1.4.0")
     qtbot.addWidget(dialog)
     dialog.show()
@@ -247,7 +248,7 @@ def test_the_collapse_button_is_the_way_out_of_the_way(qtbot):
 
     assert hidden == [1]
     assert canceled == []
-    assert not dialog.isVisible()
+    assert dialog.isVisible()
 
 
 def test_the_two_buttons_share_one_line_with_the_collapse_at_the_reading_edge(qtbot):

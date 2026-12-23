@@ -894,13 +894,47 @@ def test_a_failure_closes_the_bubble_before_its_retry_notice(tray, monkeypatch):
     assert tray._download_dialog is None
 
 
-def test_a_collapse_with_no_screen_keeps_the_card_up(tray, monkeypatch):
+def test_a_synchronous_failure_retry_keeps_the_new_card(tray, monkeypatch):
+    """download_update can fail before it returns False; the retry the user
+    picks inside the failure notice owns a fresh card, and the outer call's
+    cleanup must not close that card behind the download it started."""
+    fake_screen = _FakeScreen(QRect(0, 0, 1920, 1040))
+    monkeypatch.setattr(tray, "_tray_screen", lambda: fake_screen)
+    calls = []
+
+    def download_update(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            tray.update_checker.download_failed.emit("disk full")
+            return False
+        return True
+
+    monkeypatch.setattr(tray.update_checker, "download_update", download_update)
+    monkeypatch.setattr(controller_module.ConfirmDialog, "choose",
+                        staticmethod(lambda *a, **k: "دوباره تلاش کن"))
+    monkeypatch.setattr(controller_module.ConfirmDialog, "exec_centered",
+                        lambda *a, **k: 0)
+
+    tray._download_update("1.4.1", "http://x/ShamsiTraySetup-1.4.1.exe", "sha")
+
+    assert len(calls) == 2
+    retry_dialog = tray._download_dialog
+    assert retry_dialog is not None and retry_dialog.isVisible()
+    tray._close_download_dialog()
+
+
+@pytest.mark.parametrize("trigger", ["esc", "background"])
+def test_a_collapse_with_no_screen_keeps_the_card_up(tray, monkeypatch, trigger):
     """Never hide the card without the bubble: a download the user cannot see
-    is a download they cannot stop."""
+    is a download they cannot stop. Both real collapse inputs must leave the
+    card visible when the controller cannot place a bubble."""
     dialog, _screen = _start_a_running_download(tray, monkeypatch)
     monkeypatch.setattr(tray, "_tray_screen", lambda: None)
 
-    tray._collapse_download_dialog()
+    if trigger == "esc":
+        QTest.keyClick(dialog, Qt.Key.Key_Escape)
+    else:
+        dialog.hide_button.click()
 
     assert dialog.isVisible()
     assert tray._download_bubble is None
