@@ -1146,9 +1146,11 @@ class SystemTrayIcon(QSystemTrayIcon):
         if not self.update_checker.download_update(asset_url, destination, sha256, version):
             # Defense in depth: the dialog opened here has no download behind it
             # and would freeze on screen if the guard ever races, so it is never
-            # left orphaned.
+            # left orphaned. A synchronous failure may already have replaced it
+            # with a retry's new card, so close only the card this call opened.
             logger.warning("Update download request rejected; a download is already in progress.")
-            self._close_download_dialog()
+            if self._download_dialog is dialog:
+                self._close_download_dialog()
 
     def _on_download_progress(self, received: int, total: int):
         self._download_progress = (received, total)
