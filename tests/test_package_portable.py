@@ -747,15 +747,35 @@ def test_the_installer_asset_name_is_what_the_update_checker_matches():
 def test_the_start_menu_holds_only_the_app_shortcut():
     """The Start Menu carries one app shortcut directly in Programs: no
     ShamsiTray folder to open first, and no uninstaller entry - Apps &
-    Features owns removal."""
+    Features owns removal. An upgrade removes the legacy folder's two old
+    shortcuts before laying out the current install."""
     root = Path(__file__).resolve().parent.parent
     iss_text = (root / "build" / "SetupScript.iss").read_text(encoding="utf-8")
-    assert "{group}" not in iss_text
     assert "DefaultGroupName" not in iss_text
     assert "AllowNoIcons" not in iss_text
     assert 'Name: "{autoprograms}\\{#MyAppName}"' in iss_text
     assert 'Name: "{autodesktop}\\{#MyAppName}"' in iss_text
     assert "{uninstallexe}" not in iss_text
+
+    # The only {group} uses are the two named stale shortcuts and the
+    # empty-folder cleanup inside [InstallDelete]; no other section may
+    # place or remove user-chosen Start Menu content.
+    lines = iss_text.splitlines()
+    section = None
+    group_uses = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped
+        elif "{group}" in line:
+            group_uses.append((section, stripped))
+    assert group_uses == [
+        ("[InstallDelete]",
+         'Type: files; Name: "{group}\\{#MyAppName}.lnk"'),
+        ("[InstallDelete]",
+         'Type: files; Name: "{group}\\Uninstall {#MyAppName}.lnk"'),
+        ("[InstallDelete]", 'Type: dirifempty; Name: "{group}"'),
+    ]
 
 
 # --- the zip through the updater's machinery --------------------------------------
