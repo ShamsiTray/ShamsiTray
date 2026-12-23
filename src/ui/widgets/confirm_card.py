@@ -652,15 +652,16 @@ class ConfirmCard:
     def _make_choice_handler(self, button: QPushButton, kind: str, caption: str):
         """Record the click, then let the host finish.
 
-        The kind is bound per button - deriving it from the clicked text inside
-        the closure would break duplicate labels and re-lookups - and so is the
-        caption, which is the caller's own wording rather than whatever display
-        form the button paints.
+        The answer is read from the action slot bound to THIS button at click
+        time, so a notice re-worded by ``apply_notice`` records its current
+        logical caption and kind, never the constructor's stale pair.
         """
 
         def handler():
-            self.choice = caption
-            self._finish_choice(kind)
+            index = self.buttons.index(button)
+            current_caption, current_kind, _display = self._actions[index]
+            self.choice = current_caption
+            self._finish_choice(current_kind)
         return handler
 
     def paintEvent(self, event):

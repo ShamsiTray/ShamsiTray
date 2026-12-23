@@ -4062,6 +4062,16 @@ def test_a_replaced_notice_re_words_its_caption_the_same_way(qtbot):
     assert dialog.buttons[0].accessibleName() == "صفحه Releases"
 
 
+def test_a_replaced_notice_records_its_current_logical_caption(qtbot):
+    """Clicking a re-worded notice answers with the replacement's logical
+    caption, not the one the button was constructed with."""
+    dialog = ConfirmDialog(None, "قدیمی", "متن", actions=[("باشه", "accent")])
+    qtbot.addWidget(dialog)
+    dialog.apply_notice("جدید", "متن تازه", button_text="صفحه Releases")
+    QTest.mouseClick(dialog.buttons[0], Qt.MouseButton.LeftButton)
+    assert dialog.choice == "صفحه Releases"
+
+
 def test_confirm_dialog_choose_returns_none_when_dismissed(qtbot, monkeypatch):
     """Closing the dialog without a button yields None, not the first action."""
     widget = EventInputWidget()
