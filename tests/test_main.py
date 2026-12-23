@@ -967,20 +967,45 @@ def test_main_announces_the_update_its_handoff_note_proves(
 def test_main_retires_the_backup_after_a_good_boot(stubbed, monkeypatch,
                                                    tmp_path):
     """One good boot is the whole rollback window, so the next start deletes
-    the retired tree - a stray .old otherwise makes the updater refuse the
-    next update."""
+    the retirement-marked tree - a stray .old otherwise makes the updater
+    refuse the next update."""
     app_dir = _portable_app_dir(tmp_path)
     _stub_portable_flavor(monkeypatch, app_dir)
     (app_dir / portable_common.PORTABLE_DATA_DIR_NAME).mkdir()
     backup = app_dir.with_name(app_dir.name + ".old")
-    (backup / portable_common.PORTABLE_DATA_DIR_NAME).mkdir(parents=True)
+    backup.mkdir()
     (backup / portable_common.APP_EXE_NAME).write_bytes(b"MZ-old")
+    portable_common.write_retired_backup_marker(
+        backup, APP_CONFIG.APP_VERSION)
+    monkeypatch.setattr(portable_common, "read_file_version",
+                        lambda path: (1, 3, 0, 0))
 
     with pytest.raises(SystemExit):
         main_module.main()
 
     assert not backup.exists()
     assert app_dir.is_dir()
+
+
+def test_main_keeps_an_unverified_backup_after_a_good_boot(
+        stubbed, monkeypatch, tmp_path):
+    """An unrelated .old sibling (no updater retirement proof, or Data still
+    inside it) is not this installation's retired tree and survives boot."""
+    app_dir = _portable_app_dir(tmp_path)
+    _stub_portable_flavor(monkeypatch, app_dir)
+    (app_dir / portable_common.PORTABLE_DATA_DIR_NAME).mkdir()
+    backup = app_dir.with_name(app_dir.name + ".old")
+    backup_data = backup / portable_common.PORTABLE_DATA_DIR_NAME
+    backup_data.mkdir(parents=True)
+    (backup_data / "settings.json").write_text('{"user": true}', encoding="utf-8")
+    (backup / portable_common.APP_EXE_NAME).write_bytes(b"MZ-old")
+    monkeypatch.setattr(portable_common, "read_file_version",
+                        lambda path: (1, 3, 0, 0))
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    assert (backup_data / "settings.json").is_file()
 
 
 def test_main_keeps_the_backup_while_a_restore_notice_points_at_it(

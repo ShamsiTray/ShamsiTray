@@ -67,6 +67,14 @@ BACKUP_SUFFIX = ".old"
 # anything else there is refused and left untouched.
 STAGING_MARKER_NAME = ".shamsitray-staging"
 
+# Written into the retired previous tree by the updater only after its
+# launched successor confirms readiness. A later boot deletes a `.old` sibling
+# only when this proof (or the live updater ownership marker naming the same
+# running version) is present, so an unrelated folder that happens to sit at
+# the backup name is never removed.
+RETIRED_BACKUP_MARKER_NAME = ".shamsitray-retired"
+RETIRED_BACKUP_FIELDS = ("protocol", "target_version")
+
 
 def update_scratch_dirs(app_dir) -> Tuple[Path, Path]:
     """(staging, backup) siblings of `app_dir` the swap renames through."""
@@ -1570,6 +1578,11 @@ def take_update_announcement(app_dir, running_version: str,
     path = update_handoff_path(app_dir)
     try:
         raw = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        # Invalid UTF-8 is a torn note, not a reason to abort the boot: remove
+        # it so the next launch is not stuck on the same file.
+        _remove_quiet(path)
+        return None
     except OSError:
         return None
     try:
@@ -1610,6 +1623,29 @@ def _remove_quiet(path: Path) -> None:
 
 # --- the superseded backup ----------------------------------------------------
 
+def write_retired_backup_marker(backup_dir, target_version) -> Path:
+    """Write the updater's retirement proof inside the backup tree."""
+    backup_dir = Path(backup_dir)
+    marker_path = backup_dir / RETIRED_BACKUP_MARKER_NAME
+    payload = {
+        "protocol": UPDATER_PROTOCOL_VERSION,
+        "target_version": str(target_version),
+    }
+    body = json.dumps({key: _record_jsonable(payload.get(key))
+                       for key in RETIRED_BACKUP_FIELDS},
+                      ensure_ascii=False, indent=2)
+    tmp = marker_path.with_name(marker_path.name + ".tmp")
+    try:
+        tmp.write_text(body + "\n", encoding="utf-8")
+        os.replace(tmp, marker_path)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+    return marker_path
+
+
 def clean_superseded_backup(app_dir, running_version: str) -> bool:
     """Delete the retired tree(s) a completed update left beside the app.
 
@@ -1621,9 +1657,13 @@ def clean_superseded_backup(app_dir, running_version: str) -> bool:
 
     Deliberately narrow - the marker is re-checked (a dev checkout or an
     installed copy can never delete into), a pending record means a swap is in
-    flight, and a backup whose exe reports THIS version is the live tree's own
-    duplicate and is left alone. The `.old` chain is walked because running a
-    backup by hand produces `.old.old`.
+    flight, a backup whose exe is missing, unreadable, or reports THIS version
+    is left alone, and a backup is deleted only with retirement provenance for
+    THIS running version (the updater's marker inside the backup, or the live
+    ownership marker while the successor confirms readiness). A backup that
+    still holds Data is never touched: a completed swap moved the store into
+    the live tree, so Data there is not ours to delete. The `.old` chain is
+    walked because running a backup by hand produces `.old.old`.
     """
     app_dir = Path(app_dir)
     if not (app_dir / PORTABLE_MARKER_FILE).is_file():
@@ -1631,16 +1671,43 @@ def clean_superseded_backup(app_dir, running_version: str) -> bool:
     if (app_dir / PORTABLE_DATA_DIR_NAME / PENDING_UPDATE_FILE).is_file():
         return False
     running = normalize_version(running_version)
+    if running is None:
+        return False
     removed = False
     for backup in _backup_chain(app_dir):
+        if (backup / PORTABLE_DATA_DIR_NAME).exists():
+            continue
         version = read_file_version(backup / APP_EXE_NAME)
         normalized = (normalize_version(".".join(str(part) for part in version))
                       if version is not None else None)
-        if running is not None and normalized == running:
+        if normalized is None or normalized == running:
+            continue
+        if not _backup_is_retired_for(app_dir, backup, running):
             continue
         if _rmtree_quiet(backup):
             removed = True
     return removed
+
+
+def _backup_is_retired_for(app_dir: Path, backup: Path,
+                           running: Optional[str]) -> bool:
+    """Whether this installation's completed update produced `backup`."""
+    if running is None:
+        return False
+    owner = _read_update_owner(app_dir)
+    if (owner is not None
+            and normalize_version(owner.get("target_version")) == running):
+        return True
+    try:
+        marker = json.loads(
+            (backup / RETIRED_BACKUP_MARKER_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(marker, dict):
+        return False
+    if marker.get("protocol") != UPDATER_PROTOCOL_VERSION:
+        return False
+    return normalize_version(marker.get("target_version")) == running
 
 
 def _backup_chain(app_dir: Path) -> List[Path]:
@@ -1659,17 +1726,18 @@ def _backup_chain(app_dir: Path) -> List[Path]:
 
 def _rmtree_quiet(path: Path) -> bool:
     """Remove a tree, tolerating the bundle's read-only files (the manifest)."""
+    failed = []
 
     def force(func, target, _exc):
         try:
             os.chmod(target, stat.S_IWRITE)
             func(target)
         except OSError:
-            pass
+            failed.append(target)
 
     try:
         shutil.rmtree(path, onexc=force)
-        return True
+        return not failed
     except OSError:
         return False
 
