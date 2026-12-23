@@ -1657,13 +1657,15 @@ def clean_superseded_backup(app_dir, running_version: str) -> bool:
 
     Deliberately narrow - the marker is re-checked (a dev checkout or an
     installed copy can never delete into), a pending record means a swap is in
-    flight, a backup whose exe is missing, unreadable, or reports THIS version
-    is left alone, and a backup is deleted only with retirement provenance for
-    THIS running version (the updater's marker inside the backup, or the live
-    ownership marker while the successor confirms readiness). A backup that
-    still holds Data is never touched: a completed swap moved the store into
-    the live tree, so Data there is not ours to delete. The `.old` chain is
-    walked because running a backup by hand produces `.old.old`.
+    flight, a backup whose exe reports THIS version is left alone, and a backup
+    is deleted only with retirement provenance for THIS running version (the
+    updater's marker inside the backup, or the live ownership marker while the
+    successor confirms readiness). A backup missing its exe is resumed only
+    when it still carries that durable retirement marker, so an interrupted
+    deletion can finish while an unrelated folder stays untouched. A backup
+    that still holds Data is never touched: a completed swap moved the store
+    into the live tree, so Data there is not ours to delete. The `.old` chain
+    is walked because running a backup by hand produces `.old.old`.
     """
     app_dir = Path(app_dir)
     if not (app_dir / PORTABLE_MARKER_FILE).is_file():
@@ -1680,13 +1682,44 @@ def clean_superseded_backup(app_dir, running_version: str) -> bool:
         version = read_file_version(backup / APP_EXE_NAME)
         normalized = (normalize_version(".".join(str(part) for part in version))
                       if version is not None else None)
-        if normalized is None or normalized == running:
+        if normalized == running:
             continue
-        if not _backup_is_retired_for(app_dir, backup, running):
+        marker_valid = _backup_retired_marker_valid(backup, running)
+        if normalized is None:
+            # A partial earlier cleanup may already have removed the old exe:
+            # the durable retirement marker still authorizes the retry.
+            if not marker_valid:
+                continue
+        elif not _backup_is_retired_for(app_dir, backup, running):
             continue
-        if _rmtree_quiet(backup):
+        if not marker_valid:
+            # Live ownership is transient; make the proof durable before
+            # deleting anything so a partial removal can always resume.
+            try:
+                write_retired_backup_marker(backup, running)
+            except OSError:
+                continue
+        if _remove_retired_backup(backup):
             removed = True
     return removed
+
+
+def _backup_retired_marker_valid(backup: Path,
+                                 running: Optional[str]) -> bool:
+    """Whether `backup` carries the updater's durable proof for `running`."""
+    if running is None:
+        return False
+    try:
+        marker = json.loads(
+            (Path(backup) / RETIRED_BACKUP_MARKER_NAME).read_text(
+                encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(marker, dict):
+        return False
+    if marker.get("protocol") != UPDATER_PROTOCOL_VERSION:
+        return False
+    return normalize_version(marker.get("target_version")) == running
 
 
 def _backup_is_retired_for(app_dir: Path, backup: Path,
@@ -1698,16 +1731,7 @@ def _backup_is_retired_for(app_dir: Path, backup: Path,
     if (owner is not None
             and normalize_version(owner.get("target_version")) == running):
         return True
-    try:
-        marker = json.loads(
-            (backup / RETIRED_BACKUP_MARKER_NAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    if not isinstance(marker, dict):
-        return False
-    if marker.get("protocol") != UPDATER_PROTOCOL_VERSION:
-        return False
-    return normalize_version(marker.get("target_version")) == running
+    return _backup_retired_marker_valid(backup, running)
 
 
 def _backup_chain(app_dir: Path) -> List[Path]:
@@ -1722,6 +1746,59 @@ def _backup_chain(app_dir: Path) -> List[Path]:
         chain.append(candidate)
         suffix += BACKUP_SUFFIX
     return chain
+
+
+def _remove_retired_backup(backup: Path) -> bool:
+    """Remove an authorized backup while keeping its proof until the rest of
+    the tree is gone, so a partial removal resumes on the next boot."""
+    backup = Path(backup)
+    if (backup / PORTABLE_DATA_DIR_NAME).exists():
+        return False
+    marker = backup / RETIRED_BACKUP_MARKER_NAME
+    try:
+        marker_bytes = marker.read_bytes()
+        entries = sorted(backup.iterdir(), key=lambda entry: entry.name)
+    except OSError:
+        return False
+    for entry in entries:
+        if entry.name == RETIRED_BACKUP_MARKER_NAME:
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            if not _rmtree_quiet(entry):
+                return False
+        elif not _unlink_quiet(entry):
+            return False
+    try:
+        marker.unlink()
+    except OSError:
+        try:
+            os.chmod(marker, stat.S_IWRITE)
+            marker.unlink()
+        except OSError:
+            return False
+    try:
+        backup.rmdir()
+    except OSError:
+        # Put the proof back so a later boot can retry an empty directory.
+        try:
+            marker.write_bytes(marker_bytes)
+        except OSError:
+            pass
+        return False
+    return True
+
+
+def _unlink_quiet(path: Path) -> bool:
+    try:
+        path.unlink()
+        return True
+    except OSError:
+        try:
+            os.chmod(path, stat.S_IWRITE)
+            path.unlink()
+            return True
+        except OSError:
+            return False
 
 
 def _rmtree_quiet(path: Path) -> bool:

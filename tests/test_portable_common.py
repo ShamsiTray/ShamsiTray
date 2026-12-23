@@ -1856,9 +1856,9 @@ def test_a_marked_backup_holding_data_is_never_deleted(tmp_path, monkeypatch):
 
 def test_retirement_provenance_must_match_this_version_and_protocol(
         tmp_path, monkeypatch):
-    """A sibling carrying a stale or foreign retirement marker (or a missing
-    exe) is unverified: only target == running version under this protocol
-    lets cleanup delete it."""
+    """A sibling carrying a stale or foreign retirement marker is unverified:
+    only target == running version under this protocol lets cleanup delete it.
+    A missing exe is unverified without the surviving marker."""
     app = _portable_tree(tmp_path)
     (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
     backup = _retired_backup(app, target="1.4.4")
@@ -1877,10 +1877,42 @@ def test_retirement_provenance_must_match_this_version_and_protocol(
     assert pc.clean_superseded_backup(app, "1.4.4") is False
     assert backup.is_dir()
 
-    pc.write_retired_backup_marker(backup, "1.4.4")
     (backup / pc.APP_EXE_NAME).unlink()
+    marker.unlink()
     assert pc.clean_superseded_backup(app, "1.4.4") is False
     assert backup.is_dir()
+
+
+def test_a_partial_backup_removal_resumes_after_the_lock_clears(
+        tmp_path, monkeypatch):
+    """A locked file may let one pass delete the old exe while the backup
+    survives. The retirement marker stays behind until the whole tree is gone,
+    so the next boot still has authorization to finish the cleanup."""
+    app = _portable_tree(tmp_path)
+    (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
+    backup = _retired_backup(app)
+    locked = backup / "zz-locked.bin"
+    locked.write_bytes(b"locked")
+    monkeypatch.setattr(pc, "read_file_version", lambda path: (1, 4, 3, 0))
+    real_unlink_quiet = pc._unlink_quiet
+    attempts = {"n": 0}
+
+    def flaky_unlink_quiet(path):
+        if Path(path) == locked and attempts["n"] == 0:
+            attempts["n"] += 1
+            return False
+        return real_unlink_quiet(path)
+
+    monkeypatch.setattr(pc, "_unlink_quiet", flaky_unlink_quiet)
+
+    assert pc.clean_superseded_backup(app, "1.4.4") is False
+    assert backup.is_dir()
+    assert not (backup / pc.APP_EXE_NAME).exists()
+    assert (backup / pc.RETIRED_BACKUP_MARKER_NAME).is_file()
+    assert locked.is_file()
+
+    assert pc.clean_superseded_backup(app, "1.4.4") is True
+    assert not backup.exists()
 
 
 def test_the_live_ownership_marker_is_also_retirement_provenance(
