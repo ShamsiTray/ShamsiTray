@@ -6,6 +6,7 @@ half-renamed build, so the important test is the boring one: every rewrite it
 declares still matches the real tree, exactly as many times as it claims. That
 turns "the app moved on" from a broken rehearsal into a red test.
 """
+import subprocess
 import sys
 from pathlib import Path
 
@@ -140,3 +141,65 @@ def test_a_non_empty_destination_is_refused(tmp_path, capsys):
     assert rc == 2
     assert "not empty" in capsys.readouterr().err
     assert (occupied / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+
+def test_create_repo_requires_explicit_public_confirmation(tmp_path, capsys):
+    """The generated app reads GitHub without credentials, so creating a
+    private repository would make every update check fail."""
+    dest = tmp_path / "derived"
+
+    rc = gen.main(["--slug", SLUG, "--out", str(dest), "--create-repo"])
+
+    assert rc == 2
+    assert "--confirm-public-repo" in capsys.readouterr().err
+    assert not dest.exists()
+
+
+def test_create_remote_creates_a_public_repository(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((list(argv), kwargs))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(gen.subprocess, "run", fake_run)
+    dest = tmp_path / "derived"
+
+    gen.create_remote(dest, SLUG)
+
+    assert calls == [(
+        ["gh", "repo", "create", SLUG, "--public", "--source", str(dest),
+         "--remote", "origin", "--push"],
+        {"check": False, "capture_output": True, "text": True})]
+    assert "--private" not in calls[0][0]
+
+
+def test_a_worktree_copy_refuses_a_destination_inside_the_source(
+        tmp_path, monkeypatch, capsys):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "app.py").write_text("print('source')\n", encoding="utf-8")
+    monkeypatch.setattr(gen, "ROOT", source)
+    nested = source / "derived"
+
+    with pytest.raises(gen.DeriveError, match="inside the source working tree"):
+        gen.export_tree(nested, from_worktree=True)
+    assert not nested.exists()
+
+    rc = gen.main(["--slug", SLUG, "--out", str(nested), "--from-worktree"])
+    assert rc == 1
+    assert "inside the source working tree" in capsys.readouterr().err
+    assert not nested.exists()
+
+
+def test_a_worktree_copy_supports_a_sibling_destination(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "app.py").write_text("print('source')\n", encoding="utf-8")
+    monkeypatch.setattr(gen, "ROOT", source)
+    dest = tmp_path / "derived"
+
+    gen.export_tree(dest, from_worktree=True)
+
+    assert (dest / "app.py").read_text(encoding="utf-8") == "print('source')\n"
+    assert not (dest / "derived").exists()

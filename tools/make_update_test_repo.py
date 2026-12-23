@@ -2,7 +2,7 @@
 updates from itself.
 
     python tools/make_update_test_repo.py --slug me/ShamsiTray-UpdateTest \
-        --out ..\\ShamsiTray-UpdateTest
+        --out ..\\ShamsiTray-UpdateTest [--create-repo --confirm-public-repo]
 
 Why a derived repository at all: the update check is pinned to GitHub over
 TLS (core/update_checker.is_safe_download_url), so a local HTTP mock can never
@@ -164,8 +164,20 @@ _WORKTREE_SKIP_TOP = (
 )
 
 
+def _is_within(path: Path, parent: Path) -> bool:
+    try:
+        path.resolve().relative_to(parent.resolve())
+    except ValueError:
+        return False
+    return True
+
+
 def _copy_worktree(dest: Path) -> None:
     """Copy the working tree, minus build products and caches."""
+    if _is_within(dest, ROOT):
+        raise DeriveError(
+            f"destination {dest} is inside the source working tree {ROOT}; "
+            "choose a folder outside the repository")
     dest.mkdir(parents=True, exist_ok=True)
     for source in ROOT.rglob("*"):
         relative = source.relative_to(ROOT).as_posix()
@@ -219,9 +231,14 @@ def init_repository(dest: Path, app_name: str) -> None:
 
 
 def create_remote(dest: Path, slug: str) -> None:
-    """Create the GitHub repository and push the derived commit."""
+    """Create the PUBLIC GitHub repository and push the derived commit.
+
+    The generated copy reads the releases API and update feed without
+    credentials, so a private repository would leave every update check
+    unable to discover its releases.
+    """
     result = subprocess.run(
-        ["gh", "repo", "create", slug, "--private", "--source", str(dest),
+        ["gh", "repo", "create", slug, "--public", "--source", str(dest),
          "--remote", "origin", "--push"],
         check=False, capture_output=True, text=True)
     if result.returncode != 0:
@@ -284,12 +301,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                              "sees commits, so this is not the shape a release "
                              "is rehearsed from)")
     parser.add_argument("--create-repo", action="store_true",
-                        help="also create the GitHub repository and push")
+                        help="also create the PUBLIC GitHub repository and push")
+    parser.add_argument("--confirm-public-repo", action="store_true",
+                        help="confirm the created repository is public (the "
+                             "test app reads GitHub without credentials)")
     args = parser.parse_args(argv)
 
     slug = args.slug.strip().strip("/")
     if slug.count("/") != 1:
         print(f"--slug must be owner/name, got {args.slug!r}", file=sys.stderr)
+        return 2
+    if args.create_repo and not args.confirm_public_repo:
+        print("--create-repo requires --confirm-public-repo: the generated "
+              "copy reads GitHub without credentials, so the repository must "
+              "be public", file=sys.stderr)
         return 2
     dest = args.out.resolve()
     if dest.exists() and any(dest.iterdir()):
