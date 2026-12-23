@@ -480,6 +480,26 @@ def _same_version(first: str, second: str) -> bool:
             == right + (0,) * (width - len(right)))
 
 
+def _pending_installer(settings) -> Tuple[str, str]:
+    path_value = str(settings.value(
+        APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY, "") or "")
+    target = str(settings.value(
+        APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY, "") or "")
+    return path_value, target
+
+
+def pending_installer_matches(settings, running_version: str) -> bool:
+    """Whether the store still holds an installer whose target this boot runs.
+
+    A failed cleanup keeps the pending pair for a later boot; the generic
+    version-change notice must stay quiet meanwhile, or the update would be
+    announced twice once the cleanup path finally proves it.
+    """
+    path_value, target = _pending_installer(settings)
+    return bool(path_value and target
+                and _same_version(running_version, target))
+
+
 def clear_applied_installer(settings, running_version: str) -> str:
     """Remove the setup file a completed install was run from, and forget it.
 
@@ -500,10 +520,7 @@ def clear_applied_installer(settings, running_version: str) -> str:
     what lets the boot announce the completed update, which is something an
     installed copy never says otherwise.
     """
-    path_value = str(settings.value(
-        APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY, "") or "")
-    target = str(settings.value(
-        APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY, "") or "")
+    path_value, target = _pending_installer(settings)
     if not path_value or not target:
         return ""
     if not _same_version(running_version, target):
@@ -857,10 +874,15 @@ class UpdateCache:
         if not trimmed:
             self.clear_answer()
             return
-        self._write(APP_CONFIG.UPDATE_RELEASE_ETAG_SETTING_KEY, str(etag))
+        # Invalidate the stored validator BEFORE replacing its body: each
+        # write is a separate flush, and an interrupted one must leave either
+        # a matching pair or no usable ETag - never a new ETag over the old
+        # answer, which a 304 could keep re-serving until upstream changed it.
+        self._write(APP_CONFIG.UPDATE_RELEASE_ETAG_SETTING_KEY, "")
         self._write(APP_CONFIG.UPDATE_RELEASE_ANSWER_SETTING_KEY,
                     json.dumps(trimmed, ensure_ascii=False))
         self._write(APP_CONFIG.UPDATE_RELEASE_SOURCE_SETTING_KEY, str(source))
+        self._write(APP_CONFIG.UPDATE_RELEASE_ETAG_SETTING_KEY, str(etag))
 
     def clear_answer(self) -> None:
         # Any of the three keys means there is something to forget: an answer
@@ -1645,6 +1667,25 @@ class UpdateChecker(QObject):
             offset = 0
             return True
 
+        def _response_invalidates_resume() -> bool:
+            """Whether the reply's answer shows it did not continue the part.
+
+            A transport failure with no HTTP response at all has proven
+            nothing about the prefix, so it keeps the bytes already collected;
+            a status that is not the requested 206 continuation does.
+            """
+            if not attempted_resume:
+                return False
+            status = reply.attribute(
+                QNetworkRequest.Attribute.HttpStatusCodeAttribute)
+            if status is None:
+                return False
+            if status == 206:
+                start = _content_range_start(
+                    bytes(reply.rawHeader("Content-Range")))
+                return start != offset
+            return True
+
         def _arbitrate_response():
             """Does this response continue the part, or was the range ignored?
 
@@ -1775,7 +1816,12 @@ class UpdateChecker(QObject):
                         if error == QNetworkReply.NetworkError.OperationCanceledError:
                             raise RuntimeError("canceled")
                         message = self._error_text(reply)
-                        if _restart_from_zero(f"the server refused the resume ({message})"):
+                        # Only a reply that invalidated the resume earns the
+                        # from-zero restart: a transport failure after a valid
+                        # 206 continuation keeps the prefix it already built.
+                        if _response_invalidates_resume() \
+                                and _restart_from_zero(
+                                    f"the server refused the resume ({message})"):
                             return
                         # A dropped link leaves the bytes it delivered: that is
                         # the prefix the user's next retry continues from.

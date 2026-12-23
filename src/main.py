@@ -30,7 +30,8 @@ from utils.logger import install_qt_message_handler, setup_logging
 from utils.settings_migration import migrate_from_registry
 from utils.stylesheet_guard import install_stylesheet_guard
 from core.app_controller import SystemTrayIcon
-from core.update_checker import clear_applied_installer, is_newer_version
+from core.update_checker import (clear_applied_installer, is_newer_version,
+                                 pending_installer_matches)
 from ui.widgets.confirm_dialog import ConfirmDialog
 from ui.windows.tutorial_window import TutorialWindow
 
@@ -77,9 +78,31 @@ def _version_changed(recorded: str, running: str) -> bool:
 SELF_CHECK_FLAG = "--self-check"
 
 
+def _interrupted_portable_update_layout() -> bool:
+    """Whether a portable boot still owes Data a restore from the backup.
+
+    ``--self-check`` is a smoke probe and must never repair or pre-create the
+    data dir: when the live Data folder is absent but the backup sibling holds
+    one, creating Data would make the next real boot skip the restore and
+    leave the user's store stranded inside a backup the cleanup may retire.
+    """
+    app_dir = APP_CONFIG.APP_DIR
+    if not (APP_CONFIG.IS_PORTABLE_BUILD and app_dir):
+        return False
+    if (app_dir / PORTABLE_DATA_DIR_NAME).is_dir():
+        return False
+    backup_data = update_scratch_dirs(app_dir)[1] / PORTABLE_DATA_DIR_NAME
+    return backup_data.is_dir()
+
+
 def _run_self_check() -> int:
     """Verify the shipped payload; returns the process exit code."""
     install_qt_message_handler()
+    if _interrupted_portable_update_layout():
+        record_boot_failure(
+            "Self-check refused: a portable Data restore is pending from the "
+            "backup sibling; the probe must not create Data.")
+        return 1
     # The data dir comes FIRST: the rotating file handler opens lazily on the
     # first record, so a probe that logged before creating Data wrote a
     # FileNotFoundError traceback into every packaged run - and the exit code
@@ -593,8 +616,9 @@ def main():
     last_run_version = str(
         settings.value(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY, "") or "")
     version_moved = _version_changed(last_run_version, APP_CONFIG.APP_VERSION)
-    if not announced_version and not applied_version and last_run_version \
-            and version_moved:
+    pending_install = pending_installer_matches(settings, APP_CONFIG.APP_VERSION)
+    if not announced_version and not applied_version and not pending_install \
+            and last_run_version and version_moved:
         if is_newer_version(APP_CONFIG.APP_VERSION, last_run_version):
             logger.info("boot: the app moved up from %s to %s outside its own "
                         "update flow.", last_run_version, APP_CONFIG.APP_VERSION)

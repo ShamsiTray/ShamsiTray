@@ -1218,6 +1218,60 @@ def test_download_truncated_body_keeps_the_prefix_a_retry_resumes(http_server, c
     assert handler.request_headers[-1].get("Range") == "bytes=20000-"
 
 
+def test_a_transport_failure_after_a_valid_resume_keeps_the_prefix(
+        checker, qtbot, tmp_path):
+    """A dropped link mid-206 must not throw away the collected prefix: the
+    retry continues from where the bytes stopped instead of starting over."""
+    payload = b"z" * 100000
+    prefix = payload[:40000]
+    destination = tmp_path / "ShamsiTraySetup-99.0.0.exe"
+    part = destination.with_name(destination.name + ".part")
+    part.write_bytes(prefix)
+    seen = []
+
+    class TruncatedResume(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(dict(self.headers.items()))
+            self.send_response(206)
+            self.send_header(
+                "Content-Range",
+                f"bytes {len(prefix)}-{len(payload) - 1}/{len(payload)}")
+            self.send_header("Content-Length",
+                             str(len(payload) - len(prefix)))
+            self.end_headers()
+            self.wfile.write(payload[len(prefix):len(prefix) + 2000])
+            self.wfile.flush()
+
+        def log_message(self, *args):
+            pass
+
+        def handle_error(self, request, client_address):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), TruncatedResume)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    failed = []
+    try:
+        checker.download_failed.connect(lambda reason: failed.append(reason))
+        checker.download_update(
+            f"http://127.0.0.1:{server.server_address[1]}/installer.exe",
+            destination, hashlib.sha256(payload).hexdigest())
+        qtbot.waitUntil(lambda: bool(failed), timeout=15000)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert failed and "canceled" not in failed[0]
+    assert len(seen) == 1                      # no from-zero restart
+    assert seen[0].get("Range") == f"bytes={len(prefix)}-"
+    assert not destination.exists()
+    assert part.exists()
+    kept = part.read_bytes()
+    assert kept.startswith(prefix)
+    assert len(kept) > len(prefix)             # the newly received bytes stay too
+
+
 def test_download_resumes_a_part_from_the_byte_it_holds(http_server, checker, qtbot, tmp_path):
     """A .part left behind is continued with ``Range``, not refetched whole."""
     handler, base = http_server
@@ -2324,6 +2378,52 @@ def test_the_stored_answer_keeps_only_what_a_304_must_re_emit(update_cache):
     # No ETag means no conditional request, so an answer is not worth keeping.
     cache.save_answer("", payload)
     assert cache.etag() == "" and cache.answer() is None
+
+
+def test_the_new_answer_lands_before_its_etag(update_cache):
+    """Each setting flushes separately, so the old ETag is invalidated first
+    and the new one is committed last: an interrupted save leaves either a
+    matching pair or no usable validator, never a new ETag over the old body."""
+    old_payload = json.loads(_release_payload("v99.0.0"))
+    new_payload = json.loads(_release_payload("v98.0.0"))
+    UpdateCache(update_cache).save_answer('"old"', old_payload)
+
+    writes = []
+
+    class Recorder:
+        def value(self, key, default=None):
+            return update_cache.value(key, default)
+
+        def setValue(self, key, value):
+            writes.append((key, value))
+            update_cache.setValue(key, value)
+
+    UpdateCache(Recorder()).save_answer('"new"', new_payload)
+
+    etag_key = APP_CONFIG.UPDATE_RELEASE_ETAG_SETTING_KEY
+    assert writes[0] == (etag_key, "")
+    assert writes[-1] == (etag_key, '"new"')
+    assert [key for key, _value in writes] == [
+        etag_key,
+        APP_CONFIG.UPDATE_RELEASE_ANSWER_SETTING_KEY,
+        APP_CONFIG.UPDATE_RELEASE_SOURCE_SETTING_KEY,
+        etag_key,
+    ]
+    stored = UpdateCache(update_cache)
+    assert stored.etag() == '"new"'
+    assert stored.answer()["tag_name"] == "v98.0.0"
+
+    class Interrupted(Recorder):
+        def setValue(self, key, value):
+            if key == etag_key and value == '"newer"':
+                raise RuntimeError("interrupted")
+            super().setValue(key, value)
+
+    newer_payload = json.loads(_release_payload("v97.0.0"))
+    UpdateCache(Interrupted()).save_answer('"newer"', newer_payload)
+    stored = UpdateCache(update_cache)
+    assert stored.etag() == ""
+    assert stored.answer()["tag_name"] == "v97.0.0"
 
 
 def test_an_unreadable_stored_answer_reads_as_absent(update_cache):
