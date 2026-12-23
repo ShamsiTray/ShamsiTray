@@ -139,11 +139,39 @@ jobs:
           if ($installer.Count -ne 1 -or $portable.Count -ne 1) {
             throw "expected one installer and one portable bundle; found $($installer.Count)/$($portable.Count)"
           }
+          $expectedAssets = @($installer[0].Name, $portable[0].Name)
+          function Complete-ReleaseAssets([string]$tag, [string]$context) {
+            $raw = gh release view $tag --repo $env:GITHUB_REPOSITORY --json assets
+            if ($LASTEXITCODE -ne 0) {
+              throw "reading the $context release $tag failed ($LASTEXITCODE)"
+            }
+            $attached = @(($raw | ConvertFrom-Json).assets |
+              ForEach-Object { [string]$_.name })
+            $missing = @($expectedAssets | Where-Object { $attached -notcontains $_ })
+            if ($missing.Count -eq 0) { return }
+            $paths = @($missing | ForEach-Object { Join-Path 'dist' $_ })
+            gh release upload $tag @paths --repo $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE -ne 0) {
+              throw "$context release $tag is missing $($missing -join ', ') and uploading them failed ($LASTEXITCODE)"
+            }
+            $raw = gh release view $tag --repo $env:GITHUB_REPOSITORY --json assets
+            if ($LASTEXITCODE -ne 0) {
+              throw "re-reading the $context release $tag failed ($LASTEXITCODE)"
+            }
+            $attached = @(($raw | ConvertFrom-Json).assets |
+              ForEach-Object { [string]$_.name })
+            $stillMissing = @($expectedAssets |
+              Where-Object { $attached -notcontains $_ })
+            if ($stillMissing.Count -ne 0) {
+              throw "$context release $tag is still missing $($stillMissing -join ', ')"
+            }
+          }
           # Re-running this job after the release already exists (for example
           # when only `feed` failed) must reach `feed`, not fail on create.
           gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
           if ($LASTEXITCODE -eq 0) {
-            "Release $tag already exists - leaving it in place."
+            Complete-ReleaseAssets $tag 'existing'
+            "Release $tag already exists with both assets - leaving it in place."
             exit 0
           }
           # --verify-tag: the release must describe the tag that triggered it, not
@@ -157,7 +185,8 @@ jobs:
             # the create: that race belongs to the same successful outcome.
             gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
             if ($LASTEXITCODE -eq 0) {
-              "Release $tag was published concurrently - leaving it in place."
+              Complete-ReleaseAssets $tag 'concurrently published'
+              "Release $tag was published concurrently with both assets - leaving it in place."
             } else {
               throw "publishing the release failed ($createCode)"
             }
