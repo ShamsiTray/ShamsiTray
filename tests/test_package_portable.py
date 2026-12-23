@@ -373,6 +373,56 @@ def test_a_freeze_that_is_the_packaging_folder_is_left_alone(tmp_path):
     assert (target / "keep.dll").is_file()
 
 
+def test_an_alias_of_the_packaging_folder_is_left_alone(tmp_path):
+    """A junction/symlink spelling of the same folder must not wipe the
+    tree it points at while copying it onto itself."""
+    target = tmp_path / "output" / "ShamsiTray"
+    target.mkdir(parents=True)
+    (target / pc.APP_EXE_NAME).write_bytes(b"app-exe")
+    (target / "keep.dll").write_bytes(b"keep")
+    alias = tmp_path / "alias"
+    try:
+        os.symlink(target, alias, target_is_directory=True)
+    except OSError as exc:                       # pragma: no cover - no privilege
+        pytest.skip(f"cannot create an alias directory: {exc}")
+
+    assert pkg._same_path(alias, target)
+    pkg.refresh_packaging_tree(alias, target)
+    assert (target / pc.APP_EXE_NAME).is_file()
+    assert (target / "keep.dll").is_file()
+
+
+def test_a_freeze_inside_the_packaging_folder_refuses_before_deleting(tmp_path):
+    """--freeze naming a folder under output\\ShamsiTray must never delete
+    that folder before reading the freeze it contains."""
+    target = tmp_path / "output" / "ShamsiTray"
+    source = target / "inner"
+    (source / "PySide6").mkdir(parents=True)
+    (source / pc.APP_EXE_NAME).write_bytes(b"app-exe")
+    (target / "keep.dll").write_bytes(b"keep")
+
+    with pytest.raises(pkg.PackagingError, match="overlap"):
+        pkg.refresh_packaging_tree(source, target)
+
+    assert (source / pc.APP_EXE_NAME).is_file()
+    assert (target / "keep.dll").is_file()
+
+
+def test_a_packaging_folder_inside_the_freeze_refuses_before_deleting(tmp_path):
+    """The reverse nesting is just as destructive: the refresh would copy a
+    folder into itself."""
+    source = make_dist(tmp_path)
+    target = source / "packaging"
+    target.mkdir()
+    (target / "keep.dll").write_bytes(b"keep")
+
+    with pytest.raises(pkg.PackagingError, match="overlap"):
+        pkg.refresh_packaging_tree(source, target)
+
+    assert (source / pc.APP_EXE_NAME).is_file()
+    assert (target / "keep.dll").is_file()
+
+
 # --- the freeze is found, not hand-placed -----------------------------------------
 
 def test_the_freeze_is_found_where_the_gui_wrote_it(tmp_path):
@@ -385,6 +435,20 @@ def test_the_freeze_is_found_where_the_gui_wrote_it(tmp_path):
     (gui_output / pc.APP_EXE_NAME).write_bytes(b"app-exe")
 
     assert pkg.resolve_freeze_tree(source=source) == gui_output
+
+
+def test_the_current_output_freeze_outranks_a_stale_dist_tree(tmp_path):
+    """freeze_app.py writes output/ShamsiTray directly; an old dist copy
+    left behind must not be selected and copied over the fresh freeze."""
+    legacy = tmp_path / "dist" / "ShamsiTray"
+    (legacy / "PySide6").mkdir(parents=True)
+    (legacy / pc.APP_EXE_NAME).write_bytes(b"old-app")
+    current = tmp_path / "output" / "ShamsiTray"
+    (current / "PySide6").mkdir(parents=True)
+    (current / pc.APP_EXE_NAME).write_bytes(b"new-app")
+
+    assert pkg.freeze_candidates(legacy)[:2] == (current, legacy)
+    assert pkg.resolve_freeze_tree(source=legacy) == current
 
 
 def test_a_workpath_is_never_mistaken_for_a_freeze(tmp_path):
