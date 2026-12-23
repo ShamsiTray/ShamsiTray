@@ -52,7 +52,10 @@ def test_the_real_configuration_becomes_one_folder_windowed_freezes(tmp_path):
     """
     command = _command(tmp_path=tmp_path)
 
-    assert command[:3] == [sys.executable, "-m", "PyInstaller"]
+    # The real config enables the recursion limit, which runs inside the
+    # PyInstaller interpreter through a ``-c`` launcher rather than in the
+    # parent process.
+    assert command[:3] == [sys.executable, "-c", fa._RECURSION_WRAPPER]
     assert "--onedir" in command
     assert "--onefile" not in command
     assert "--windowed" in command
@@ -188,3 +191,51 @@ def test_the_configuration_file_is_the_source_of_truth_for_the_freeze_name(tmp_p
              if entry.get("optionDest") == "name"]
 
     assert names == [fa._tree_name(config)]
+
+
+def test_the_recursion_limit_runs_inside_the_pyinstaller_process(
+        tmp_path, monkeypatch):
+    """A deep import graph needs the limit in the interpreter running
+    PyInstaller; raising it in this one does nothing for the child."""
+    config = {
+        "pyinstallerOptions": [
+            {"optionDest": "name", "value": "ShamsiTray"},
+            {"optionDest": "filenames", "value": "run.py"},
+        ],
+        "nonPyinstallerOptions": {"increaseRecursionLimit": True},
+    }
+    monkeypatch.setattr(sys, "setrecursionlimit", lambda _n: pytest.fail(
+        "the parent interpreter must not change its limit"))
+    before = sys.getrecursionlimit()
+
+    command = fa.build_command(config, dist_dir=tmp_path,
+                               work_dir=tmp_path, spec_dir=tmp_path)
+
+    assert command[:3] == [sys.executable, "-c", fa._RECURSION_WRAPPER]
+    assert "sys.setrecursionlimit(5000)" in command[2]
+    assert "from PyInstaller.__main__ import run; run()" in command[2]
+    assert sys.getrecursionlimit() == before
+
+
+def test_disabling_the_recursion_limit_keeps_the_module_launch(tmp_path):
+    config = {
+        "pyinstallerOptions": [
+            {"optionDest": "name", "value": "ShamsiTray"},
+            {"optionDest": "filenames", "value": "run.py"},
+        ],
+        "nonPyinstallerOptions": {"increaseRecursionLimit": False},
+    }
+
+    command = fa.build_command(config, dist_dir=tmp_path,
+                               work_dir=tmp_path, spec_dir=tmp_path)
+
+    assert command[:3] == [sys.executable, "-m", "PyInstaller"]
+
+
+def test_the_real_check_only_run_never_mutates_the_parent_limit(tmp_path):
+    """--check-only goes through main()/build(), the path that used to call
+    sys.setrecursionlimit in this process."""
+    before = sys.getrecursionlimit()
+
+    assert fa.main(["--check-only", "--dist", str(tmp_path)]) == 0
+    assert sys.getrecursionlimit() == before
