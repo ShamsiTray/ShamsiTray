@@ -149,8 +149,10 @@ pytest
 The update check is pinned to GitHub over TLS (`core/update_checker.is_safe_download_url`), so a local mock server can never exercise a download - the only honest rehearsal is a real repository with real release assets. The generator derives one from a commit (`git archive HEAD`):
 
 ```
-python tools/make_update_test_repo.py --slug <owner>/ShamsiTray-UpdateTest --out ..\ShamsiTray-UpdateTest --create-repo
+python tools/make_update_test_repo.py --slug <owner>/ShamsiTray-UpdateTest --out ..\ShamsiTray-UpdateTest --create-repo --confirm-public-repo
 ```
+
+The generated copy reads GitHub without credentials, so a created repository must be public; `--create-repo` refuses unless `--confirm-public-repo` confirms that choice.
 
 It rewrites two kinds of thing and fails loudly when any pattern no longer matches (`--from-worktree` copies the working tree instead of `HEAD`, for iterating on the generator itself):
 - **Where updates come from**: `Config.UPDATE_REPO_SLUG`, the single line every update URL derives from. `update.json` itself needs no rewrite - it carries no URLs, only file names the client resolves through that slug - so the derived repository's own feed is built by its own release workflow
