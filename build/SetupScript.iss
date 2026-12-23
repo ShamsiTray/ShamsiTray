@@ -104,6 +104,14 @@ Source: "..\assets\data\holidays.json"; DestDir: "{localappdata}\ShamsiTray"; \
 
 Source: "..\assets\images\wizard\WizardUninstallImage.png"; DestDir: "{app}\assets\images\wizard"; Flags: ignoreversion
 
+[InstallDelete]
+; Older releases placed the app and uninstaller shortcuts inside the default
+; Programs\ShamsiTray group. Remove only those two named files, then the group
+; folder if that left it empty - never the user's own files.
+Type: files; Name: "{group}\{#MyAppName}.lnk"
+Type: files; Name: "{group}\Uninstall {#MyAppName}.lnk"
+Type: dirifempty; Name: "{group}"
+
 [Icons]
 ; The Start Menu holds one app shortcut directly in Programs: no folder to
 ; open first, and no uninstaller entry - Apps & Features owns removal.
