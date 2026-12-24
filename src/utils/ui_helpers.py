@@ -1048,6 +1048,44 @@ TRAY_GLYPH_TO_ICON_RATIO = 0.868
 TRAY_GLYPH_INSET_PX = 1
 TRAY_GLYPH_MAX_SQUEEZE_PERCENT = 6
 
+# The nominal taskbar grounds the tray glyph is judged against. The strip's
+# real colour is a shell setting, not part of the app palette, and these two
+# stand in for the light and dark strips Windows ships.
+NOMINAL_TASKBAR_LIGHT_GROUND = "#f3f3f3"
+NOMINAL_TASKBAR_DARK_GROUND = "#202020"
+
+# The floor for an ink the app DERIVES (see ``tray_ink``): a 20px glyph is
+# small text, so it takes the normal-text ratio rather than the large-text one.
+TRAY_INK_MIN_CONTRAST = 4.5
+
+
+def tray_ink(choice: str, palette: dict, ground_hex: str,
+             custom: str = "") -> str:
+    """The plain day's ink under the user's gallery pick.
+
+    «خودکار» answers the polarity the taskbar itself has; «تم» wears the
+    applied accent. Those two are DERIVED, so both are floored away from the
+    ground until they read - the dark theme's accent alone is about 2:1 on a
+    dark strip. «سفید», «سیاه» and «دلخواه» are the ink the user named and are
+    honoured exactly, even where they nearly vanish: the gallery's picker says
+    so instead of quietly painting something else.
+    """
+    if choice == "theme":
+        return legible_on(palette.get("ACCENT_COLOR", "#398439"), ground_hex,
+                          TRAY_INK_MIN_CONTRAST)
+    if choice == "white":
+        return "#ffffff"
+    if choice == "black":
+        return "#000000"
+    if choice == "custom":
+        ink = QColor(custom)
+        return ink.name() if custom and ink.isValid() else "#ffb300"
+    light_ground = _luminance(QColor(ground_hex)) > 0.5
+    base = (APP_CONFIG.TRAY_ICON_LIGHT_COLOR if light_ground
+            else APP_CONFIG.TRAY_ICON_DARK_COLOR)
+    return legible_on(base, ground_hex, TRAY_INK_MIN_CONTRAST)
+
+
 
 def create_tray_pixmap(day_str: str, color_hex: str) -> QPixmap:
     """

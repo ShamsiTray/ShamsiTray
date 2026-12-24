@@ -81,6 +81,7 @@ from ui.widgets.gallery_widgets import (CARD_HEIGHT, CARD_RADIUS, CARD_WIDTH,
                                         filtered_catalog, frame_accent_color,
                                         theme_card_pixmap)
 from ui.widgets.theme_shot import CalendarShotRenderer
+from ui.widgets.tray_ink_picker import PICKER_HEIGHT, TrayInkPicker
 from ui.widgets.window_chrome import WindowTitleBar, apply_windows_styles
 from utils.logger import setup_logging
 from utils.ui_helpers import (FocusRingButton, KeyboardFocusRingMixin, accent_button_stylesheet,
@@ -100,7 +101,11 @@ PANEL_HEIGHT = APP_CONFIG.CALENDAR_HEIGHT
 ACTION_BUTTON_HEIGHT = 46
 ACTION_BUTTON_RADIUS = 15
 LEFT_COLUMN_GAP = 10
-LEFT_COLUMN_HEIGHT = (PANEL_HEIGHT + LEFT_COLUMN_GAP + ACTION_BUTTON_HEIGHT)
+# The tray-ink picker sits between the calendar preview and «اعمال»: the ink
+# is the one gallery choice whose result is the tray button itself, so it
+# reads directly under the preview it belongs to.
+LEFT_COLUMN_HEIGHT = (PANEL_HEIGHT + LEFT_COLUMN_GAP + PICKER_HEIGHT
+                      + LEFT_COLUMN_GAP + ACTION_BUTTON_HEIGHT)
 
 # The picker's right-edge rail: the strip the rail itself dresses (see
 # _PickerGrid for why the grid needs a rail of its own) plus an 8px gutter
@@ -144,9 +149,9 @@ DIVIDER_GRID_GAP_PX = 6
 # 18+18, panel 305, the calendar's 16px divider flank, the divider's 1px,
 # the picker's 6px flank and rail 10 + gutter 8 spend 528 - plus the 1px.
 # Tall enough for the left column: 14 top margin + 40 caption bar (the
-# segmented filter's height) + 10 spacing + 451 columns (calendar 395 + 10
-# gap + 46 apply button) + 16 bottom margin.
-WINDOW_WIDTH, WINDOW_HEIGHT = 911, 531
+# segmented filter's height) + 10 spacing + 571 columns (calendar 395 + 10
+# gap + tray-ink picker 110 + 10 gap + 46 apply button) + 16 bottom margin.
+WINDOW_WIDTH, WINDOW_HEIGHT = 911, 651
 
 _ROLE_KEY = Qt.ItemDataRole.UserRole
 _ROLE_PALETTE = Qt.ItemDataRole.UserRole + 1
@@ -674,6 +679,9 @@ class ThemeGalleryWindow(BaseFramelessWindow):
                  events: Callable[[], dict] | dict | None = None,
                  favorites_provider: Optional[Callable[[], Iterable[str]]] = None,
                  on_favorites_changed: Optional[Callable[[list], None]] = None,
+                 tray_ink_provider: Optional[Callable[[], tuple]] = None,
+                 on_tray_ink_changed: Optional[Callable[[str, str], None]] = None,
+                 taskbar_is_light: bool = False,
                  parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.setWindowTitle("گالری تم‌ها")
@@ -688,6 +696,9 @@ class ThemeGalleryWindow(BaseFramelessWindow):
                                            or current_key_provider)
         self._favorites_provider = favorites_provider
         self._on_favorites_changed = on_favorites_changed
+        self._tray_ink_provider = tray_ink_provider
+        self._on_tray_ink_changed = on_tray_ink_changed
+        self._taskbar_is_light = bool(taskbar_is_light)
         # The favorite keys, shared with the card delegate. Read from the
         # provider at construction and on every show; written back through
         # ``on_favorites_changed`` on every toggle.
@@ -708,7 +719,8 @@ class ThemeGalleryWindow(BaseFramelessWindow):
         self.update_styles()
         apply_windows_styles(self)
         self.set_keyboard_entry_seat(self.filter_control)
-        self.chain_tab_order(self.filter_control, self.grid, self.apply_button,
+        self.chain_tab_order(self.filter_control, self.grid,
+                             *self.tray_ink.tab_chain(), self.apply_button,
                              self.title_bar.minimize_button, self.title_bar.exit_button)
 
     # --- UI ------------------------------------------------------------------
@@ -821,6 +833,17 @@ class ThemeGalleryWindow(BaseFramelessWindow):
             left.addWidget(preview_scroll)
         else:
             left.addWidget(self.calendar_panel)
+        # The ink picker reports its pick at once (the tray icon IS its
+        # preview); it sits under the calendar it belongs to and above the
+        # decision, as wide as both.
+        choice, custom = (self._tray_ink_provider()
+                          if self._tray_ink_provider
+                          else (APP_CONFIG.TRAY_INK_DEFAULT,
+                                APP_CONFIG.TRAY_INK_CUSTOM_DEFAULT))
+        self.tray_ink = TrayInkPicker(choice, custom, self._taskbar_is_light)
+        self.tray_ink.setFixedWidth(PANEL_WIDTH)
+        self.tray_ink.ink_changed.connect(self._on_ink_changed)
+        left.addWidget(self.tray_ink)
         left.addWidget(self.apply_button)
         columns.addWidget(self.left_column, 0, Qt.AlignmentFlag.AlignTop)
         main_layout.addLayout(columns, 1)
@@ -900,6 +923,13 @@ class ThemeGalleryWindow(BaseFramelessWindow):
         if self._on_favorites_changed is not None:
             self._on_favorites_changed(self.favorite_keys())
         self.grid.viewport().update()
+
+    def _on_ink_changed(self, choice: str, custom: str):
+        """Report an ink pick: the controller stores it and repaints the tray
+        at once. Unlike the theme pick this is no session - the tray icon IS
+        the preview, so closing the gallery never reverts the ink."""
+        if self._on_tray_ink_changed is not None:
+            self._on_tray_ink_changed(choice, custom)
 
     def _select_key(self, key: str):
         # Held: restoring the selection (filter change, re-show) must not
@@ -1001,6 +1031,11 @@ class ThemeGalleryWindow(BaseFramelessWindow):
         # A pending pick survives hiding (minimize) only under the active
         # filter; one the filter excludes is re-derived onto its first card.
         self._ensure_preview_listed()
+        # The ink may have moved while the window was hidden (nothing else
+        # writes it today, but the tray's own ground can have flipped): re-read
+        # it rather than trusting the picker's last state.
+        if self._tray_ink_provider is not None:
+            self.tray_ink.set_ink(*self._tray_ink_provider())
         # Re-resolve the chrome after the session's original may have moved
         # (a commit since the last show): styling here rather than trusting
         # the constructor's pass keeps the stage honest on reuse.
@@ -1058,6 +1093,7 @@ class ThemeGalleryWindow(BaseFramelessWindow):
             self._divider.setStyleSheet(
                 f"background-color: {chrome['CALENDAR_BORDER_COLOR']}; border: none;")
             self.filter_control.update_styles()
+            self.tray_ink.update_styles(chrome)
             self.grid.setStyleSheet(
                 "QListWidget { background: transparent; border: none; outline: none; }"
                 + scrollbar_stylesheet(chrome, width=RAIL_WIDTH, bottom_margin=4,

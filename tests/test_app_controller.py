@@ -1739,21 +1739,103 @@ def _record_tray_color(monkeypatch):
 def test_tray_glyph_polarity_follows_the_taskbar_not_the_palette(tray, monkeypatch):
     """The strip below the glyph decides its polarity. A light theme with a
     dark taskbar keeps the white glyph - the old palette-descended rule gave
-    it black on the dark strip it cannot read on."""
+    it black on the dark strip it cannot read on. This is «خودکار», the
+    default pick; the gallery can name another ink instead."""
     _pin_tray_day(tray, monkeypatch)
     colors = _record_tray_color(monkeypatch)
 
     monkeypatch.setattr(tray.theme_backend, "taskbar_uses_light", lambda: False)
     tray.update_tray_icon(force=True)
-    assert colors[-1] == APP_CONFIG.TRAY_ICON_DARK_COLOR
+    assert colors[-1].lower() == APP_CONFIG.TRAY_ICON_DARK_COLOR.lower()
 
     APP_CONFIG.set_theme(APP_CONFIG.SYSTEM_LIGHT_THEME)  # palette no longer consulted
     try:
         monkeypatch.setattr(tray.theme_backend, "taskbar_uses_light", lambda: True)
         tray.update_tray_icon(force=True)
-        assert colors[-1] == APP_CONFIG.TRAY_ICON_LIGHT_COLOR
+        assert colors[-1].lower() == APP_CONFIG.TRAY_ICON_LIGHT_COLOR.lower()
     finally:
         APP_CONFIG.set_theme(APP_CONFIG.Theme.DARK)
+
+
+def test_tray_glyph_wears_the_ink_the_gallery_picked(tray, monkeypatch):
+    """A named ink («سفید»/«سیاه»/«دلخواه») is honoured EXACTLY, even where it
+    nearly vanishes - the user named that colour, and the gallery's caution
+    line is where the app says it is faint. The derived picks are floored:
+    «تم» wears the applied accent nudged until it reads on the strip."""
+    from utils.ui_helpers import (NOMINAL_TASKBAR_DARK_GROUND,
+                                  TRAY_INK_MIN_CONTRAST, legible_on)
+
+    _pin_tray_day(tray, monkeypatch)
+    colors = _record_tray_color(monkeypatch)
+    monkeypatch.setattr(tray.theme_backend, "taskbar_uses_light", lambda: False)
+    ink_key = APP_CONFIG.TRAY_INK_SETTING_KEY
+    custom_key = APP_CONFIG.TRAY_INK_CUSTOM_SETTING_KEY
+
+    tray.settings.setValue(ink_key, "black")
+    tray.update_tray_icon(force=True)
+    assert colors[-1].lower() == "#000000", "a named ink is never nudged"
+
+    tray.settings.setValue(custom_key, "#FF00AA")
+    tray.settings.setValue(ink_key, "custom")
+    tray.update_tray_icon(force=True)
+    assert colors[-1].lower() == "#ff00aa"
+
+    tray.settings.setValue(ink_key, "theme")
+    tray.update_tray_icon(force=True)
+    assert colors[-1] == legible_on(APP_CONFIG.current_palette["ACCENT_COLOR"],
+                                    NOMINAL_TASKBAR_DARK_GROUND,
+                                    TRAY_INK_MIN_CONTRAST)
+
+
+def test_semantic_tray_days_keep_their_own_ink(tray, monkeypatch):
+    """An event or holiday day means something in its colour, so the gallery's
+    pick never overrides it: those days keep the palette's ink, floored on the
+    strip."""
+    from utils.ui_helpers import NOMINAL_TASKBAR_DARK_GROUND, legible_on
+
+    _pin_tray_day(tray, monkeypatch, with_holiday=True)
+    colors = _record_tray_color(monkeypatch)
+    monkeypatch.setattr(tray.theme_backend, "taskbar_uses_light", lambda: False)
+    tray.settings.setValue(APP_CONFIG.TRAY_INK_SETTING_KEY, "black")
+
+    tray.update_tray_icon(force=True)
+    assert colors[-1] == legible_on(APP_CONFIG.current_palette["HOLIDAY_COLOR"],
+                                    NOMINAL_TASKBAR_DARK_GROUND)
+
+
+def test_tray_ink_setting_survives_junk(tray):
+    """A hand-edited or corrupt pair reads as the default, never raises: an
+    unknown choice is «خودکار», and an unusable custom hex is the default
+    one."""
+    tray.settings.setValue(APP_CONFIG.TRAY_INK_SETTING_KEY, "purple")
+    tray.settings.setValue(APP_CONFIG.TRAY_INK_CUSTOM_SETTING_KEY, "not-a-colour")
+    assert tray._tray_ink() == ("auto", APP_CONFIG.TRAY_INK_CUSTOM_DEFAULT)
+    tray.settings.setValue(APP_CONFIG.TRAY_INK_CUSTOM_SETTING_KEY, None)
+    assert tray._tray_ink() == ("auto", APP_CONFIG.TRAY_INK_CUSTOM_DEFAULT)
+
+
+def test_gallery_ink_pick_is_stored_and_painted_at_once(tray, monkeypatch):
+    """The tray icon IS the ink's preview, so the pick is no session: it is
+    persisted and repainted the moment it is made, and closing the gallery
+    never reverts it. An unknown choice is refused outright."""
+    painted = []
+    monkeypatch.setattr(tray, "update_tray_icon",
+                        lambda *a, **k: painted.append(k.get("force")))
+    ink_key = APP_CONFIG.TRAY_INK_SETTING_KEY
+    custom_key = APP_CONFIG.TRAY_INK_CUSTOM_SETTING_KEY
+
+    tray._gallery_save_tray_ink("custom", "#ff9800")
+    assert tray._tray_ink() == ("custom", "#ff9800")
+    assert painted == [True], "the tray was repainted at once"
+
+    tray._gallery_save_tray_ink("purple", "#ff9800")
+    assert tray._tray_ink() == ("custom", "#ff9800"), "an unknown choice is refused"
+    assert painted == [True]
+
+    tray._gallery_save_tray_ink("white", "not-a-colour")
+    assert tray._tray_ink() == ("white", APP_CONFIG.TRAY_INK_CUSTOM_DEFAULT)
+    assert tray.settings.value(ink_key) == "white"
+    assert tray.settings.value(custom_key) == APP_CONFIG.TRAY_INK_CUSTOM_DEFAULT
 
 
 @pytest.mark.parametrize("state_kwargs,palette_key", [

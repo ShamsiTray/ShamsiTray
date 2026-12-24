@@ -975,23 +975,25 @@ def test_gallery_caption_bar_has_no_title_and_carries_the_filter(gallery):
 
 
 def test_gallery_filter_is_out_of_the_preview_column(gallery):
-    """The filter narrows the grid, not the preview: only the calendar and
-    «اعمال» stack in the left column, every row as wide as the calendar."""
+    """The filter narrows the grid, not the preview: the calendar, the
+    tray-ink picker and «اعمال» stack in the left column, every row as wide
+    as the calendar."""
     from ui.windows.theme_gallery_window import PANEL_WIDTH
 
     window, _calls = gallery
     rows = [window.left_column.layout().itemAt(i).widget()
             for i in range(window.left_column.layout().count())]
-    assert rows == [window.calendar_panel, window.apply_button]
+    assert rows == [window.calendar_panel, window.tray_ink,
+                    window.apply_button]
     for row in rows:
         assert row.width() == PANEL_WIDTH, "as wide as the calendar"
 
 
 def test_gallery_apply_button_sits_under_the_preview(gallery):
-    """The calendar panel is a pure preview that owns no controls: «اعمال»
-    lives in the left column directly beneath it, as wide as the calendar.
-    The caption bar's ✕ is the way out, so there is no cancel button, and
-    there is no footer strip any more."""
+    """The calendar panel is a pure preview that owns no controls: the
+    tray-ink picker then «اعمال» live in the left column directly beneath
+    it, all as wide as the calendar. The caption bar's ✕ is the way out, so
+    there is no cancel button, and there is no footer strip any more."""
     from ui.windows.theme_gallery_window import (ACTION_BUTTON_HEIGHT,
                                                  LEFT_COLUMN_GAP, PANEL_WIDTH)
 
@@ -1005,12 +1007,18 @@ def test_gallery_apply_button_sits_under_the_preview(gallery):
     assert not hasattr(window, "footer"), "no footer strip"
     assert not hasattr(window, "_footer_divider")
 
+    ink = window.tray_ink
+    assert ink.parent() is window.left_column
+    assert ink.width() == PANEL_WIDTH
+    assert ink.x() == panel.x(), "flush with the calendar's edges"
+    assert ink.y() - (panel.y() + panel.height()) == LEFT_COLUMN_GAP
+
     button = window.apply_button
     assert button.parent() is window.left_column
     assert button.width() == PANEL_WIDTH == panel.width()
     assert button.height() == ACTION_BUTTON_HEIGHT == 46
     assert button.x() == panel.x(), "flush with the calendar's edges"
-    assert button.y() - (panel.y() + panel.height()) == LEFT_COLUMN_GAP
+    assert button.y() - (ink.y() + ink.height()) == LEFT_COLUMN_GAP
 
 
 def test_gallery_panel_shows_the_real_calendar_at_its_own_size(gallery):
@@ -1383,17 +1391,19 @@ def test_apply_button_stays_on_the_session_baseline(gallery):
 
 
 def test_gallery_window_height_fits_the_left_column(gallery):
-    """The window is sized to its parts (40px caption bar, then the 451px
-    column of calendar + apply button): nothing clips, and the picker runs
-    down to the same bottom edge as the left column."""
+    """The window is sized to its parts (40px caption bar, then the 571px
+    column of calendar + tray-ink picker + apply button): nothing clips, and
+    the list runs down to the same bottom edge as the left column."""
+    from ui.widgets.tray_ink_picker import PICKER_HEIGHT
     from ui.windows.theme_gallery_window import (LEFT_COLUMN_HEIGHT,
                                                  WINDOW_HEIGHT)
 
     window, _calls = gallery
-    assert LEFT_COLUMN_HEIGHT == 451
-    assert WINDOW_HEIGHT == 531 and window.height() == 531
+    assert PICKER_HEIGHT == 110
+    assert LEFT_COLUMN_HEIGHT == 571
+    assert WINDOW_HEIGHT == 651 and window.height() == 651
     column = window.left_column.geometry()
-    assert column.height() == 451
+    assert column.height() == 571
     assert column.bottom() <= window.height() - 16, "fits the bottom margin"
     grid_bottom = window.grid.mapTo(window, window.grid.rect().bottomLeft()).y()
     assert abs(grid_bottom - column.bottom()) <= 1, "the picker reaches the bottom"
@@ -2011,6 +2021,41 @@ def test_controller_wires_favorites_into_the_gallery(tray):
     assert window.favorite_keys() == ["nord"]
     window._toggle_favorite("dracula")
     assert tray._favorite_themes() == ["dracula", "nord"]
+    window.close()
+
+
+def test_controller_wires_the_ink_picker_into_the_gallery(tray, monkeypatch):
+    """The gallery shows the stored ink, asks the machine's own strip for its
+    grounds, and stores a pick the moment it is made."""
+    painted = []
+    monkeypatch.setattr(tray, "update_tray_icon",
+                        lambda *a, **k: painted.append(k.get("force")))
+    tray.settings.setValue(APP_CONFIG.TRAY_INK_SETTING_KEY, "custom")
+    tray.settings.setValue(APP_CONFIG.TRAY_INK_CUSTOM_SETTING_KEY, "#ff9800")
+
+    window = tray._build_gallery_window()
+    assert window.tray_ink.ink() == ("custom", "#ff9800")
+    window.tray_ink._pick("white")
+    assert tray._tray_ink() == ("white", "#ff9800")
+    assert painted and painted[-1] is True, "the tray repaint is forced"
+    window.close()
+
+
+def test_the_gallery_ink_picker_follows_the_chrome_theme(tray):
+    """The picker is chrome, not preview: previewing a theme repaints the
+    calendar panel and leaves the picker dressed in the session's baseline
+    palette (the ink it reports is the APPLIED theme's, not the preview's)."""
+    from utils.ui_helpers import muted_ink
+
+    window = tray._build_gallery_window()
+    window.show()
+    QApplication.processEvents()
+    baseline = muted_ink(APP_CONFIG.DARK_PALETTE,
+                         APP_CONFIG.DARK_PALETTE["BACKGROUND_COLOR"])
+    assert baseline in window.tray_ink.label.styleSheet()
+    window._preview("tokyo_night_storm")
+    assert baseline in window.tray_ink.label.styleSheet(), (
+        "a preview never re-dresses the chrome")
     window.close()
 
 

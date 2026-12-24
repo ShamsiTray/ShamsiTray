@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional
 import jdatetime
 from PySide6.QtCore import (QCoreApplication, QEvent, QEventLoop, QRect, QTimer,
                             QUrl, Qt)
-from PySide6.QtGui import QCursor, QDesktopServices, QIcon
+from PySide6.QtGui import QColor, QCursor, QDesktopServices, QIcon
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 from config import APP_CONFIG
@@ -94,8 +94,10 @@ from utils.native_events import TimeChangeEventFilter
 from utils.notification_sound import play_reminder_sound
 from utils.startup_registry import RUN_KEY_PATH, StartupRegistry
 from utils.windows_theme import WindowsThemeBackend
-from utils.ui_helpers import (center_on_screen, create_tray_pixmap,
-                              global_scrollbar_stylesheet, legible_on)
+from utils.ui_helpers import (NOMINAL_TASKBAR_DARK_GROUND,
+                              NOMINAL_TASKBAR_LIGHT_GROUND, center_on_screen,
+                              create_tray_pixmap, global_scrollbar_stylesheet,
+                              legible_on, tray_ink)
 
 if TYPE_CHECKING:
     from ui.windows.tutorial_window import TutorialWindow
@@ -187,13 +189,9 @@ TOOLTIP_SECTION_HEADERS = ("تعطیلی:", "رویداد:", "رویدادها:"
 # bottom-right anchor.
 REMINDER_CARD_EDGE_GAP_PX = 10
 
-# The grounds the tray glyph is actually painted on: the Windows taskbar's own
-# tones (the strip's light and dark modes), NOT the app palette's surface,
-# which follows a different judgement. Pure #FFF/#000 read on both unaided;
-# the palette-borrowed event and holiday inks reach their 3:1 floor through
-# legible_on() against whichever ground the backend names.
-NOMINAL_TASKBAR_LIGHT_GROUND = "#f3f3f3"
-NOMINAL_TASKBAR_DARK_GROUND = "#202020"
+# The grounds the tray glyph is actually painted on live in ui_helpers beside
+# ``tray_ink``: the Windows taskbar's own tones (the strip's light and dark
+# modes), NOT the app palette's surface, which follows a different judgement.
 
 # Autostart is OPT-OUT for the installed flavor and OFF for the portable one:
 # a flavor-scoped verdict that lives in config (AUTOSTART_FIRST_RUN_DEFAULT)
@@ -2470,15 +2468,15 @@ class SystemTrayIcon(QSystemTrayIcon):
 
         # The glyph is judged against the TASKBAR it sits on, not the app
         # palette: the shell mode answers what the strip below renders. The
-        # plain day takes the polarity-matched white/black pair; an event or
-        # holiday borrows the palette's ink and is nudged until it reads on
-        # the nominal ground (a light-theme accent on a light strip would
-        # otherwise be pastel-on-pastel).
+        # plain day wears the ink picked in the gallery (see ``tray_ink``),
+        # while an event or holiday keeps its own meaning and borrows the
+        # palette's ink, nudged until it reads on the nominal ground.
         taskbar_light = self.theme_backend.taskbar_uses_light()
         ground = (NOMINAL_TASKBAR_LIGHT_GROUND if taskbar_light
                   else NOMINAL_TASKBAR_DARK_GROUND)
-        color = (APP_CONFIG.TRAY_ICON_LIGHT_COLOR if taskbar_light
-                 else APP_CONFIG.TRAY_ICON_DARK_COLOR)
+        ink_choice, ink_custom = self._tray_ink()
+        color = tray_ink(ink_choice, APP_CONFIG.current_palette, ground,
+                         ink_custom)
         if is_user_event:
             color = legible_on(APP_CONFIG.current_palette['ACCENT_COLOR'], ground)
         elif is_holiday:
@@ -2897,7 +2895,38 @@ class SystemTrayIcon(QSystemTrayIcon):
             events=lambda: self.user_events,
             favorites_provider=self._favorite_themes,
             on_favorites_changed=self._gallery_save_favorites,
+            tray_ink_provider=self._tray_ink,
+            on_tray_ink_changed=self._gallery_save_tray_ink,
+            taskbar_is_light=self.theme_backend.taskbar_uses_light(),
         )
+
+    def _tray_ink(self) -> tuple:
+        """The stored tray-ink pick, validated: an unknown key (a hand-edited
+        file, a choice a later build drops) reads as «خودکار», and a custom
+        ink that is not a colour falls back to the default one."""
+        choice = self.settings.value(APP_CONFIG.TRAY_INK_SETTING_KEY,
+                                     APP_CONFIG.TRAY_INK_DEFAULT)
+        if choice not in APP_CONFIG.TRAY_INK_CHOICES:
+            choice = APP_CONFIG.TRAY_INK_DEFAULT
+        custom = self.settings.value(APP_CONFIG.TRAY_INK_CUSTOM_SETTING_KEY,
+                                     APP_CONFIG.TRAY_INK_CUSTOM_DEFAULT)
+        if not isinstance(custom, str) or not QColor(custom).isValid():
+            custom = APP_CONFIG.TRAY_INK_CUSTOM_DEFAULT
+        return choice, custom
+
+    def _gallery_save_tray_ink(self, choice: str, custom: str):
+        """Persist the gallery's ink pick and repaint the tray at once.
+
+        Unlike the theme pick this is no session: the tray icon IS the
+        preview, so the pick lands immediately and closing the gallery never
+        reverts it."""
+        if choice not in APP_CONFIG.TRAY_INK_CHOICES:
+            return
+        if not isinstance(custom, str) or not QColor(custom).isValid():
+            custom = APP_CONFIG.TRAY_INK_CUSTOM_DEFAULT
+        self.settings.setValue(APP_CONFIG.TRAY_INK_SETTING_KEY, choice)
+        self.settings.setValue(APP_CONFIG.TRAY_INK_CUSTOM_SETTING_KEY, custom)
+        self.update_tray_icon(force=True)
 
     def _favorite_themes(self) -> list:
         """The stored favorite theme keys, validated: anything that is not a

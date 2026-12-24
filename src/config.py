@@ -171,6 +171,17 @@ class Config:
     # moment a star is toggled (a favorite is a bookmark, not part of the
     # apply/cancel session).
     FAVORITE_THEMES_SETTING_KEY = "Appearance/FavoriteThemes"
+    # The ink of the plain tray day, picked in the gallery: ``auto`` follows
+    # the taskbar's own light/dark verdict (the historical behaviour), ``theme``
+    # wears the applied palette's accent, ``white``/``black`` are named
+    # outright, and ``custom`` rides the hex beside it. Holiday and event days
+    # keep their own semantic inks - the date means something there, so a
+    # colour preference never overrides it.
+    TRAY_INK_SETTING_KEY = "Appearance/TrayInk"
+    TRAY_INK_CUSTOM_SETTING_KEY = "Appearance/TrayInkCustom"
+    TRAY_INK_CHOICES = ("auto", "theme", "white", "black", "custom")
+    TRAY_INK_DEFAULT = "auto"
+    TRAY_INK_CUSTOM_DEFAULT = "#FFB300"
     TUTORIAL_SHOWN_SETTING_KEY = "Tutorial/HasShown"
     # The legacy "UserData/Events" registry key is only read during the one-time
     # migration; it lives in utils.settings_migration now.
