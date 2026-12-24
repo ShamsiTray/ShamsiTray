@@ -2128,25 +2128,29 @@ class SystemTrayIcon(QSystemTrayIcon):
         self.reminder_card.begin_snooze_confirmation(until, now, ids)
         self._evaluate_reminders()
 
-    def _undo_snooze(self, ack_ids: list) -> None:
+    def _undo_snooze(self, ack_ids: list,
+                     until: Optional[datetime.datetime] = None) -> None:
         """The confirmation line's «بازگردانی»: lift the deferral the ask
         named and let the row walk back in now.
 
-        The ask re-checks the store (the ``ask_is_stale`` rule): only ids
-        still snoozed are lifted - an edit or a second snooze round may
-        have consumed the line's facts while it showed - and nothing to
-        lift changes nothing, the card already empty and closed. Lifting
-        writes the resurface time AS now: the evaluate's own prune then
-        releases the ids and hands them to the card as resurfaced rows, so
-        the walk-back is the same user's-own-act presentation a spent
-        snooze gets - no «گذشته» tag. The restored row is silent because
-        the user asked for it; other newly due rows still ping. A deleted
-        event's lift is pure cleanup: the entry
-        leaves the store and no row walks back."""
-        if not ack_ids or self.reminder_card is None:
+        The ask re-checks the store against the exact resurface time the
+        line confirmed (the ``ask_is_stale`` rule): only ids still snoozed
+        to that same ``until`` are lifted - an edit, a newer snooze under
+        the same ids, or its own resurface while the line showed leaves
+        nothing matching, and the stale line closes instead of clearing a
+        newer deferral. Nothing to lift changes nothing, the card already
+        empty and closed. Lifting writes the resurface time AS now: the
+        evaluate's own prune then releases the ids and hands them to the
+        card as resurfaced rows, so the walk-back is the same user's-own-act
+        presentation a spent snooze gets - no «گذشته» tag. The restored row
+        is silent because the user asked for it; other newly due rows still
+        ping. A deleted event's lift is pure cleanup: the entry leaves the
+        store and no row walks back."""
+        if not ack_ids or until is None or self.reminder_card is None:
             return
         stored = self._read_snoozes()
-        liftable = [value for value in ack_ids if value in stored]
+        liftable = [value for value in ack_ids
+                    if value in stored and stored[value] == until]
         if not liftable:
             # Nothing to lift: the line's facts were consumed while it
             # showed, so it closes instead of carrying a dead link.
