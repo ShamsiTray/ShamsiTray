@@ -126,3 +126,15 @@ def test_release_workflow_publishes_only_from_tags_and_feeds_after_publishing():
     assert "inputs.dry_run == false" in text
     assert "needs: publish" in text
 
+
+def test_dependency_audit_is_scheduled_and_not_a_pull_request_gate():
+    text = _workflow("audit.yml")
+    triggers = text.split("\non:", 1)[1].split("\npermissions:", 1)[0]
+    assert "schedule:" in triggers
+    assert "cron:" in triggers
+    assert "workflow_dispatch:" in triggers
+    assert "pull_request" not in triggers
+    assert "push:" not in triggers
+    assert "contents: read" in text
+    assert "python -m pip install pip-audit" in text
+    assert "python -m pip_audit -r requirements.txt -r requirements-dev.txt" in text
