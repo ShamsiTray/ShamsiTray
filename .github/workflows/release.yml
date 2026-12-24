@@ -139,31 +139,77 @@ jobs:
           if ($installer.Count -ne 1 -or $portable.Count -ne 1) {
             throw "expected one installer and one portable bundle; found $($installer.Count)/$($portable.Count)"
           }
-          $expectedAssets = @($installer[0].Name, $portable[0].Name)
+          $expectedAssets = @(
+            foreach ($file in @($installer[0], $portable[0])) {
+              [pscustomobject]@{
+                File   = $file
+                Name   = $file.Name
+                Sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash.ToLowerInvariant()
+                Size   = [int64]$file.Length
+              }
+            }
+          )
+          function Test-ExpectedAsset([object]$asset, [object]$expected) {
+            if ($null -eq $asset) { return $false }
+            if ([string]$asset.name -cne $expected.Name) { return $false }
+            if ([int64]$asset.size -ne $expected.Size) { return $false }
+            $digest = [string]$asset.digest
+            if (-not $digest.StartsWith('sha256:', [System.StringComparison]::OrdinalIgnoreCase)) {
+              return $false
+            }
+            return $digest.Substring(7).ToLowerInvariant() -ceq $expected.Sha256
+          }
+          function Get-AssetProblems([object[]]$assets, [object[]]$expected) {
+            $problems = [System.Collections.Generic.List[object]]::new()
+            foreach ($item in $expected) {
+              $match = @($assets | Where-Object { [string]$_.name -ceq $item.Name } |
+                Select-Object -First 1)
+              if ($match.Count -eq 0) {
+                $problems.Add([pscustomobject]@{ Expected = $item; Reason = 'missing' })
+              } elseif (-not (Test-ExpectedAsset $match[0] $item)) {
+                $problems.Add([pscustomobject]@{ Expected = $item; Reason = 'mismatched' })
+              }
+            }
+            return $problems
+          }
+          function Format-AssetProblems($problems) {
+            return @($problems | ForEach-Object {
+              "$($_.Expected.Name) ($($_.Reason))"
+            }) -join ', '
+          }
           function Complete-ReleaseAssets([string]$tag, [string]$context) {
             $raw = gh release view $tag --repo $env:GITHUB_REPOSITORY --json assets
             if ($LASTEXITCODE -ne 0) {
               throw "reading the $context release $tag failed ($LASTEXITCODE)"
             }
-            $attached = @(($raw | ConvertFrom-Json).assets |
-              ForEach-Object { [string]$_.name })
-            $missing = @($expectedAssets | Where-Object { $attached -notcontains $_ })
-            if ($missing.Count -eq 0) { return }
-            $paths = @($missing | ForEach-Object { Join-Path 'dist' $_ })
-            gh release upload $tag @paths --repo $env:GITHUB_REPOSITORY
-            if ($LASTEXITCODE -ne 0) {
-              throw "$context release $tag is missing $($missing -join ', ') and uploading them failed ($LASTEXITCODE)"
+            $assets = @(($raw | ConvertFrom-Json).assets)
+            $problems = @(Get-AssetProblems $assets $expectedAssets)
+            if ($problems.Count -eq 0) { return }
+            $paths = @($problems | ForEach-Object { $_.Expected.File.FullName })
+            gh release upload $tag @paths --repo $env:GITHUB_REPOSITORY --clobber
+            $uploadCode = $LASTEXITCODE
+            if ($uploadCode -ne 0) {
+              # Another actor may have attached or replaced the assets while
+              # this upload failed: accept only a release whose attachments
+              # now match the locally built files byte for byte.
+              $raw = gh release view $tag --repo $env:GITHUB_REPOSITORY --json assets
+              if ($LASTEXITCODE -eq 0) {
+                $assets = @(($raw | ConvertFrom-Json).assets)
+                if (@(Get-AssetProblems $assets $expectedAssets).Count -eq 0) {
+                  "Release $tag carries verified assets despite upload exit $uploadCode."
+                  return
+                }
+              }
+              throw "$context release $tag has missing or mismatched assets ($(Format-AssetProblems $problems)) and uploading them failed ($uploadCode)"
             }
             $raw = gh release view $tag --repo $env:GITHUB_REPOSITORY --json assets
             if ($LASTEXITCODE -ne 0) {
               throw "re-reading the $context release $tag failed ($LASTEXITCODE)"
             }
-            $attached = @(($raw | ConvertFrom-Json).assets |
-              ForEach-Object { [string]$_.name })
-            $stillMissing = @($expectedAssets |
-              Where-Object { $attached -notcontains $_ })
-            if ($stillMissing.Count -ne 0) {
-              throw "$context release $tag is still missing $($stillMissing -join ', ')"
+            $assets = @(($raw | ConvertFrom-Json).assets)
+            $remaining = @(Get-AssetProblems $assets $expectedAssets)
+            if ($remaining.Count -ne 0) {
+              throw "$context release $tag still has missing or mismatched assets ($(Format-AssetProblems $remaining))"
             }
           }
           # Re-running this job after the release already exists (for example
@@ -171,7 +217,7 @@ jobs:
           gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
           if ($LASTEXITCODE -eq 0) {
             Complete-ReleaseAssets $tag 'existing'
-            "Release $tag already exists with both assets - leaving it in place."
+            "Release $tag already exists with both verified assets - leaving it in place."
             exit 0
           }
           # --verify-tag: the release must describe the tag that triggered it, not
@@ -186,7 +232,7 @@ jobs:
             gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
             if ($LASTEXITCODE -eq 0) {
               Complete-ReleaseAssets $tag 'concurrently published'
-              "Release $tag was published concurrently with both assets - leaving it in place."
+              "Release $tag was published concurrently with both verified assets - leaving it in place."
             } else {
               throw "publishing the release failed ($createCode)"
             }
@@ -196,9 +242,10 @@ jobs:
     # The static feed the app reads before it ever asks GitHub's API. It is
     # built AFTER the release, from what GitHub actually attached - the names,
     # sizes and digests the assets API reports - so the two sources can never
-    # describe different files. A feed that fails to land costs nothing: the
-    # client falls back to the releases API, which is why this job is allowed to
-    # be a separate, later step at all.
+    # describe different files. A valid feed (or its 304) ends discovery
+    # without consulting the API, so a failed push would leave every installed
+    # copy on the old tag: the commit step re-reads and retries against the
+    # latest main, and fails the run loudly if it still cannot land it.
     needs: publish
     runs-on: windows-latest
     steps:
@@ -206,13 +253,15 @@ jobs:
         with:
           ref: main
 
-      - name: Build update.json from the published release
+      - name: Build and commit update.json from the published release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
           $tag = $env:GITHUB_REF_NAME
+          $feedPath = Join-Path $PWD 'update.json'
           function Get-FeedVersionParts([string]$value) {
             $base = $value.Trim().TrimStart('v', 'V', ' ').Split('-')[0].Trim()
             if (-not $base) { return $null }
@@ -238,68 +287,109 @@ jobs:
             }
             return $false
           }
-          # A maintenance release published from a tag must never replace a
-          # newer feed already on main: clients trust the feed without asking
-          # the releases API and would stop discovering the newer release.
-          $existingTag = ''
-          $feedPath = Join-Path $PWD 'update.json'
-          if (Test-Path $feedPath) {
+          function Get-ReleaseFeedJson([string]$tag) {
+            $raw = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$tag"
+            if ($LASTEXITCODE -ne 0) { throw "reading the release failed ($LASTEXITCODE)" }
+            $release = $raw | ConvertFrom-Json
+            $assets = @()
+            foreach ($asset in $release.assets) {
+              $digest = [string]$asset.digest
+              if (-not $digest.StartsWith('sha256:')) {
+                throw "the release's asset $($asset.name) carries no sha256 digest ('$digest')"
+              }
+              $assets += [ordered]@{
+                name   = [string]$asset.name
+                size   = [int64]$asset.size
+                sha256 = $digest.Substring(7)
+              }
+            }
+            if ($assets.Count -lt 1) { throw "the release carries no assets" }
+            $feed = [ordered]@{
+              schema = 1
+              tag    = $tag
+              # The release's own words, so an offer read from the feed and one
+              # read from the API say exactly the same thing.
+              notes  = [string]$release.body
+              assets = $assets
+            }
+            return ($feed | ConvertTo-Json -Depth 5) + "`n"
+          }
+          function Get-ExistingFeedTag([string]$path) {
+            if (-not (Test-Path $path)) { return '' }
             try {
-              $existingFeed = Get-Content -Path $feedPath -Raw -Encoding utf8 |
+              $existingFeed = Get-Content -Path $path -Raw -Encoding utf8 |
                 ConvertFrom-Json
-              $existingTag = [string]$existingFeed.tag
+              return [string]$existingFeed.tag
             } catch {
-              $existingTag = ''
+              return ''
             }
-          }
-          if ($existingTag -and (Test-FeedVersionNewer $existingTag $tag)) {
-            "update.json already names newer $existingTag; leaving it instead of $tag."
-            exit 0
-          }
-          $raw = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$tag"
-          if ($LASTEXITCODE -ne 0) { throw "reading the release failed ($LASTEXITCODE)" }
-          $release = $raw | ConvertFrom-Json
-          $assets = @()
-          foreach ($asset in $release.assets) {
-            $digest = [string]$asset.digest
-            if (-not $digest.StartsWith('sha256:')) {
-              throw "the release's asset $($asset.name) carries no sha256 digest ('$digest')"
-            }
-            $assets += [ordered]@{
-              name   = [string]$asset.name
-              size   = [int64]$asset.size
-              sha256 = $digest.Substring(7)
-            }
-          }
-          if ($assets.Count -lt 1) { throw "the release carries no assets" }
-          $feed = [ordered]@{
-            schema = 1
-            tag    = $tag
-            # The release's own words, so an offer read from the feed and one
-            # read from the API say exactly the same thing.
-            notes  = [string]$release.body
-            assets = $assets
-          }
-          $json = ($feed | ConvertTo-Json -Depth 5) + "`n"
-          [System.IO.File]::WriteAllText((Join-Path $PWD 'update.json'), $json,
-                                         [System.Text.UTF8Encoding]::new($false))
-          "Wrote update.json for $tag ($($assets.Count) asset(s))."
-
-      - name: Commit it to main
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $tag = $env:GITHUB_REF_NAME
-          git add update.json
-          # Read the change from status, not from an exit code: whether a
-          # native command's non-zero exit terminates is a shell preference
-          # this step should not have to depend on.
-          $staged = git status --porcelain update.json
-          if (-not $staged) {
-            "update.json already names $tag - nothing to commit."
-            exit 0
           }
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit -m "chore(release): publish the update feed for $tag"
-          git push origin main
+          $maxAttempts = 5
+          $retryDelaysSeconds = @(2, 4, 8, 16)
+          $json = $null
+          $lastError = ''
+          for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            try {
+              if ($null -eq $json) {
+                $json = Get-ReleaseFeedJson $tag
+                "Built update.json for $tag from the published release."
+              }
+              # Fetch the latest main and reapply on top of it: an intervening
+              # commit (including another release's feed) must not turn the
+              # push into a non-fast-forward that leaves this feed stale.
+              $fetchOutput = (git fetch origin main 2>&1 | Out-String).Trim()
+              if ($LASTEXITCODE -ne 0) {
+                throw "git fetch origin main failed ($LASTEXITCODE): $fetchOutput"
+              }
+              git reset --hard origin/main *> $null
+              if ($LASTEXITCODE -ne 0) {
+                throw "git reset to origin/main failed ($LASTEXITCODE)"
+              }
+              # A maintenance release published from a tag must never replace a
+              # newer feed already on main: clients trust the feed without
+              # asking the releases API and would stop discovering the newer
+              # release.
+              $existingTag = Get-ExistingFeedTag $feedPath
+              if ($existingTag -and (Test-FeedVersionNewer $existingTag $tag)) {
+                "update.json already names newer $existingTag; leaving it instead of $tag."
+                exit 0
+              }
+              [System.IO.File]::WriteAllText($feedPath, $json,
+                                             [System.Text.UTF8Encoding]::new($false))
+              git add update.json
+              if ($LASTEXITCODE -ne 0) {
+                throw "git add update.json failed ($LASTEXITCODE)"
+              }
+              # Read the change from status, not from an exit code: whether a
+              # native command's non-zero exit terminates is a shell preference
+              # this step should not have to depend on.
+              $staged = git status --porcelain update.json
+              if ($LASTEXITCODE -ne 0) {
+                throw "git status failed ($LASTEXITCODE)"
+              }
+              if (-not $staged) {
+                "update.json already names $tag - nothing to commit."
+                exit 0
+              }
+              git commit -m "chore(release): publish the update feed for $tag" *> $null
+              if ($LASTEXITCODE -ne 0) {
+                throw "git commit failed ($LASTEXITCODE)"
+              }
+              $pushOutput = (git push origin main 2>&1 | Out-String).Trim()
+              if ($LASTEXITCODE -eq 0) {
+                "Published update.json for $tag."
+                exit 0
+              }
+              throw "git push origin main failed ($LASTEXITCODE): $pushOutput"
+            } catch {
+              $lastError = $_.Exception.Message
+              if ($attempt -lt $maxAttempts) {
+                $delay = $retryDelaysSeconds[[Math]::Min($attempt - 1, $retryDelaysSeconds.Count - 1)]
+                "Attempt $attempt/$maxAttempts did not publish update.json: $lastError; retrying in ${delay}s."
+                Start-Sleep -Seconds $delay
+              }
+            }
+          }
+          throw "publishing update.json for $tag failed after $maxAttempts attempts: $lastError"
