@@ -2116,14 +2116,14 @@ def test_a_custom_clock_past_the_event_day_changes_nothing(due_tray):
     assert due_tray.reminder_card._rows[0].ids == (row.ids[0],)
 
 
-def test_the_custom_row_turns_the_card_into_the_clock_strip(due_tray):
+def test_the_custom_row_turns_the_card_into_the_clock_strip(due_tray, qtbot):
     """The menu's custom row names no span, so the card itself becomes the
     clock strip: the rows, the header and «باشه» leave, one line carries the
     clock and the day it lands on, and «تعویق» stores exactly what the
     sentence named - its prefilled value is a live answer, one Enter away."""
     row = _boot_due(due_tray)
     card = due_tray.reminder_card
-    due_tray._snooze_reminder(list(row.ids), engine.SNOOZE_CUSTOM_KIND)
+    _snooze_by_custom_menu(row, card, qtbot)
     assert card._custom_active
     assert not card.header_row.isVisible()
     assert not card.rows_scroll.isVisible()
@@ -2142,13 +2142,13 @@ def test_the_custom_row_turns_the_card_into_the_clock_strip(due_tray):
     assert card.confirmation_label.text() == "تا ۱۲:۰۱ به تعویق افتاد"
 
 
-def test_the_strip_refuses_a_clock_past_the_event_day(due_tray):
+def test_the_strip_refuses_a_clock_past_the_event_day(due_tray, qtbot):
     """The same honesty rule the menu uses decides on the strip: on the
     event day a clock that already passed can only land tomorrow, so the
     sentence turns red and «تعویق» greys - nothing is ever stored."""
     row = _boot_due(due_tray)
     card = due_tray.reminder_card
-    due_tray._snooze_reminder(list(row.ids), engine.SNOOZE_CUSTOM_KIND)
+    _snooze_by_custom_menu(row, card, qtbot)
     card.custom_clock._hour_cell.clear()
     QTest.keyClicks(card.custom_clock._hour_cell, "09")
     card.custom_clock._minute_cell.clear()
@@ -2160,12 +2160,12 @@ def test_the_strip_refuses_a_clock_past_the_event_day(due_tray):
     assert due_tray._read_snoozes() == {}
 
 
-def test_a_dismissed_strip_changes_nothing(due_tray):
+def test_a_dismissed_strip_changes_nothing(due_tray, qtbot):
     """«لغو» (or Esc) is no snooze: the row stays up, nothing is stored, and
     the card's own surface comes back."""
     row = _boot_due(due_tray)
     card = due_tray.reminder_card
-    due_tray._snooze_reminder(list(row.ids), engine.SNOOZE_CUSTOM_KIND)
+    _snooze_by_custom_menu(row, card, qtbot)
     QTest.mouseClick(card.snooze_cancel_button, Qt.MouseButton.LeftButton)
     assert not card._custom_active
     assert not card.custom_row.isVisible()
@@ -2174,7 +2174,7 @@ def test_a_dismissed_strip_changes_nothing(due_tray):
     assert card.row_count() == 1
     assert card.confirmation_label.text() == ""
     # Esc is «لغو»'s keyboard twin while the strip is up.
-    due_tray._snooze_reminder(list(row.ids), engine.SNOOZE_CUSTOM_KIND)
+    _snooze_by_custom_menu(card._rows[0], card, qtbot)
     QTest.keyClick(card, Qt.Key.Key_Escape)
     assert not card._custom_active
     assert due_tray._read_snoozes() == {}
@@ -2188,6 +2188,9 @@ def _drain_deletes() -> None:
     real click crashed instead."""
     QApplication.processEvents()
     QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    # A re-layout posted during the first pass lands now, so geometry read
+    # back by a test is the surface the event loop actually settles on.
+    QApplication.processEvents()
 
 
 def _painted_fill(widget) -> QColor:
@@ -2205,7 +2208,7 @@ def _painted_fill(widget) -> QColor:
 
 
 def test_the_strip_takes_the_row_slot_on_a_multi_row_card(make_tray,
-                                                          monkeypatch):
+                                                          monkeypatch, qtbot):
     """F5 (a): the clock strip is one row's ask, not the whole card.
 
     A card still holding other rows keeps its header, its rows and «باشه»:
@@ -2227,8 +2230,7 @@ def test_the_strip_takes_the_row_slot_on_a_multi_row_card(make_tray,
     asked_height = asked.height()
     card_height = card.height()
 
-    icon._snooze_reminder(list(asked.ids), engine.SNOOZE_CUSTOM_KIND)
-    QApplication.processEvents()
+    _snooze_by_custom_menu(asked, card, qtbot)
     assert card._custom_active and card._custom_inline
     # The chrome and the untouched row stay; the strip replaced the ask.
     assert card.header_glyph.isVisibleTo(card)
@@ -2259,7 +2261,7 @@ def test_the_strip_takes_the_row_slot_on_a_multi_row_card(make_tray,
 @pytest.mark.parametrize("shape", ["lone", "inline"])
 @pytest.mark.parametrize("action", ["confirm", "cancel"])
 def test_pointer_strip_actions_leave_no_keyboard_focus_ring(
-        make_tray, monkeypatch, shape, action):
+        make_tray, monkeypatch, qtbot, shape, action):
     """A mouse-driven «تعویق»/«لغو» never hands focus to a ringed control.
 
     Hiding the focused strip button would make Qt advance focus with
@@ -2277,9 +2279,11 @@ def test_pointer_strip_actions_leave_no_keyboard_focus_ring(
     asked = card._rows[0]
     card.activateWindow()
     QApplication.setActiveWindow(card)
-    icon._snooze_reminder(list(asked.ids), engine.SNOOZE_CUSTOM_KIND)
+    QApplication.processEvents()
+    _snooze_by_custom_menu(asked, card, qtbot)
     card.activateWindow()
     QApplication.setActiveWindow(card)
+    QApplication.processEvents()
     button = (card.snooze_confirm_button if action == "confirm"
               else card.snooze_cancel_button)
     QTest.mouseClick(button, Qt.MouseButton.LeftButton)
@@ -2295,7 +2299,8 @@ def test_pointer_strip_actions_leave_no_keyboard_focus_ring(
                    for control in card.findChildren(QWidget))
 
 
-def test_the_strip_wears_the_row_block_it_replaces(make_tray, monkeypatch):
+def test_the_strip_wears_the_row_block_it_replaces(make_tray, monkeypatch,
+                                                    qtbot):
     """The strip keeps the replaced row's block on screen.
 
     Its fill, its hairline and its radius are the row's own, so the ask reads
@@ -2310,7 +2315,7 @@ def test_the_strip_wears_the_row_block_it_replaces(make_tray, monkeypatch):
     card = icon.reminder_card
     QApplication.processEvents()
     asked, survivor = card._rows
-    icon._snooze_reminder(list(asked.ids), engine.SNOOZE_CUSTOM_KIND)
+    _snooze_by_custom_menu(asked, card, qtbot)
     _drain_deletes()
     strip = card.custom_row
     assert strip.inline
@@ -2321,7 +2326,7 @@ def test_the_strip_wears_the_row_block_it_replaces(make_tray, monkeypatch):
     assert "border-radius: 10px" in strip.styleSheet()
 
 
-def test_the_lone_strip_prints_on_the_card_not_in_a_block(due_tray):
+def test_the_lone_strip_prints_on_the_card_not_in_a_block(due_tray, qtbot):
     """A lone row's strip IS the surface, like the line that follows it.
 
     There is no sibling row to keep the block's shape, and the card-level
@@ -2329,7 +2334,7 @@ def test_the_lone_strip_prints_on_the_card_not_in_a_block(due_tray):
     paints nothing of its own."""
     row = _boot_due(due_tray)
     card = due_tray.reminder_card
-    due_tray._snooze_reminder(list(row.ids), engine.SNOOZE_CUSTOM_KIND)
+    _snooze_by_custom_menu(row, card, qtbot)
     QApplication.processEvents()
     assert card._custom_active and not card._custom_inline
     assert not card.custom_row.inline
@@ -2339,7 +2344,7 @@ def test_the_lone_strip_prints_on_the_card_not_in_a_block(due_tray):
 
 
 def test_a_theme_change_with_the_strip_open_restyles_it(make_tray,
-                                                       monkeypatch):
+                                                      monkeypatch, qtbot):
     """The strip is one of the card's entries while it holds a slot, so the
     card's own restyle pass must reach it rather than answering a container
     that has no styling of its own."""
@@ -2351,7 +2356,7 @@ def test_a_theme_change_with_the_strip_open_restyles_it(make_tray,
     card = icon.reminder_card
     QApplication.processEvents()
     asked, _survivor = card._rows
-    icon._snooze_reminder(list(asked.ids), engine.SNOOZE_CUSTOM_KIND)
+    _snooze_by_custom_menu(asked, card, qtbot)
     _drain_deletes()
     card.update_styles()
     light = APP_CONFIG.SYSTEM_LIGHT_THEME
@@ -2365,7 +2370,7 @@ def test_a_theme_change_with_the_strip_open_restyles_it(make_tray,
 
 
 def test_cancelling_an_inline_strip_restores_the_row_in_its_slot(
-        make_tray, monkeypatch):
+        make_tray, monkeypatch, qtbot):
     """«لغو» on the in-place strip puts the row back where it was, not at the
     end of the list.
 
@@ -2383,7 +2388,7 @@ def test_cancelling_an_inline_strip_restores_the_row_in_its_slot(
     asked, survivor = card._rows
     asked_top = asked.mapTo(card, QPoint(0, 0)).y()
     card_height = card.height()
-    icon._snooze_reminder(list(asked.ids), engine.SNOOZE_CUSTOM_KIND)
+    _snooze_by_custom_menu(asked, card, qtbot)
     _drain_deletes()
     assert card._custom_active and card._custom_inline
     QTest.mouseClick(card.snooze_cancel_button, Qt.MouseButton.LeftButton)
@@ -2398,8 +2403,8 @@ def test_cancelling_an_inline_strip_restores_the_row_in_its_slot(
     assert icon._read_snoozes() == {}
 
 
-def test_confirming_a_lone_strip_never_commits_the_full_card_between(due_tray,
-                                                                    monkeypatch):
+def test_confirming_a_lone_strip_never_commits_the_full_card_between(
+        due_tray, monkeypatch, qtbot):
     """The lone strip hands its surface straight to the line it earned.
 
     Restoring the rows first sized the window to the full card and then back
@@ -2407,7 +2412,7 @@ def test_confirming_a_lone_strip_never_commits_the_full_card_between(due_tray,
     hand. The strip's surface is the one size the card commits."""
     row = _boot_due(due_tray)
     card = due_tray.reminder_card
-    due_tray._snooze_reminder(list(row.ids), engine.SNOOZE_CUSTOM_KIND)
+    _snooze_by_custom_menu(row, card, qtbot)
     QApplication.processEvents()
     strip_height = card.height()
     applied = []
@@ -2426,7 +2431,7 @@ def test_confirming_a_lone_strip_never_commits_the_full_card_between(due_tray,
     assert card.height() == strip_height
 
 
-def test_the_strip_and_the_lone_line_cost_the_same_height(due_tray):
+def test_the_strip_and_the_lone_line_cost_the_same_height(due_tray, qtbot):
     """F5 (b): on a card holding one row, picking a clock and then reading
     the line that confirms it are two states of one window.
 
@@ -2435,8 +2440,7 @@ def test_the_strip_and_the_lone_line_cost_the_same_height(due_tray):
     read as two different windows."""
     row = _boot_due(due_tray)
     card = due_tray.reminder_card
-    due_tray._snooze_reminder(
-        list(row.ids), engine.SNOOZE_CUSTOM_KIND)
+    _snooze_by_custom_menu(row, card, qtbot)
     QApplication.processEvents()
     assert card._custom_active and not card._custom_inline
     strip_height = card.height()
@@ -2449,7 +2453,7 @@ def test_the_strip_and_the_lone_line_cost_the_same_height(due_tray):
         - card.layout().contentsMargins().bottom()
 
 
-def test_the_strip_sentence_is_never_clipped(due_tray):
+def test_the_strip_sentence_is_never_clipped(due_tray, qtbot):
     """The refusal is the strip's longest sentence, and the strip's width is
     the row's: the label is given the words it needs rather than a rect that
     slices them (the sentence used to run under the buttons).
@@ -2458,12 +2462,13 @@ def test_the_strip_sentence_is_never_clipped(due_tray):
     one label."""
     row = _boot_due(due_tray)
     card = due_tray.reminder_card
-    due_tray._snooze_reminder(list(row.ids), engine.SNOOZE_CUSTOM_KIND)
+    _snooze_by_custom_menu(row, card, qtbot)
     QApplication.processEvents()
     _assert_strip_sentence_fits(card)
 
 
-def test_the_inline_strip_sentence_is_never_clipped(make_tray, monkeypatch):
+def test_the_inline_strip_sentence_is_never_clipped(make_tray, monkeypatch,
+                                                    qtbot):
     """The same sentence in the narrower shape.
 
     Inside the rows list the strip loses the list's rail column on top of the
@@ -2478,7 +2483,7 @@ def test_the_inline_strip_sentence_is_never_clipped(make_tray, monkeypatch):
     card = icon.reminder_card
     QApplication.processEvents()
     asked, _survivor = card._rows
-    icon._snooze_reminder(list(asked.ids), engine.SNOOZE_CUSTOM_KIND)
+    _snooze_by_custom_menu(asked, card, qtbot)
     _drain_deletes()
     assert card._custom_inline
     _assert_strip_sentence_fits(card)
@@ -2541,7 +2546,8 @@ def test_the_ack_button_leaves_when_every_row_is_a_confirmation_line(
     assert card.ack_all_button.isVisibleTo(card)
 
 
-def test_a_minute_tick_leaves_an_open_strip_alone(make_tray, monkeypatch):
+def test_a_minute_tick_leaves_an_open_strip_alone(make_tray, monkeypatch,
+                                                   qtbot):
     """The clock is open when the minute fires: the card's own round must
     not append the row the strip stands for beside it.
 
@@ -2556,7 +2562,7 @@ def test_a_minute_tick_leaves_an_open_strip_alone(make_tray, monkeypatch):
     card = icon.reminder_card
     QApplication.processEvents()
     asked, survivor = card._rows
-    icon._snooze_reminder(list(asked.ids), engine.SNOOZE_CUSTOM_KIND)
+    _snooze_by_custom_menu(asked, card, qtbot)
     QApplication.processEvents()
     height = card.height()
     strip_height = card.custom_row.height()
@@ -2570,55 +2576,71 @@ def test_a_minute_tick_leaves_an_open_strip_alone(make_tray, monkeypatch):
     assert card.height() == height
 
 
-def test_a_retimed_reminder_retires_its_open_strip(qtbot):
+def test_a_retimed_reminder_retires_its_open_strip(make_tray, monkeypatch,
+                                                    qtbot):
     """The reminder changes under the open clock: the ids the strip carries
     can no longer be snoozed, so the strip leaves and the fresh row takes
     over (the controller's stale re-check would refuse the pick anyway).
 
     A strip whose row left the due set altogether goes with it the same way -
     an ask has nothing to remember once its subject is gone, unlike the
-    snooze line standing for an act already performed."""
-    card = ReminderCard()
-    qtbot.addWidget(card)
-    first = _due(DUE_KEY, FAKE_TODAY, hhmm="09:00",
-                 fire_at=FAKE_NOW - datetime.timedelta(hours=3))
-    survivor = _due(AHEAD_KEY, jdatetime.date(1404, 7, 19), text="Bank",
-                    days_before=1, hhmm="12:00", fire_at=FAKE_NOW)
-    card.reconcile([first, survivor], FAKE_NOW)
-    card.show()
+    snooze line standing for an act already performed. Driven from the real
+    «بعداً» menu, so the strip's focus has to leave with it."""
+    icon = make_tray({DUE_KEY: _due_event(),
+                      AHEAD_KEY: _due_event(reminder=AHEAD_REMINDER,
+                                            text="Bank")})
+    monkeypatch.setattr(icon, "_reminder_now", lambda: FAKE_NOW)
+    icon._on_reminder_startup_check()
+    card = icon.reminder_card
     QApplication.processEvents()
-    asked = card._rows[0]
-    card.begin_custom_snooze(list(asked.ids), FAKE_TODAY, FAKE_NOW, "09:00")
+    card.activateWindow()
+    QApplication.setActiveWindow(card)
     QApplication.processEvents()
-    assert card._custom_inline
-    retimed = _due(DUE_KEY, FAKE_TODAY, hhmm="11:59",
-                   fire_at=FAKE_NOW - datetime.timedelta(minutes=1))
-    card.reconcile([retimed, survivor], FAKE_NOW)
+    asked = next(row for row in card._rows if row.key == DUE_KEY)
+    _snooze_by_custom_menu(asked, card, qtbot)
     QApplication.processEvents()
+    assert card._custom_active and card._custom_inline
+    assert card.custom_clock._hour_cell.hasFocus()
+    icon.event_service.update_key(
+        DUE_KEY, FAKE_TODAY, "Doctor",
+        reminder={"days_before": 0, "time": "11:59"})
+    QApplication.processEvents()
+    _drain_deletes()
+    retimed_id = "1404-07-18|1404-07-18|0|11:59"
     assert not card._custom_active
     assert not card._custom_inline
     assert not card.custom_row.isVisibleTo(card)
     assert card.row_count() == 2
-    assert card.ack_ids() == [survivor.ids[0], retimed.ids[0]]
+    assert set(card.ack_ids()) == {
+        "1404-07-19|1404-07-19|1|12:00", retimed_id}
     # The card is a rows card again, not a strip or a dead surface.
     assert card.rows_scroll.isVisibleTo(card)
     assert card.header_glyph.isVisibleTo(card)
+    assert not card.custom_clock._hour_cell.hasFocus()
     # The strip itself survives for the next ask (the card owns it).
     assert card.custom_row.parent() is card
     # Now the identity leaves the due set while its clock is open.
-    again = card._rows[0]
-    card.begin_custom_snooze(list(again.ids), FAKE_TODAY, FAKE_NOW, "09:00")
+    again = next(row for row in card._rows if row.key == AHEAD_KEY)
+    _snooze_by_custom_menu(again, card, qtbot)
     QApplication.processEvents()
     assert card._custom_active
-    card.reconcile([retimed], FAKE_NOW)
+    assert card.custom_clock._hour_cell.hasFocus()
+    icon.event_service.delete_key(AHEAD_KEY)
     QApplication.processEvents()
+    _drain_deletes()
     assert not card._custom_active
+    assert not card.custom_row.isVisibleTo(card)
     assert card.row_count() == 1
-    assert card.ack_ids() == [retimed.ids[0]]
+    assert card.ack_ids() == [retimed_id]
+    assert not card.custom_clock._hour_cell.hasFocus()
+    fresh = card._rows[0]
+    assert fresh.isVisibleTo(card)
+    assert fresh.mapTo(card, QPoint(0, 0)).y() >= 0
+    assert fresh.mapTo(card, QPoint(0, 0)).y() + fresh.height() <= card.height()
 
 
 def test_a_second_custom_ask_restores_the_first_rows_slot(
-        make_tray, monkeypatch):
+        make_tray, monkeypatch, qtbot):
     """Opening another row's custom clock while a strip already holds a slot
     puts the first row back and moves the one reusable strip into the new
     slot, so the entries never contain the strip twice and cancelling still
@@ -2630,63 +2652,104 @@ def test_a_second_custom_ask_restores_the_first_rows_slot(
     icon._on_reminder_startup_check()
     card = icon.reminder_card
     QApplication.processEvents()
+    card.activateWindow()
+    QApplication.setActiveWindow(card)
+    QApplication.processEvents()
     first, second = card._rows
-    icon._snooze_reminder(list(first.ids), engine.SNOOZE_CUSTOM_KIND)
+    first_top = first.mapTo(card, QPoint(0, 0)).y()
+    second_top = second.mapTo(card, QPoint(0, 0)).y()
+    first_height = first.height()
+    second_height = second.height()
+    card_height = card.height()
+    _snooze_by_custom_menu(first, card, qtbot)
     assert card._custom_active and card._custom_inline
     assert card._entries == [card.custom_row, second]
     assert card._rows == [second]
-    icon._snooze_reminder(list(second.ids), engine.SNOOZE_CUSTOM_KIND)
+    assert card.custom_clock._hour_cell.hasFocus()
+    assert card.custom_row.mapTo(card, QPoint(0, 0)).y() == first_top
+    assert card.custom_row.height() == first_height
+    assert card.height() == card_height
+    _snooze_by_custom_menu(second, card, qtbot)
     QApplication.processEvents()
     assert card._custom_active and card._custom_inline
     assert card._entries == [first, card.custom_row]
     assert card._entries.count(card.custom_row) == 1
     assert card._rows == [first]
     assert card._custom_subject == (second.key, second.occurrence)
+    assert card.custom_clock._hour_cell.hasFocus()
+    assert card.custom_row.mapTo(card, QPoint(0, 0)).y() == second_top
+    assert card.custom_row.height() == second_height
+    assert card.height() == card_height
     QTest.mouseClick(card.snooze_cancel_button, Qt.MouseButton.LeftButton)
-    QApplication.processEvents()
+    _drain_deletes()
     assert not card._custom_active and not card._custom_inline
     assert card._entries == [first, second]
     assert card.row_count() == 2
     assert not card.custom_row.isVisibleTo(card)
     assert first.isVisibleTo(card) and second.isVisibleTo(card)
+    assert first.mapTo(card, QPoint(0, 0)).y() == first_top
+    assert second.mapTo(card, QPoint(0, 0)).y() == second_top
+    assert first.height() == first_height and second.height() == second_height
+    assert card.height() == card_height
+    assert not card.custom_clock._hour_cell.hasFocus()
+    assert not card.custom_clock._minute_cell.hasFocus()
 
 
 @pytest.mark.parametrize("change", ["removed", "retimed"])
-def test_a_changed_subject_retires_a_lone_custom_strip(qtbot, change):
+def test_a_changed_subject_retires_a_lone_custom_strip(
+        make_tray, monkeypatch, qtbot, change):
     """A lone strip owns the whole surface but leaves its row in entries;
     reconcile still retires the ask when that subject leaves the due set or
-    is retimed, so fresh due rows are not hidden behind an obsolete strip."""
-    card = ReminderCard()
-    qtbot.addWidget(card)
-    first = _due(DUE_KEY, FAKE_TODAY, hhmm="09:00",
-                 fire_at=FAKE_NOW - datetime.timedelta(hours=3))
-    card.reconcile([first], FAKE_NOW)
-    card.show()
+    is retimed, so fresh due rows are not hidden behind an obsolete strip.
+
+    Opened from the real «بعداً» menu, so the deferred choice lands the
+    keyboard on the clock; retiring it clears that focus before the strip
+    hides and leaves the fresh rows card laid out in the surface."""
+    icon = make_tray({DUE_KEY: _due_event()})
+    monkeypatch.setattr(icon, "_reminder_now", lambda: FAKE_NOW)
+    icon._on_reminder_startup_check()
+    card = icon.reminder_card
     QApplication.processEvents()
-    card.begin_custom_snooze(list(first.ids), FAKE_TODAY, FAKE_NOW, "09:00")
+    card.activateWindow()
+    QApplication.setActiveWindow(card)
+    QApplication.processEvents()
+    row = card._rows[0]
+    _snooze_by_custom_menu(row, card, qtbot)
     QApplication.processEvents()
     assert card._custom_active and not card._custom_inline
+    assert card.custom_clock._hour_cell.hasFocus()
     assert card.custom_row.isVisibleTo(card)
     assert not card.rows_scroll.isVisibleTo(card)
     if change == "removed":
-        replacement = _due(AHEAD_KEY, jdatetime.date(1404, 7, 19),
-                           text="Bank", days_before=1, hhmm="12:00",
-                           fire_at=FAKE_NOW)
+        icon.event_service.add(jdatetime.date(1404, 7, 19), "Bank",
+                               RECURRENCE_NONE, False,
+                               reminder=dict(AHEAD_REMINDER))
+        icon.event_service.delete_key(DUE_KEY)
+        expected_ids = ("1404-07-19|1404-07-19|1|12:00",)
     else:
-        replacement = _due(DUE_KEY, FAKE_TODAY, hhmm="11:59",
-                           fire_at=FAKE_NOW - datetime.timedelta(minutes=1))
-    card.reconcile([replacement], FAKE_NOW)
+        icon.event_service.update_key(
+            DUE_KEY, FAKE_TODAY, "Doctor",
+            reminder={"days_before": 0, "time": "11:59"})
+        expected_ids = ("1404-07-18|1404-07-18|0|11:59",)
     QApplication.processEvents()
+    _drain_deletes()
     assert not card._custom_active and not card._custom_inline
     assert not card.custom_row.isVisibleTo(card)
     assert card.row_count() == 1
-    assert card.ack_ids() == [replacement.ids[0]]
+    assert card.ack_ids() == list(expected_ids)
     assert card.rows_scroll.isVisibleTo(card)
     assert card.header_glyph.isVisibleTo(card)
+    assert not card.custom_clock._hour_cell.hasFocus()
+    fresh = card._rows[0]
+    assert fresh.isVisibleTo(card)
+    fresh_top = fresh.mapTo(card, QPoint(0, 0)).y()
+    assert fresh_top >= 0
+    assert fresh_top + fresh.height() <= card.height()
 
 
 def test_confirming_an_expired_strip_refreshes_before_emitting(due_tray,
-                                                               monkeypatch):
+                                                               monkeypatch,
+                                                               qtbot):
     """The clock the strip was opened against is fixed, so a minute that
     moved under it leaves the stale 'today' sentence and an enabled button.
     Confirmation re-validates against the live controller clock first: the
@@ -2696,7 +2759,7 @@ def test_confirming_an_expired_strip_refreshes_before_emitting(due_tray,
     monkeypatch.setattr(due_tray, "_reminder_now", lambda: clock["now"])
     row = _boot_due(due_tray)
     card = due_tray.reminder_card
-    due_tray._snooze_reminder(list(row.ids), engine.SNOOZE_CUSTOM_KIND)
+    _snooze_by_custom_menu(row, card, qtbot)
     assert card._custom_active
     assert card.custom_clock.time() == "12:01"
     assert card.custom_hint.text() == "امروز، ساعت\u00a0۱۲:۰۱"
@@ -2713,7 +2776,7 @@ def test_confirming_an_expired_strip_refreshes_before_emitting(due_tray,
 
 
 def test_a_minute_round_refreshes_an_open_strip_against_the_live_clock(
-        due_tray, monkeypatch):
+        due_tray, monkeypatch, qtbot):
     """A reconcile round while the strip is open re-derives its target day,
     hint and button from the controller's current clock, keeping the entered
     clock and leaving no stored snooze behind."""
@@ -2721,7 +2784,7 @@ def test_a_minute_round_refreshes_an_open_strip_against_the_live_clock(
     monkeypatch.setattr(due_tray, "_reminder_now", lambda: clock["now"])
     row = _boot_due(due_tray)
     card = due_tray.reminder_card
-    due_tray._snooze_reminder(list(row.ids), engine.SNOOZE_CUSTOM_KIND)
+    _snooze_by_custom_menu(row, card, qtbot)
     assert card._custom_active
     clock["now"] = FAKE_NOW.replace(minute=2)
     due_tray._evaluate_reminders()
@@ -2731,6 +2794,148 @@ def test_a_minute_round_refreshes_an_open_strip_against_the_live_clock(
     assert card.custom_hint.property("refused") is True
     assert not card.snooze_confirm_button.isEnabled()
     assert due_tray._read_snoozes() == {}
+
+
+def test_a_changed_day_on_confirm_asks_again_before_storing(make_tray,
+                                                            monkeypatch, qtbot):
+    """A clock that crosses a day boundary between display and «تعویق»
+    changes the target the sentence named (today -> tomorrow): the click
+    keeps the strip open on the revised sentence and requires a second
+    confirmation before that new deferral is stored."""
+    start = FAKE_NOW.replace(hour=23, minute=58, second=0, microsecond=0)
+    clock = {"now": start}
+    icon = make_tray({AHEAD_KEY: _due_event(reminder=AHEAD_REMINDER,
+                                            text="Bank")})
+    monkeypatch.setattr(icon, "_reminder_now", lambda: clock["now"])
+    icon._on_reminder_startup_check()
+    card = icon.reminder_card
+    QApplication.processEvents()
+    row = card._rows[0]
+    _snooze_by_custom_menu(row, card, qtbot)
+    assert card._custom_active
+    QTest.keyClicks(card.custom_clock._hour_cell, "23")
+    QTest.keyClicks(card.custom_clock._minute_cell, "59")
+    assert card.custom_clock.time() == "23:59"
+    assert card.custom_hint.text() == "امروز، ساعت\u00a0۲۳:۵۹"
+    assert card.snooze_confirm_button.isEnabled()
+    emitted = []
+    card.custom_snooze_requested.connect(
+        lambda ids, target, occurrence: emitted.append((list(ids), target,
+                                                        occurrence)))
+    clock["now"] = start.replace(minute=59)
+    QTest.mouseClick(card.snooze_confirm_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert card._custom_active
+    assert card.custom_hint.text() == "فردا، ساعت\u00a0۲۳:۵۹"
+    assert card.snooze_confirm_button.isEnabled()
+    assert emitted == []
+    assert icon._read_snoozes() == {}
+    QTest.mouseClick(card.snooze_confirm_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    tomorrow_clock = datetime.datetime(2025, 10, 11, 23, 59)
+    assert icon._read_snoozes() == {row.ids[0]: tomorrow_clock}
+    assert len(emitted) == 1
+    assert emitted[0][1] == tomorrow_clock
+    assert not card._custom_active
+    assert card.confirmation_label.text() == "تا فردا ۲۳:۵۹ به تعویق افتاد"
+
+
+def test_retiring_a_focused_strip_ignores_the_focus_commit_refresh(
+        make_tray, monkeypatch, qtbot):
+    """Retiring a strip clears the clock's focus after its state is gone;
+    that focus-out commits a one-digit cell and emits ``changed``. The dead
+    ask must ignore it so the strip still hides and the rows card returns."""
+    icon = make_tray({DUE_KEY: _due_event()})
+    monkeypatch.setattr(icon, "_reminder_now", lambda: FAKE_NOW)
+    icon._on_reminder_startup_check()
+    card = icon.reminder_card
+    QApplication.processEvents()
+    card.activateWindow()
+    QApplication.setActiveWindow(card)
+    QApplication.processEvents()
+    row = card._rows[0]
+    _snooze_by_custom_menu(row, card, qtbot)
+    assert card._custom_active
+    hour_cell = card.custom_clock._hour_cell
+    assert hour_cell.hasFocus()
+    QTest.keyClicks(hour_cell, "1")
+    assert card.custom_clock.time() is None
+    assert card.custom_hint.text() == ""
+    icon.event_service.update_key(
+        DUE_KEY, FAKE_TODAY, "Doctor",
+        reminder={"days_before": 0, "time": "11:59"})
+    QApplication.processEvents()
+    _drain_deletes()
+    assert not card._custom_active
+    assert card._custom_occurrence is None
+    assert card._custom_target is None
+    assert not card.custom_row.isVisibleTo(card)
+    assert card.row_count() == 1
+    assert card.ack_ids() == ["1404-07-18|1404-07-18|0|11:59"]
+    assert card.rows_scroll.isVisibleTo(card)
+    assert card.header_glyph.isVisibleTo(card)
+    assert not hour_cell.hasFocus()
+
+
+def test_a_stale_inline_undo_leaves_a_newer_snooze_stored(
+        make_tray, monkeypatch, qtbot):
+    """The line's undo names the exact deferral it confirmed. After its
+    target passed and the row was snoozed again under the same ids to a new
+    time, the old line's «بازگردانی» closes itself without lifting the
+    newer deferral or its confirmation line."""
+    clock = {"now": FAKE_NOW}
+    icon = make_tray({DUE_KEY: _due_event(),
+                      AHEAD_KEY: _due_event(reminder=AHEAD_REMINDER,
+                                            text="Bank")})
+    monkeypatch.setattr(icon, "_reminder_now", lambda: clock["now"])
+    monkeypatch.setattr(ReminderCard, "SNOOZE_CONFIRMATION_MS", 2500)
+    icon._on_reminder_startup_check()
+    card = icon.reminder_card
+    QApplication.processEvents()
+    due_row = next(row for row in card._rows if row.key == DUE_KEY)
+    _snooze_by_menu(due_row, card, qtbot)
+    old_line = next(entry for entry in card._entries
+                    if isinstance(entry, SnoozeConfirmation)
+                    and entry.identity[0] == DUE_KEY)
+    old_until = FAKE_NOW + datetime.timedelta(minutes=10)
+    assert old_line.until == old_until
+    clock["now"] = FAKE_NOW + datetime.timedelta(minutes=11)
+    icon._evaluate_reminders()
+    QApplication.processEvents()
+    returned = next(row for row in card._rows if row.key == DUE_KEY)
+    _snooze_by_menu(returned, card, qtbot)
+    new_until = FAKE_NOW + datetime.timedelta(minutes=21)
+    assert icon._read_snoozes() == {due_row.ids[0]: new_until}
+    lines = [entry for entry in card._entries
+             if isinstance(entry, SnoozeConfirmation)]
+    assert len(lines) == 2
+    new_line = next(line for line in lines if line.until == new_until)
+    QTest.mouseClick(old_line.undo_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    _drain_deletes()
+    assert icon._read_snoozes() == {due_row.ids[0]: new_until}
+    assert old_line not in card._entries
+    assert new_line in card._entries
+    assert new_line.isVisibleTo(card)
+    assert card.isVisible()
+    assert card.row_count() == 1
+    assert card._rows[0].key == AHEAD_KEY
+
+
+def test_a_stale_lone_undo_keeps_a_newer_snooze_stored(due_tray, qtbot):
+    """The card-level line's undo has the same contract: a newer stored
+    target under the same ids survives the old line's «بازگردانی», which
+    simply closes the emptied card."""
+    row = _boot_due(due_tray)
+    card = due_tray.reminder_card
+    _snooze_by_menu(row, card, qtbot)
+    new_until = FAKE_NOW + datetime.timedelta(minutes=21)
+    due_tray._write_snoozes({row.ids[0]: new_until})
+    QTest.mouseClick(card.undo_snooze_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert due_tray._read_snoozes() == {row.ids[0]: new_until}
+    assert not card._confirmation_active
+    assert not card.isVisible()
 
 
 @pytest.mark.parametrize("minute, opened", [(58, True), (59, False)])
@@ -3686,6 +3891,43 @@ def test_the_confirmation_hold_survives_a_minute_tick_and_expires(
     qtbot.waitUntil(lambda: not card.isVisible(), timeout=2000)
 
 
+def _snooze_by_custom_menu(row, card, qtbot):
+    """A real «زمان دلخواه» pick through the row's «بعداً» menu.
+
+    The row's button opens the menu in its exec loop, a timer clicks that
+    action while it is up, and the row's own deferred emit then reaches the
+    controller - the same path a user drives."""
+    built = {}
+    real_build = row._build_snooze_menu
+
+    def build():
+        menu = real_build()
+        built["menu"] = menu
+        return menu
+
+    row._build_snooze_menu = build
+
+    def click_custom_action():
+        menu = built.get("menu")
+        if menu is None:
+            return
+        action = next(a for a in menu.actions()
+                      if a.text().endswith(SNOOZE_CUSTOM_LABEL))
+        QTest.mouseClick(menu, Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier,
+                         menu.actionGeometry(action).center())
+
+    timer = QTimer(card)
+    timer.setSingleShot(True)
+    timer.timeout.connect(click_custom_action)
+    timer.start(250)
+    QTest.mouseClick(row.snooze_button, Qt.MouseButton.LeftButton)
+    # Wait for the row's own 50 ms post-menu deferral to reach the
+    # controller instead of a fixed guess that a loaded machine can miss.
+    qtbot.waitUntil(
+        lambda: getattr(row, "_snooze_deferral", ()) is None, timeout=1000)
+
+
 def _snooze_by_menu(row, card, qtbot):
     """A real «بعداً» pick: a mouse click on the button, the menu's own
     exec loop, then a mouse click on the first action's rect."""
@@ -3713,7 +3955,10 @@ def _snooze_by_menu(row, card, qtbot):
     timer.timeout.connect(click_first_action)
     timer.start(250)
     QTest.mouseClick(row.snooze_button, Qt.MouseButton.LeftButton)
-    qtbot.wait(400)
+    # Wait for the row's own 50 ms post-menu deferral to reach the
+    # controller instead of a fixed guess that a loaded machine can miss.
+    qtbot.waitUntil(
+        lambda: getattr(row, "_snooze_deferral", ()) is None, timeout=1000)
 
 
 def test_the_confirmation_replaces_only_the_snoozed_row(make_tray, monkeypatch,

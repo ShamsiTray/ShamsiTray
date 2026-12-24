@@ -347,6 +347,10 @@ class SnoozeConfirmation(QFrame):
         super().__init__(parent)
         self.setObjectName("SnoozeConfirmation")
         self.ids = tuple(ids)
+        # The deferral this line confirms: an undo lifts only entries still
+        # holding this exact resurface time, never a newer snooze stored
+        # under the same id group after the line's facts changed.
+        self.until = until
         # The (key, occurrence) the line stands for: the row it replaced,
         # so an undo can hand the returning row the same slot back.
         self.identity = identity
@@ -719,7 +723,7 @@ class ReminderCard(HoverDriverMixin, QWidget):
     jump_requested = Signal(str, object)  # key, occurrence
     acknowledge_requested = Signal(list)  # ack ids
     snooze_requested = Signal(list, str, object)  # ack ids, kind, target
-    snooze_undo_requested = Signal(list)  # the confirmation's id group
+    snooze_undo_requested = Signal(list, object)  # id group, committed until
     # The strip's own answer: the id group it was opened for, the clock the
     # user committed (the exact target a snooze stores) and the occurrence
     # whose event day that target has to stay on or before.
@@ -954,6 +958,7 @@ class ReminderCard(HoverDriverMixin, QWidget):
             self, self._confirmation_timer, inline=False, undo_button=self.undo_snooze_button)
         self._confirmation_active = False
         self._confirmation_ids: tuple = ()
+        self._confirmation_until: Optional[datetime] = None
 
         # The display order: due rows and the in-place snooze lines that
         # stand in a snoozed row's slot. ``_rows`` is the rows-only view the
@@ -1670,6 +1675,7 @@ class ReminderCard(HoverDriverMixin, QWidget):
         from the line straight to its rows."""
         self._confirmation_active = False
         self._confirmation_ids = ()
+        self._confirmation_until = None
         self._confirmation_progress.stop()
         self._apply_confirmation_regions(False)
 
@@ -1705,6 +1711,7 @@ class ReminderCard(HoverDriverMixin, QWidget):
             self._begin_inline_confirmation(row, until, now, ids)
             return
         self._confirmation_ids = ids
+        self._confirmation_until = until
         self._confirmation_active = True
         self.confirmation_label.setText(snooze_confirmation_text(until, now))
         self._set_confirmation_mode(True)
@@ -1753,7 +1760,7 @@ class ReminderCard(HoverDriverMixin, QWidget):
             return
         self._pending_return = (line.identity, self._entries.index(line))
         self._undoing_line = line
-        self.snooze_undo_requested.emit(list(line.ids))
+        self.snooze_undo_requested.emit(list(line.ids), line.until)
 
     def _end_snooze_confirmation(self) -> None:
         """The hold ends: the line goes, and an empty card with it.
@@ -1767,6 +1774,7 @@ class ReminderCard(HoverDriverMixin, QWidget):
             return
         self._confirmation_active = False
         self._confirmation_ids = ()
+        self._confirmation_until = None
         self._confirmation_progress.stop()
         self._set_confirmation_mode(False)
         if not self._entries and self.isVisible():
@@ -1790,7 +1798,7 @@ class ReminderCard(HoverDriverMixin, QWidget):
         ``finish_snooze_undo``, which closes the line instead."""
         ids = list(self._confirmation_ids)
         if ids:
-            self.snooze_undo_requested.emit(ids)
+            self.snooze_undo_requested.emit(ids, self._confirmation_until)
 
     def finish_snooze_undo(self) -> None:
         """The undo's walk-back produced nothing: close what is waiting on it.
@@ -1943,6 +1951,8 @@ class ReminderCard(HoverDriverMixin, QWidget):
         the reconcile round's ``now``) refreshes the verdict while the strip
         stays open; the entered clock itself is never rewritten.
         """
+        if not self._custom_active or self._custom_occurrence is None:
+            return
         current = self._live_custom_now(fallback=now)
         if current is not None:
             self._custom_now = current
@@ -1979,12 +1989,18 @@ class ReminderCard(HoverDriverMixin, QWidget):
         nothing, so the rows are restored after the emit instead."""
         if not self._custom_active:
             return
-        # Re-validate against the current clock before emitting: a minute
-        # that moved under the open strip leaves the hint red and «تعویق»
-        # disabled here instead of emitting a target the controller refuses
-        # and the strip closing with no explanation.
+        # Re-validate against the current clock before emitting. The
+        # displayed sentence is the target the user agreed to: if the
+        # refresh still names that same target, emit it; if the clock moved
+        # and re-worded the strip, keep it open on the updated verdict and
+        # require a fresh confirmation so a changed day is never committed
+        # unseen.
+        shown_target = self._custom_target
+        shown_text = self.custom_hint.text()
         self._refresh_custom()
-        if self._custom_target is None:
+        if (self._custom_target is None
+                or self._custom_target != shown_target
+                or self.custom_hint.text() != shown_text):
             return
         ids = list(self._custom_ids)
         target = self._custom_target
