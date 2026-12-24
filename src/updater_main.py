@@ -852,13 +852,9 @@ def _finish_success(app_dir: Path, record: dict) -> Tuple[int, str]:
     temp_copy = pc._contained_temp_copy(record, app_dir)
     if temp_copy is not None:
         _unlink_best_effort(temp_copy)
-    # The payload did its job. Its temp-dir home is the app's own choice
-    # (update_checker.update_download_path), and the gate keeps a corrupted
-    # record from naming an arbitrary file; a download that predates the
-    # temp-dir rule sits in the user's Downloads and is theirs to keep.
-    payload = pc.contained_temp_file(record.get("zip_path"))
-    if payload is not None:
-        _unlink_best_effort(payload)
+    # The payload is shared by release filename under the temp dir, so another
+    # portable copy staging the same release still owns it; only this run's
+    # record and temp updater copy are ours to remove.
     _log(f"updated; previous version kept at "
          f"{_paths_for(app_dir)[1]} for manual rollback")
     return UPDATED_EXIT, ""

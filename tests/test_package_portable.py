@@ -785,8 +785,8 @@ def test_the_packaged_bundle_passes_the_updaters_full_swap(
     """The round trip: a real fake install stages the PACKAGED zip + its
     digest as a pending update, and the updater runs its whole
     verify/stage/swap/postcondition/launch round on it. The bundle's own
-    contents are read first: a successful swap deletes the payload it
-    applied, and pytest's tmp tree sits under the machine's temp dir."""
+    contents are read first: the payload stays because another portable copy
+    can share the same downloaded zip under the temp dir."""
     from test_portable_updater import Harness
 
     zip_path, digest = package(tmp_path)
@@ -805,8 +805,8 @@ def test_the_packaged_bundle_passes_the_updaters_full_swap(
         assert (harness.app_dir / name).read_bytes() == payload
     # The staged tree's manifest judged the swap; the live tree keeps it.
     assert (harness.app_dir / pc.MANIFEST_NAME).is_file()
-    # And the payload did its job, so the temp copy is gone.
-    assert not zip_path.exists()
+    # The payload stays for any other copy sharing the temp-dir download.
+    assert zip_path.is_file()
 
 
 def test_a_manifest_that_skips_itself_is_refused_by_the_reader(

@@ -1893,7 +1893,9 @@ def test_a_partial_backup_removal_resumes_after_the_lock_clears(
     backup = _retired_backup(app)
     locked = backup / "zz-locked.bin"
     locked.write_bytes(b"locked")
-    monkeypatch.setattr(pc, "read_file_version", lambda path: (1, 4, 3, 0))
+    monkeypatch.setattr(
+        pc, "read_file_version",
+        lambda path: (1, 4, 3, 0) if Path(path).is_file() else None)
     real_unlink_quiet = pc._unlink_quiet
     attempts = {"n": 0}
 
@@ -1933,6 +1935,143 @@ def test_the_live_ownership_marker_is_also_retirement_provenance(
 
     assert pc.clean_superseded_backup(app, "1.4.4") is True
     assert not backup.exists()
+
+
+def _make_dir_link(target: Path, link: Path) -> None:
+    """A directory junction on Windows (no privilege needed), else a symlink."""
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+def test_a_linked_backup_root_is_never_enumerated_or_removed(tmp_path, monkeypatch):
+    """A `.old` that is a junction/symlink to another tree must not be walked,
+    have a marker written through it, or be removed; its target stays byte for
+    byte intact."""
+    app = _portable_tree(tmp_path)
+    (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
+    target = tmp_path / "outside-tree"
+    target.mkdir()
+    (target / pc.APP_EXE_NAME).write_bytes(b"MZ-outside")
+    (target / "keep.txt").write_text("keep", encoding="utf-8")
+    marker = target / pc.RETIRED_BACKUP_MARKER_NAME
+    marker.write_text('{"keep": true}\n', encoding="utf-8")
+    before = {path.name: path.read_bytes() for path in target.iterdir()}
+    backup = app.with_name(f"{app.name}{pc.BACKUP_SUFFIX}")
+    _make_dir_link(target, backup)
+    monkeypatch.setattr(pc, "read_file_version", lambda path: (1, 4, 3, 0))
+
+    assert pc._backup_chain(app) == []
+    assert pc.clean_superseded_backup(app, "1.4.4") is False
+    assert pc._remove_retired_backup(backup) is False
+    assert pc._is_linked_path(backup)
+    assert {path.name: path.read_bytes() for path in target.iterdir()} == before
+
+
+def test_a_symlinked_backup_root_is_refused(tmp_path, monkeypatch):
+    """A plain directory symlink is rejected the same way as a junction."""
+    try:
+        probe = tmp_path / "probe-link"
+        probe.symlink_to(tmp_path, target_is_directory=True)
+        probe.unlink()
+    except OSError as exc:                       # pragma: no cover - no privilege
+        pytest.skip(f"cannot create a directory symlink: {exc}")
+    app = _portable_tree(tmp_path)
+    (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
+    target = tmp_path / "outside-symlink-tree"
+    target.mkdir()
+    (target / pc.APP_EXE_NAME).write_bytes(b"MZ-outside")
+    backup = app.with_name(f"{app.name}{pc.BACKUP_SUFFIX}")
+    os.symlink(target, backup, target_is_directory=True)
+    monkeypatch.setattr(pc, "read_file_version", lambda path: (1, 4, 3, 0))
+
+    assert pc.clean_superseded_backup(app, "1.4.4") is False
+    assert backup.is_symlink()
+    assert (target / pc.APP_EXE_NAME).read_bytes() == b"MZ-outside"
+
+
+def test_writing_a_marker_refuses_a_linked_root_and_linked_marker(tmp_path):
+    """Marker writes refuse a linked backup root and a linked marker path
+    before any bytes reach the link's target."""
+    target = tmp_path / "marker-target"
+    target.mkdir()
+    (target / "keep.txt").write_text("keep", encoding="utf-8")
+    linked_root = tmp_path / "linked-root"
+    _make_dir_link(target, linked_root)
+    with pytest.raises(OSError):
+        pc.write_retired_backup_marker(linked_root, "1.4.4")
+    assert not (target / pc.RETIRED_BACKUP_MARKER_NAME).exists()
+    assert (target / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+    backup = tmp_path / "real-backup"
+    backup.mkdir()
+    linked_marker = backup / pc.RETIRED_BACKUP_MARKER_NAME
+    marker_target = tmp_path / "marker-dir"
+    marker_target.mkdir()
+    _make_dir_link(marker_target, linked_marker)
+    with pytest.raises(OSError):
+        pc.write_retired_backup_marker(backup, "1.4.4")
+    assert list(marker_target.iterdir()) == []
+    tmp_target = tmp_path / "temp-target"
+    backup2 = tmp_path / "real-backup-2"
+    backup2.mkdir()
+    try:
+        os.symlink(tmp_target,
+                   backup2 / (pc.RETIRED_BACKUP_MARKER_NAME + ".tmp"))
+    except OSError:
+        pass
+    else:
+        tmp_target.write_text("temp", encoding="utf-8")
+        with pytest.raises(OSError):
+            pc.write_retired_backup_marker(backup2, "1.4.4")
+        assert tmp_target.read_text(encoding="utf-8") == "temp"
+
+
+def test_a_linked_child_entry_is_unlinked_not_traversed(tmp_path, monkeypatch):
+    """Cleanup unlinks a linked child instead of recursing through it: the
+    linked tree outside the backup keeps every file, and the backup still
+    retires."""
+    app = _portable_tree(tmp_path)
+    (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
+    backup = _retired_backup(app)
+    outside = tmp_path / "outside-child-tree"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep", encoding="utf-8")
+    _make_dir_link(outside, backup / "linked-dir")
+    monkeypatch.setattr(pc, "read_file_version", lambda path: (1, 4, 3, 0))
+
+    assert pc.clean_superseded_backup(app, "1.4.4") is True
+    assert not backup.exists()
+    assert (outside / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+
+def test_a_linked_marker_in_a_real_backup_is_never_trusted(tmp_path, monkeypatch):
+    """A marker that is itself a link carries no provenance for the backup:
+    cleanup leaves the backup alone even with live ownership, and direct
+    removal refuses without touching the marker's target."""
+    app = _portable_tree(tmp_path)
+    (app / pc.PORTABLE_DATA_DIR_NAME).mkdir()
+    backup = app.with_name(f"{app.name}{pc.BACKUP_SUFFIX}")
+    backup.mkdir()
+    (backup / pc.APP_EXE_NAME).write_bytes(b"MZ-old")
+    marker_dir = tmp_path / "marker-outside"
+    marker_dir.mkdir()
+    (marker_dir / "keep.txt").write_text("keep", encoding="utf-8")
+    _make_dir_link(marker_dir, backup / pc.RETIRED_BACKUP_MARKER_NAME)
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(pc, "shared_temp_dir", lambda: temp_dir)
+    monkeypatch.setattr(pc, "read_file_version", lambda path: (1, 4, 3, 0))
+    pc.write_update_owner(app, pc.updater_copy_path(app), "1.4.4")
+
+    assert pc.clean_superseded_backup(app, "1.4.4") is False
+    assert backup.is_dir()
+    assert (backup / pc.APP_EXE_NAME).is_file()
+    assert pc._remove_retired_backup(backup) is False
+    assert (marker_dir / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert backup.is_dir()
 
 
 def test_rmtree_quiet_reports_a_partial_removal(tmp_path, monkeypatch):
