@@ -1772,6 +1772,14 @@ class SystemTrayIcon(QSystemTrayIcon):
 
     # --- reminders -------------------------------------------------------------------
 
+    def _reminder_card_clock(self) -> datetime.datetime:
+        """Trampoline the card's custom-snooze strip reads per validation.
+
+        Calls the one ``_reminder_now`` seam on every read instead of binding
+        it once, so an injected or patched clock moves an open strip's
+        verdict with the app clock."""
+        return self._reminder_now()
+
     def _reminder_now(self) -> datetime.datetime:
         """The naive local clock the reminder engine reads.
 
@@ -2065,7 +2073,12 @@ class SystemTrayIcon(QSystemTrayIcon):
         if is_custom:
             if target is None:
                 # The clock is the user's to name, so the card itself turns
-                # into the strip - no dialog, no second surface to find.
+                # into the strip - no dialog, no second surface to find. The
+                # menu defers its signal, so the minute can cross the last
+                # clock the occurrence allows while the menu closes; refuse
+                # that stale choice instead of opening a refused strip.
+                if not custom_snooze_available(row.occurrence, now):
+                    return
                 self.reminder_card.begin_custom_snooze(
                     ids, row.occurrence, now, row.fire_at.strftime("%H:%M"))
                 return
@@ -2170,6 +2183,9 @@ class SystemTrayIcon(QSystemTrayIcon):
         # The anchor is the controller's: the card's own height fit lands
         # through the same one-geometry call the repositioning uses.
         card.set_anchor(self._apply_reminder_card_geometry)
+        # The open custom-snooze strip re-validates against the app's live
+        # reminder clock rather than the minute it was opened in.
+        card.set_clock_provider(self._reminder_card_clock)
         card.jump_requested.connect(self._jump_to_reminder_date)
         card.acknowledge_requested.connect(self._ack_reminder_ids)
         card.snooze_requested.connect(self._snooze_reminder)

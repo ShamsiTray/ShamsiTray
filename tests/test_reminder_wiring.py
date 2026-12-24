@@ -2617,6 +2617,146 @@ def test_a_retimed_reminder_retires_its_open_strip(qtbot):
     assert card.ack_ids() == [retimed.ids[0]]
 
 
+def test_a_second_custom_ask_restores_the_first_rows_slot(
+        make_tray, monkeypatch):
+    """Opening another row's custom clock while a strip already holds a slot
+    puts the first row back and moves the one reusable strip into the new
+    slot, so the entries never contain the strip twice and cancelling still
+    restores both rows."""
+    icon = make_tray({DUE_KEY: _due_event(),
+                      AHEAD_KEY: _due_event(reminder=AHEAD_REMINDER,
+                                            text="Bank")})
+    monkeypatch.setattr(icon, "_reminder_now", lambda: FAKE_NOW)
+    icon._on_reminder_startup_check()
+    card = icon.reminder_card
+    QApplication.processEvents()
+    first, second = card._rows
+    icon._snooze_reminder(list(first.ids), engine.SNOOZE_CUSTOM_KIND)
+    assert card._custom_active and card._custom_inline
+    assert card._entries == [card.custom_row, second]
+    assert card._rows == [second]
+    icon._snooze_reminder(list(second.ids), engine.SNOOZE_CUSTOM_KIND)
+    QApplication.processEvents()
+    assert card._custom_active and card._custom_inline
+    assert card._entries == [first, card.custom_row]
+    assert card._entries.count(card.custom_row) == 1
+    assert card._rows == [first]
+    assert card._custom_subject == (second.key, second.occurrence)
+    QTest.mouseClick(card.snooze_cancel_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert not card._custom_active and not card._custom_inline
+    assert card._entries == [first, second]
+    assert card.row_count() == 2
+    assert not card.custom_row.isVisibleTo(card)
+    assert first.isVisibleTo(card) and second.isVisibleTo(card)
+
+
+@pytest.mark.parametrize("change", ["removed", "retimed"])
+def test_a_changed_subject_retires_a_lone_custom_strip(qtbot, change):
+    """A lone strip owns the whole surface but leaves its row in entries;
+    reconcile still retires the ask when that subject leaves the due set or
+    is retimed, so fresh due rows are not hidden behind an obsolete strip."""
+    card = ReminderCard()
+    qtbot.addWidget(card)
+    first = _due(DUE_KEY, FAKE_TODAY, hhmm="09:00",
+                 fire_at=FAKE_NOW - datetime.timedelta(hours=3))
+    card.reconcile([first], FAKE_NOW)
+    card.show()
+    QApplication.processEvents()
+    card.begin_custom_snooze(list(first.ids), FAKE_TODAY, FAKE_NOW, "09:00")
+    QApplication.processEvents()
+    assert card._custom_active and not card._custom_inline
+    assert card.custom_row.isVisibleTo(card)
+    assert not card.rows_scroll.isVisibleTo(card)
+    if change == "removed":
+        replacement = _due(AHEAD_KEY, jdatetime.date(1404, 7, 19),
+                           text="Bank", days_before=1, hhmm="12:00",
+                           fire_at=FAKE_NOW)
+    else:
+        replacement = _due(DUE_KEY, FAKE_TODAY, hhmm="11:59",
+                           fire_at=FAKE_NOW - datetime.timedelta(minutes=1))
+    card.reconcile([replacement], FAKE_NOW)
+    QApplication.processEvents()
+    assert not card._custom_active and not card._custom_inline
+    assert not card.custom_row.isVisibleTo(card)
+    assert card.row_count() == 1
+    assert card.ack_ids() == [replacement.ids[0]]
+    assert card.rows_scroll.isVisibleTo(card)
+    assert card.header_glyph.isVisibleTo(card)
+
+
+def test_confirming_an_expired_strip_refreshes_before_emitting(due_tray,
+                                                               monkeypatch):
+    """The clock the strip was opened against is fixed, so a minute that
+    moved under it leaves the stale 'today' sentence and an enabled button.
+    Confirmation re-validates against the live controller clock first: the
+    entered clock stays, the refusal replaces the sentence, «تعویق» greys
+    and nothing is emitted or stored."""
+    clock = {"now": FAKE_NOW}
+    monkeypatch.setattr(due_tray, "_reminder_now", lambda: clock["now"])
+    row = _boot_due(due_tray)
+    card = due_tray.reminder_card
+    due_tray._snooze_reminder(list(row.ids), engine.SNOOZE_CUSTOM_KIND)
+    assert card._custom_active
+    assert card.custom_clock.time() == "12:01"
+    assert card.custom_hint.text() == "امروز، ساعت\u00a0۱۲:۰۱"
+    assert card.snooze_confirm_button.isEnabled()
+    clock["now"] = FAKE_NOW.replace(minute=2)
+    QTest.mouseClick(card.snooze_confirm_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert card._custom_active
+    assert card.custom_clock.time() == "12:01"
+    assert card.custom_hint.text() == reminder_card_module.SNOOZE_PAST_TEXT
+    assert card.custom_hint.property("refused") is True
+    assert not card.snooze_confirm_button.isEnabled()
+    assert due_tray._read_snoozes() == {}
+
+
+def test_a_minute_round_refreshes_an_open_strip_against_the_live_clock(
+        due_tray, monkeypatch):
+    """A reconcile round while the strip is open re-derives its target day,
+    hint and button from the controller's current clock, keeping the entered
+    clock and leaving no stored snooze behind."""
+    clock = {"now": FAKE_NOW}
+    monkeypatch.setattr(due_tray, "_reminder_now", lambda: clock["now"])
+    row = _boot_due(due_tray)
+    card = due_tray.reminder_card
+    due_tray._snooze_reminder(list(row.ids), engine.SNOOZE_CUSTOM_KIND)
+    assert card._custom_active
+    clock["now"] = FAKE_NOW.replace(minute=2)
+    due_tray._evaluate_reminders()
+    assert card._custom_active
+    assert card.custom_clock.time() == "12:01"
+    assert card.custom_hint.text() == reminder_card_module.SNOOZE_PAST_TEXT
+    assert card.custom_hint.property("refused") is True
+    assert not card.snooze_confirm_button.isEnabled()
+    assert due_tray._read_snoozes() == {}
+
+
+@pytest.mark.parametrize("minute, opened", [(58, True), (59, False)])
+def test_custom_row_is_refused_once_today_has_no_minute_left(
+        make_tray, monkeypatch, minute, opened):
+    """At 23:58 the custom row still has today's last clock (23:59) and opens
+    the strip; once 23:59 arrives on the event day no valid custom target
+    remains, so a delayed choice is refused before any strip opens."""
+    icon = make_tray({DUE_KEY: _due_event()})
+    now = FAKE_NOW.replace(hour=23, minute=minute)
+    monkeypatch.setattr(icon, "_reminder_now", lambda: now)
+    icon._on_reminder_startup_check()
+    card = icon.reminder_card
+    row = card._rows[0]
+    icon._snooze_reminder(list(row.ids), engine.SNOOZE_CUSTOM_KIND)
+    assert card._custom_active is opened
+    if opened:
+        assert card.custom_clock.time() == "23:59"
+        assert card.snooze_confirm_button.isEnabled()
+    else:
+        assert not card.custom_row.isVisibleTo(card)
+        assert card.row_count() == 1
+        assert card.rows_scroll.isVisibleTo(card)
+        assert icon._read_snoozes() == {}
+
+
 def test_snooze_round_trips_through_settings(due_tray):
     row = _boot_due(due_tray)
     due_tray._snooze_reminder(list(row.ids), engine.SNOOZE_MINUTES_KIND)
