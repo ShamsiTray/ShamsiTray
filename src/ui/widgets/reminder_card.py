@@ -931,8 +931,17 @@ class ReminderCard(HoverDriverMixin, QWidget):
         self._custom_slot_row: Optional[ReminderRow] = None
         self._custom_ids: tuple = ()
         self._custom_occurrence = None
+        # The row identity and full id group the ask was opened for; the
+        # reconcile validates the ask against the fresh due set through
+        # these regardless of inline or lone presentation.
+        self._custom_subject = None
+        self._custom_original_ids: tuple = ()
         self._custom_now = None
         self._custom_target: Optional[datetime] = None
+        # The live clock the open strip re-validates against; held weakly
+        # like the anchor, and absent in direct card use (the clock it
+        # opened with then stands).
+        self._clock_provider = None
 
         # The hold: set while the confirmation shows, it keeps the empty
         # card visible for the line - the reconcile the snoozing evaluate
@@ -1049,6 +1058,32 @@ class ReminderCard(HoverDriverMixin, QWidget):
             self._anchor = weakref.WeakMethod(anchor)
         except TypeError:
             self._anchor = lambda: anchor
+
+    def set_clock_provider(self, provider=None) -> None:
+        """Install the live local clock an open custom-snooze strip re-validates
+        against, or clear it.
+
+        Held weakly like the anchor above, so the controller's trampoline
+        cannot be pinned by the card; without one (direct card use) the strip
+        judges against the clock value it was opened with."""
+        if provider is None:
+            self._clock_provider = None
+            return
+        try:
+            self._clock_provider = weakref.WeakMethod(provider)
+        except TypeError:
+            self._clock_provider = lambda: provider
+
+    def _live_custom_now(self, fallback: Optional[datetime] = None) -> Optional[datetime]:
+        """The clock the strip validates against: the live provider when
+        installed, otherwise the round's ``fallback`` or the stored value."""
+        provider = (self._clock_provider() if self._clock_provider is not None
+                    else None)
+        if provider is not None:
+            current = provider()
+            if isinstance(current, datetime):
+                return current
+        return fallback if fallback is not None else self._custom_now
 
     def _apply_card_size(self, height: int) -> None:
         """Give the card its content height, anchored when one is installed."""
@@ -1309,6 +1344,19 @@ class ReminderCard(HoverDriverMixin, QWidget):
                            for item in due_items}
         resurfaced = set(resurfaced_ids)
         previous_entries = list(self._entries)
+        custom_kept = False
+        if self._custom_active:
+            fresh = (due_by_identity.get(self._custom_subject)
+                     if self._custom_subject is not None else None)
+            if fresh is None or fresh.ids != self._custom_original_ids:
+                # The row the ask was opened for was acked, retimed or
+                # removed while the clock was open, so the ids it carries
+                # can no longer be snoozed: retire the ask in either
+                # presentation and let the fresh due rows take the card.
+                self._discard_custom_ask()
+            else:
+                custom_kept = True
+                self._refresh_custom(now=now)
         entries: List = []
         seen = set()
         for entry in self._entries:
@@ -1318,18 +1366,7 @@ class ReminderCard(HoverDriverMixin, QWidget):
                 # takes it out. Its slot's identity is spent, so a round
                 # never appends the row it stands for beside it.
                 slot = self._custom_slot_row
-                if slot is None:
-                    continue
-                fresh = due_by_identity.get((slot.key, slot.occurrence))
-                if fresh is None or fresh.ids != slot.ids:
-                    # The row the strip was opened for was acked, retimed or
-                    # removed while the clock was open, so the ids the ask
-                    # carries can no longer be snoozed: the strip retires and
-                    # a still-due row takes its slot. (Unlike the snooze
-                    # line, an ask has nothing to remember once its subject
-                    # is gone - the controller's stale re-check would refuse
-                    # the pick anyway.)
-                    self._discard_custom_ask()
+                if not custom_kept or not self._custom_active or slot is None:
                     continue
                 entries.append(entry)
                 seen.add((slot.key, slot.occurrence))
@@ -1791,16 +1828,28 @@ class ReminderCard(HoverDriverMixin, QWidget):
         lands on the hour cell either way: the card was already active - the
         menu was opened from it - so typing works at once.
         """
+        row = next((item for item in self._rows
+                    if set(item.ids) & set(ids)), None)
+        if row is None:
+            return
+        if self._custom_active:
+            # A second ask replaces the first without touching the card's
+            # size: the current ask's row goes back to its slot first so the
+            # one reusable strip can take the new row's slot cleanly.
+            self._leave_custom_mode(apply_frame=False)
+        # The row identity and full id group the ask is opened for, kept so
+        # a reconcile can retire the ask when the subject changes in either
+        # its inline or lone shape.
         self._custom_ids = tuple(ids)
         self._custom_occurrence = occurrence
+        self._custom_subject = (row.key, row.occurrence)
+        self._custom_original_ids = tuple(row.ids)
         self._custom_now = now
         self._custom_active = True
         self.custom_clock.set_time(
             self._live_custom_clock(clock, occurrence, now))
         self._refresh_custom()
-        row = next((item for item in self._rows
-                    if set(item.ids) & set(self._custom_ids)), None)
-        if row is not None and len(self._entries) > 1:
+        if len(self._entries) > 1:
             self._begin_inline_custom(row)
         else:
             self._set_custom_mode(True)
@@ -1883,26 +1932,32 @@ class ReminderCard(HoverDriverMixin, QWidget):
         self._apply_card_size(layout.sizeHint().height())
         self._refresh_arrow_rows()
 
-    def _refresh_custom(self, *_args) -> None:
+    def _refresh_custom(self, *_args, now: Optional[datetime] = None) -> None:
         """Re-read the clock, the day it lands on, and the two answers.
 
         The engine's one honesty rule decides: a target past the event day
         could never surface its row again, so the sentence turns red and
         «تعویق» greys. A half-typed clock is no time at all - the confirm
         stays grey and the sentence stays empty, rather than naming a day
-        the user has not finished choosing.
+        the user has not finished choosing. The controller's live clock (or
+        the reconcile round's ``now``) refreshes the verdict while the strip
+        stays open; the entered clock itself is never rewritten.
         """
+        current = self._live_custom_now(fallback=now)
+        if current is not None:
+            self._custom_now = current
+        now_value = self._custom_now
         clock = self.custom_clock.time()
-        target = (snooze_target_for_clock(clock, self._custom_now)
-                  if clock else None)
-        allowed = (target is not None
+        target = (snooze_target_for_clock(clock, now_value)
+                  if clock and now_value is not None else None)
+        allowed = (target is not None and now_value is not None
                    and snooze_target_allowed(self._custom_occurrence,
-                                             target, self._custom_now))
+                                             target, now_value))
         self._custom_target = target if allowed else None
         if target is None:
             text = ""
         elif allowed:
-            text = snooze_target_text(target, self._custom_now)
+            text = snooze_target_text(target, now_value)
         else:
             text = SNOOZE_PAST_TEXT
         self.custom_hint.setText(text)
@@ -1922,7 +1977,14 @@ class ReminderCard(HoverDriverMixin, QWidget):
         twitch a pick read as the card misbehaving). An ask the controller
         refuses (a target now past the event day, ids no longer due) changes
         nothing, so the rows are restored after the emit instead."""
-        if not self._custom_active or self._custom_target is None:
+        if not self._custom_active:
+            return
+        # Re-validate against the current clock before emitting: a minute
+        # that moved under the open strip leaves the hint red and «تعویق»
+        # disabled here instead of emitting a target the controller refuses
+        # and the strip closing with no explanation.
+        self._refresh_custom()
+        if self._custom_target is None:
             return
         ids = list(self._custom_ids)
         target = self._custom_target
@@ -1955,6 +2017,8 @@ class ReminderCard(HoverDriverMixin, QWidget):
         self.custom_row.set_inline(False)
         self._custom_ids = ()
         self._custom_occurrence = None
+        self._custom_subject = None
+        self._custom_original_ids = ()
         self._custom_now = None
         self._custom_target = None
         if inline:
@@ -1980,20 +2044,26 @@ class ReminderCard(HoverDriverMixin, QWidget):
         ask carries can no longer be snoozed (the controller's stale re-check
         would refuse the pick). Unlike «لغو» there is no row to put back: the
         reconcile that called this is rebuilding the list, and the row the
-        strip stood for is retired with it. The strip leaves the rows' layout
-        first - that relayout hides and deletes any widget in there that is
-        no longer an entry, and this widget is kept for the next ask."""
+        strip stood for is retired with it. An inline strip leaves the rows'
+        layout and the entry list; a lone strip already lives in the card's
+        main layout and only hides."""
+        inline = self._custom_inline
         slot_row, self._custom_slot_row = self._custom_slot_row, None
         self._custom_active = False
         self._custom_inline = False
         self.custom_row.set_inline(False)
         self._custom_ids = ()
         self._custom_occurrence = None
+        self._custom_subject = None
+        self._custom_original_ids = ()
         self._custom_now = None
         self._custom_target = None
         self._drop_pointer_focus(self.custom_row)
-        self.rows_layout.removeWidget(self.custom_row)
-        self.layout().addWidget(self.custom_row)
+        if inline:
+            if self.custom_row in self._entries:
+                self._entries.remove(self.custom_row)
+            self.rows_layout.removeWidget(self.custom_row)
+            self.layout().addWidget(self.custom_row)
         self.custom_row.hide()
         if slot_row is not None and slot_row not in self._entries:
             # Its slot's row is not coming back either: the strip kept it
