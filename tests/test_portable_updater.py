@@ -366,21 +366,22 @@ def test_update_consumes_the_own_temp_copy(staged):
     assert not copy.exists()
 
 
-def test_a_successful_swap_removes_the_payload_it_applied(staged, monkeypatch):
-    """The payload's only consumer is the apply, so a completed swap deletes
-    it - its temp-dir home is the app's own choice, not the user's folders."""
+def test_a_successful_swap_keeps_the_shared_payload(staged, monkeypatch):
+    """The release zip is shared by copies under the temp dir; one updater
+    finishing must not remove another copy's still-needed payload."""
     monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(staged.tmp))
+    payload = staged.zip_path.read_bytes()
     assert staged.run() == um.UPDATED_EXIT
-    assert not staged.zip_path.exists()
+    assert staged.zip_path.read_bytes() == payload
 
 
 def test_a_payload_outside_the_temp_dir_is_left_alone(staged, monkeypatch):
-    """A download that predates the temp-dir rule sits in the user's own
-    folders, and a record naming one must never be an arbitrary delete."""
+    """No cleanup path ever unlinks a record's zip_path: the payload stays
+    wherever the record named it, inside or outside the temp dir."""
     monkeypatch.setattr(pc.tempfile, "gettempdir",
                         lambda: str(staged.tmp / "elsewhere"))
     assert staged.run() == um.UPDATED_EXIT
-    assert staged.zip_path.exists()
+    assert staged.zip_path.is_file()
 
 
 def test_failure_outcome_writes_the_record_failed(staged):

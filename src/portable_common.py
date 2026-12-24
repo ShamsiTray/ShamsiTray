@@ -1623,10 +1623,30 @@ def _remove_quiet(path: Path) -> None:
 
 # --- the superseded backup ----------------------------------------------------
 
+def _is_linked_path(path: Path) -> bool:
+    """A symlink, junction or Windows reparse point - never walked as a tree."""
+    path = Path(path)
+    try:
+        if path.is_symlink():
+            return True
+        is_junction = getattr(path, "is_junction", None)
+        if is_junction is not None and is_junction():
+            return True
+        attrs = getattr(os.lstat(path), "st_file_attributes", 0)
+    except OSError:
+        return False
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(reparse and attrs & reparse)
+
+
 def write_retired_backup_marker(backup_dir, target_version) -> Path:
     """Write the updater's retirement proof inside the backup tree."""
     backup_dir = Path(backup_dir)
+    if _is_linked_path(backup_dir):
+        raise OSError(f"refusing to write a marker through linked folder {backup_dir}")
     marker_path = backup_dir / RETIRED_BACKUP_MARKER_NAME
+    if _is_linked_path(marker_path):
+        raise OSError(f"refusing to write a linked marker {marker_path}")
     payload = {
         "protocol": UPDATER_PROTOCOL_VERSION,
         "target_version": str(target_version),
@@ -1635,6 +1655,8 @@ def write_retired_backup_marker(backup_dir, target_version) -> Path:
                        for key in RETIRED_BACKUP_FIELDS},
                       ensure_ascii=False, indent=2)
     tmp = marker_path.with_name(marker_path.name + ".tmp")
+    if _is_linked_path(tmp):
+        raise OSError(f"refusing to write through linked marker temp {tmp}")
     try:
         tmp.write_text(body + "\n", encoding="utf-8")
         os.replace(tmp, marker_path)
@@ -1677,6 +1699,8 @@ def clean_superseded_backup(app_dir, running_version: str) -> bool:
         return False
     removed = False
     for backup in _backup_chain(app_dir):
+        if _is_linked_path(backup):
+            continue
         if (backup / PORTABLE_DATA_DIR_NAME).exists():
             continue
         version = read_file_version(backup / APP_EXE_NAME)
@@ -1709,10 +1733,14 @@ def _backup_retired_marker_valid(backup: Path,
     """Whether `backup` carries the updater's durable proof for `running`."""
     if running is None:
         return False
+    backup = Path(backup)
+    if _is_linked_path(backup):
+        return False
+    marker_path = backup / RETIRED_BACKUP_MARKER_NAME
+    if _is_linked_path(marker_path):
+        return False
     try:
-        marker = json.loads(
-            (Path(backup) / RETIRED_BACKUP_MARKER_NAME).read_text(
-                encoding="utf-8"))
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
     if not isinstance(marker, dict):
@@ -1725,7 +1753,7 @@ def _backup_retired_marker_valid(backup: Path,
 def _backup_is_retired_for(app_dir: Path, backup: Path,
                            running: Optional[str]) -> bool:
     """Whether this installation's completed update produced `backup`."""
-    if running is None:
+    if running is None or _is_linked_path(backup):
         return False
     owner = _read_update_owner(app_dir)
     if (owner is not None
@@ -1741,7 +1769,7 @@ def _backup_chain(app_dir: Path) -> List[Path]:
     suffix = BACKUP_SUFFIX
     while len(chain) < 8:
         candidate = parent / f"{name}{suffix}"
-        if not candidate.is_dir():
+        if _is_linked_path(candidate) or not candidate.is_dir():
             break
         chain.append(candidate)
         suffix += BACKUP_SUFFIX
@@ -1752,9 +1780,13 @@ def _remove_retired_backup(backup: Path) -> bool:
     """Remove an authorized backup while keeping its proof until the rest of
     the tree is gone, so a partial removal resumes on the next boot."""
     backup = Path(backup)
+    if _is_linked_path(backup):
+        return False
     if (backup / PORTABLE_DATA_DIR_NAME).exists():
         return False
     marker = backup / RETIRED_BACKUP_MARKER_NAME
+    if _is_linked_path(marker):
+        return False
     try:
         marker_bytes = marker.read_bytes()
         entries = sorted(backup.iterdir(), key=lambda entry: entry.name)
@@ -1763,7 +1795,10 @@ def _remove_retired_backup(backup: Path) -> bool:
     for entry in entries:
         if entry.name == RETIRED_BACKUP_MARKER_NAME:
             continue
-        if entry.is_dir() and not entry.is_symlink():
+        if _is_linked_path(entry):
+            if not _unlink_quiet(entry):
+                return False
+        elif entry.is_dir():
             if not _rmtree_quiet(entry):
                 return False
         elif not _unlink_quiet(entry):
