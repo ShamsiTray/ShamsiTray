@@ -66,6 +66,8 @@ def _release_create(state, args) -> int:
     files = _parse_release_paths(args[1:])
     state["release_exists"] = True
     state["assets"] = [_asset_from_file(Path(raw)) for raw in files]
+    if state.get("create_mode") == "mismatch":
+        state["assets"][0]["digest"] = "sha256:" + "00" * 32
     return 0
 
 
