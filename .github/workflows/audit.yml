@@ -1,0 +1,31 @@
+name: Dependency audit
+
+# Vulnerable-dependency scan. Deliberately NOT a pull-request gate: advisories
+# land after a dependency ships, so a blocking run would fail PRs that changed
+# nothing. A weekly schedule (plus manual dispatch) keeps the signal visible
+# without holding up work; a red run is the cue to bump the pinned package.
+on:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pip-audit:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+
+      - name: Install pip-audit
+        run: python -m pip install pip-audit
+
+      - name: Audit dependencies
+        run: python -m pip_audit -r requirements.txt -r requirements-dev.txt
