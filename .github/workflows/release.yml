@@ -236,6 +236,8 @@ jobs:
             } else {
               throw "publishing the release failed ($createCode)"
             }
+          } else {
+            Complete-ReleaseAssets $tag 'created'
           }
 
   feed:

@@ -293,6 +293,32 @@ def test_publish_fails_loudly_when_the_upload_fails_and_assets_stay_wrong(
     assert "them failed (1)" in combined
 
 
+def test_publish_verifies_and_repairs_assets_after_creating_a_new_release(
+        publish_stage):
+    """A freshly created release is re-read and verified before the feed job
+    can copy its remote asset metadata."""
+    publish_stage.write_state(release_exists=False, assets=[],
+                              create_mode="mismatch")
+
+    result = publish_stage.run()
+
+    assert result.returncode == 0, result.stderr
+    state = publish_stage.read_state()
+    assert [call[:2] for call in state["calls"]] == [
+        ["release", "view"],
+        ["release", "create"],
+        ["release", "view"],
+        ["release", "upload"],
+        ["release", "view"],
+    ]
+    tag, paths, flags = _upload_invocation(state["calls"])
+    assert tag == TAG
+    assert "--clobber" in flags
+    assert [_norm(p) for p in paths] == [_norm(publish_stage.installer)]
+    assert {asset["name"]: asset for asset in state["assets"]} == {
+        asset["name"]: asset for asset in publish_stage.assets()}
+
+
 # --- the feed job -----------------------------------------------------------
 
 def _git(args, cwd) -> str:
