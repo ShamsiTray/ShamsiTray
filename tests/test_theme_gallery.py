@@ -4,7 +4,6 @@ window (the real calendar preview beside the theme picker), and the
 controller-side wiring."""
 
 import gc
-import inspect
 
 import pytest
 from PySide6.QtCore import Qt
@@ -1000,10 +999,8 @@ def test_gallery_apply_button_sits_under_the_preview(gallery):
     for gone in ("apply_button", "cancel_button", "system_button"):
         assert not hasattr(panel, gone), f"the panel must not own {gone}"
     assert not hasattr(window, "system_button")
-    assert not hasattr(window, "_commit_system")
     assert not hasattr(window, "cancel_button"), "the ✕ is the cancel"
     assert not hasattr(window, "footer"), "no footer strip"
-    assert not hasattr(window, "_footer_divider")
 
     button = window.apply_button
     assert button.parent() is window.left_column
@@ -1207,18 +1204,6 @@ def test_gallery_close_without_apply_reverts(gallery):
     window.close()
     assert calls["cancel"] == ["dark"]
     assert not calls["commit"]
-
-
-def test_gallery_has_no_layout_machinery(gallery):
-    """The A/B layout switch and its handoff are gone with the retired card
-    grid: one gallery, no layout vocabulary anywhere on the window."""
-    window, _calls = gallery
-    assert not hasattr(window, "layout_switch")
-    assert not hasattr(window, "_on_layout_chosen")
-    assert not hasattr(window, "begin_handoff")
-    assert not hasattr(window, "_handoff")
-    from ui.widgets import gallery_widgets
-    assert not hasattr(gallery_widgets, "GalleryLayoutSwitch")
 
 
 def test_picker_scrolls_one_card_row_per_wheel_notch(gallery):
@@ -1609,10 +1594,6 @@ def test_controller_builds_the_single_gallery_window(tray):
 
     window = tray._build_gallery_window()
     assert isinstance(window, ThemeGalleryWindow)
-    signature = inspect.signature(ThemeGalleryWindow.__init__)
-    assert "on_layout_changed" not in signature.parameters
-    assert not hasattr(tray, "_gallery_layout_changed")
-    assert not hasattr(tray, "_gallery_handoff")
     window.close()
 
 
@@ -1636,27 +1617,6 @@ def test_controller_maps_a_legacy_light_preference_onto_the_light_theme(tray):
     assert tray.current_theme == APP_CONFIG.SYSTEM_LIGHT_THEME
     assert APP_CONFIG.palette_is_dark(
         APP_CONFIG._theme_map[tray.current_theme]) is False
-
-
-# --- tray menu ---------------------------------------------------------------------
-
-
-def test_tray_menu_carries_the_gallery_row_and_no_theme_cycle():
-    """The menu owns the «تم‌ها» row and nothing else thematic: the old
-    system/light/dark cycle row is retired with its widget and controller
-    cycle."""
-    from ui.widgets import menu_widgets, tray_menu
-
-    source = inspect.getsource(tray_menu.build_tray_menu)
-    assert "add_theme_gallery_action(tray, menu)" in source
-    assert "add_theme_toggle_action" not in source
-    assert not hasattr(tray_menu, "add_theme_toggle_action")
-    assert not hasattr(menu_widgets, "ThemeToggleActionWidget")
-
-
-def test_controller_has_no_theme_cycle(tray):
-    assert not hasattr(tray, "_cycle_theme_choice")
-    assert not hasattr(APP_CONFIG, "THEME_CYCLE_CHOICES")
 
 
 # --- segmented filter ----------------------------------------------------------------

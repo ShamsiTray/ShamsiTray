@@ -1,15 +1,157 @@
-"""A reminder list keeps its viewport anchor through row changes."""
+"""Reminder rows beside the scrollbar: reachable controls, fitted width, and a stable viewport anchor."""
 
 import datetime
 
-from PySide6.QtCore import QPoint, Qt
+import jdatetime
+from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtGui import QColor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from tests.test_round15_g2_scrollbar import _items
+from config import APP_CONFIG
+from core.reminder_engine import CollapsedDue
 from tests.test_reminder_wiring import (FAKE_NOW, FAKE_TODAY, _due_event,
                                         _snooze_by_menu, make_tray)  # noqa: F401
 from ui.widgets.reminder_card import ReminderCard, SnoozeConfirmation
+from utils.ui_helpers import scrollbar_stylesheet
+
+
+def _items(count):
+    day = jdatetime.date.today()
+    now = datetime.datetime.combine(day.togregorian(), datetime.time(9))
+    return now, [
+        CollapsedDue(f"event-{i}", day, f"Reminder {i}", now, 0, (f"event-{i}",))
+        for i in range(count)
+    ]
+
+
+def _rect_in(widget, ancestor):
+    return QRect(widget.mapTo(ancestor, QPoint()), widget.size())
+
+
+def test_scrolled_card_reserves_space_for_its_row_actions(qtbot):
+    card = ReminderCard()
+    qtbot.addWidget(card)
+    now, items = _items(10)
+    card.reconcile(items, now)
+    card.show()
+    QApplication.processEvents()
+    scroll = card.rows_scroll
+    bar = scroll.verticalScrollBar()
+    qtbot.waitUntil(lambda: bar.isVisible() and bar.maximum() > 0)
+    viewport = _rect_in(scroll.viewport(), card)
+    rail = _rect_in(bar, card)
+    received = []
+    card.acknowledge_requested.connect(received.append)
+    for row in card._rows:
+        scroll.ensureWidgetVisible(row, 0, 0)
+        QApplication.processEvents()
+        for button in (row.ack_button, row.snooze_button, row.jump_button):
+            bounds = _rect_in(button, card)
+            assert viewport.contains(bounds)
+            assert not rail.intersects(bounds)
+        QTest.mouseClick(row.ack_button, Qt.MouseButton.LeftButton)
+        assert received[-1] == list(row.ids)
+    assert len(received) == 10
+    assert viewport.left() - rail.right() - 1 >= 4
+    assert bar.styleSheet() == scrollbar_stylesheet(APP_CONFIG.get_current_palette())
+
+
+def test_short_card_has_no_scrollbar_or_extra_gap(qtbot):
+    card = ReminderCard()
+    qtbot.addWidget(card)
+    now, items = _items(3)
+    card.reconcile(items, now)
+    card.show()
+    QApplication.processEvents()
+    scroll = card.rows_scroll
+    assert scroll.verticalScrollBar().maximum() == 0
+    assert not scroll.verticalScrollBar().isVisible()
+    assert scroll.viewport().geometry() == scroll.rect()
+    viewport = _rect_in(scroll.viewport(), card)
+    assert all(viewport.contains(_rect_in(row.ack_button, card)) for row in card._rows)
+
+
+def test_scrollbar_gap_follows_remove_and_add(qtbot):
+    card = ReminderCard()
+    qtbot.addWidget(card)
+    now, all_items = _items(10)
+    active = list(all_items)
+    card.reconcile(active, now)
+    card.show()
+    QApplication.processEvents()
+
+    def remove(ids):
+        active[:] = [item for item in active if item.ids != tuple(ids)]
+        card.reconcile(active, now)
+
+    card.acknowledge_requested.connect(remove)
+    for _ in range(7):
+        QTest.mouseClick(card._rows[0].ack_button, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+    assert len(active) == 3
+    qtbot.waitUntil(lambda: card.rows_scroll.verticalScrollBar().maximum() == 0)
+    assert card.rows_scroll.viewport().geometry() == card.rows_scroll.rect()
+    card.reconcile(all_items, now)
+    qtbot.waitUntil(lambda: card.rows_scroll.verticalScrollBar().maximum() > 0)
+    rail = _rect_in(card.rows_scroll.verticalScrollBar(), card)
+    viewport = _rect_in(card.rows_scroll.viewport(), card)
+    assert viewport.left() - rail.right() - 1 >= 4
+
+
+def _assert_rows_fit(card):
+    viewport = card.rows_scroll.viewport()
+    for row in card._rows:
+        rect = _rect_in(row, viewport)
+        assert rect.left() >= 0
+        assert rect.right() < viewport.width()
+        assert abs(rect.left() - (viewport.width() - 1 - rect.right())) <= 1
+
+
+def _assert_both_border_edges_paint(row):
+    image = row.grab().toImage()
+    ink = QColor(APP_CONFIG.current_palette["CALENDAR_BORDER_COLOR"]).rgb()
+    guard = max(3, round(3 * image.devicePixelRatio()))
+    middle = range(image.height() // 3, 2 * image.height() // 3)
+    assert any(image.pixel(x, y) == ink for x in range(guard) for y in middle)
+    assert any(image.pixel(x, y) == ink
+               for x in range(image.width() - guard, image.width()) for y in middle)
+
+
+def test_rows_refit_in_the_same_pass_as_scrollbar_transitions(qtbot):
+    card = ReminderCard()
+    qtbot.addWidget(card)
+    now, all_items = _items(10)
+    active = list(all_items)
+    card.reconcile(active, now)
+    card.show()
+    QApplication.processEvents()
+    initial_width = card.width()
+
+    def remove(ids):
+        active[:] = [item for item in active if item.ids != tuple(ids)]
+        card.reconcile(active, now)
+
+    card.acknowledge_requested.connect(remove)
+    _assert_rows_fit(card)
+    for count in range(9, 1, -1):
+        row = card._rows[-1]
+        card.rows_scroll.ensureWidgetVisible(row, 0, 0)
+        QApplication.processEvents()
+        QTest.mouseClick(row.ack_button, Qt.MouseButton.LeftButton)
+        assert len(card._rows) == count
+        assert card.width() == initial_width
+        _assert_rows_fit(card)
+        QApplication.processEvents()
+        _assert_rows_fit(card)
+        if count == 5:
+            _assert_both_border_edges_paint(card._rows[0])
+    for count in range(3, 11):
+        card.reconcile(all_items[:count], now)
+        assert card.width() == initial_width
+        _assert_rows_fit(card)
+        QApplication.processEvents()
+        _assert_rows_fit(card)
 
 
 def _top_visible(card):

@@ -131,7 +131,7 @@ def rewrites_for(slug: str, name: str) -> list:
         Rewrite("tests/test_package_portable.py",
                 'match="ShamsiTray.exe"',
                 f'match="{name}.exe"'),
-        Rewrite("tests/test_f12_wording_and_data.py",
+        Rewrite("tests/test_wording_and_data.py",
                 'archive.writestr("ShamsiTray.exe", b"stub")',
                 'archive.writestr(pc.APP_EXE_NAME, b"stub")'),
     ]
