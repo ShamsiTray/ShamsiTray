@@ -705,3 +705,31 @@ def test_describe_gregorian_distance_clamps_to_the_last_valid_day():
 def test_year_range_hint_can_show_latin_digits_for_gregorian_surfaces():
     assert year_range_hint(1200, 1600) == "سال باید بین ۱۲۰۰ تا ۱۶۰۰ باشد"
     assert year_range_hint(1821, 2221, persian_digits=False) == "سال باید بین 1821 تا 2221 باشد"
+
+# --- jdatetime leap parity ------------------------------------------------------
+
+@pytest.mark.parametrize("year,leap", [
+    (1502, True),
+    (1503, False),
+    (1568, True),
+    (1569, False),
+])
+def test_jalali_leap_years_agree_with_jdatetime_far_from_today(year, leap):
+    """jdatetime's arithmetic-cycle boundary years: 1502 and 1568 are leap,
+    1503 and 1569 are not. Pin both the helper and jdatetime's own answer so a
+    jdatetime bump that changes the cycle fails here instead of silently
+    shifting Esfand lengths."""
+    if leap:
+        jdatetime.date(year, 12, 30)
+    else:
+        with pytest.raises(ValueError):
+            jdatetime.date(year, 12, 30)
+    assert is_jalali_leap_year(year) is leap
+    assert days_in_jalali_month(year, 12) == (30 if leap else 29)
+
+
+def test_esfand_30_of_1502_is_a_real_date():
+    esfand_30 = jdatetime.date(1502, 12, 30)
+    assert esfand_30.year == 1502 and esfand_30.month == 12 and esfand_30.day == 30
+    assert jdatetime.date.fromgregorian(date=esfand_30.togregorian()) == esfand_30
+    assert days_in_jalali_month(1503, 12) == 29
