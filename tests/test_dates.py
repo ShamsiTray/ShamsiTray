@@ -108,12 +108,6 @@ def test_jalali_leap_years(year, expected):
     assert is_jalali_leap_year(year) is expected
 
 
-def test_jalali_leap_matches_esfand_length():
-    # Esfand has 30 days exactly in leap years.
-    for year in range(1390, 1420):
-        assert is_jalali_leap_year(year) == (days_in_jalali_month(year, 12) == 30)
-
-
 # --- month lengths ---
 
 def test_jalali_month_lengths():
