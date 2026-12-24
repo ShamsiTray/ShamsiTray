@@ -41,11 +41,11 @@ jobs:
     # this asks the one question it cannot see - is the tag that version?
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
 
@@ -76,7 +76,7 @@ jobs:
       # otherwise try to resolve the tag through a local git repo it does not
       # have ("fatal: not a git repository"), which is why every gh call here
       # names --repo; that also keeps no credentials on the runner's disk.
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: release-assets
           path: dist
@@ -251,7 +251,7 @@ jobs:
     needs: publish
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: main
 
