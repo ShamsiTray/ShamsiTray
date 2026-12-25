@@ -530,6 +530,8 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  MarkerPath: String;
 begin
   if CurUninstallStep = usPostUninstall then
   begin
@@ -544,6 +546,17 @@ begin
       RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\ShamsiTray');
       // Current user data: JSON settings, events, holiday store, logs
       DelTree(ExpandConstant('{localappdata}\ShamsiTray'), True, True, True);
+    end
+    else
+    begin
+      // Retained data outlives the installation: mark it so the next install's
+      // first boot seeds update bookkeeping from the running version instead
+      // of announcing an update the old copy never ran. The app consumes and
+      // deletes this file (Config.UNINSTALLED_MARKER_NAME).
+      MarkerPath := ExpandConstant('{localappdata}\{#MyAppName}\uninstalled.flag');
+      if DirExists(ExtractFileDir(MarkerPath)) then
+        if not SaveStringToFile(MarkerPath, 'retained', False) then
+          Log('Could not write the uninstall marker at ' + MarkerPath);
     end;
 
     // Clean up the installation directory without erasing anything the

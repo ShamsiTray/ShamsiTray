@@ -500,6 +500,32 @@ def pending_installer_matches(settings, running_version: str) -> bool:
                 and _same_version(running_version, target))
 
 
+def discard_pending_installer(settings) -> None:
+    """Forget a retained pending-installer pair without announcing an update.
+
+    A fresh installation over retained data inherits the previous copy's
+    bookkeeping, including a setup path/target left behind by an install that
+    was uninstalled before the boot could prove it. The pair must never make
+    this boot claim an update, so it is cleared together. The payload is only
+    removed when it still sits inside the machine temp dir, through the same
+    containment rule ``clear_applied_installer`` uses.
+    """
+    path_value, target = _pending_installer(settings)
+    if not path_value and not target:
+        return
+    payload = pc.contained_temp_file(path_value) if path_value else None
+    if payload is not None:
+        try:
+            payload.unlink()
+        except OSError as e:
+            logger.warning("Could not remove the stale installer at %s: %s",
+                           payload, e)
+        else:
+            logger.info("Removed the stale installer payload at %s.", payload)
+    settings.setValue(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY, "")
+    settings.setValue(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY, "")
+
+
 def clear_applied_installer(settings, running_version: str) -> str:
     """Remove the setup file a completed install was run from, and forget it.
 

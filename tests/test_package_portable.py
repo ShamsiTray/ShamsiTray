@@ -21,6 +21,7 @@ import pytest
 
 import portable_common as pc
 import updater_main as um
+from config import APP_CONFIG
 from core.update_checker import (INSTALLER_ASSET_PREFIX, INSTALLER_ASSET_SUFFIX,
                                  _find_update_asset)
 
@@ -742,6 +743,19 @@ def test_the_installer_asset_name_is_what_the_update_checker_matches():
         {"tag_name": f"v{version}", "assets": [{"name": asset_name}]},
         INSTALLER_ASSET_PREFIX, INSTALLER_ASSET_SUFFIX)
     assert found is not None and found["name"] == asset_name
+
+
+def test_the_uninstaller_marks_retained_data_using_the_config_filename():
+    """A retained store after uninstall must make the next install's first
+    boot a fresh baseline: SetupScript.iss writes the marker only in the
+    keep-settings branch, under the filename Config consumes."""
+    iss_text = (Path(__file__).resolve().parent.parent / "build"
+                / "SetupScript.iss").read_text(encoding="utf-8")
+    assert f"\\{APP_CONFIG.UNINSTALLED_MARKER_NAME}" in iss_text
+    keep_branch = iss_text.split("  // Check if user wants to remove settings and data", 1)[1]
+    keep_branch = keep_branch.split("  // Clean up the installation directory", 1)[0]
+    assert "else" in keep_branch and "SaveStringToFile" in keep_branch
+    assert "ShouldRemoveSettings()" in keep_branch
 
 
 def test_the_start_menu_holds_only_the_app_shortcut():

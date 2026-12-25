@@ -30,7 +30,8 @@ from utils.logger import install_qt_message_handler, setup_logging
 from utils.settings_migration import migrate_from_registry
 from utils.stylesheet_guard import install_stylesheet_guard
 from core.app_controller import SystemTrayIcon
-from core.update_checker import (clear_applied_installer, is_newer_version,
+from core.update_checker import (clear_applied_installer,
+                                 discard_pending_installer, is_newer_version,
                                  pending_installer_matches)
 from ui.widgets.confirm_dialog import ConfirmDialog
 from ui.windows.tutorial_window import TutorialWindow
@@ -560,6 +561,27 @@ def main():
             logger.warning("Could not signal updater readiness.")
     for title, message, kwargs in pending_notices:
         ConfirmDialog.notify(None, title, message, **kwargs)
+
+    # The uninstaller leaves this marker when the user keeps their data. The
+    # next installation is a fresh start for update bookkeeping: seed the
+    # baseline and forget any pending installer, so retained data neither
+    # announces an update the old copy never ran nor lets a stale pending
+    # pair claim one. The writes land before the marker is removed, so a crash
+    # in between repeats this reset instead of letting an old baseline
+    # announce on the next boot.
+    uninstalled_marker = (APP_CONFIG.USER_DATA_DIR
+                          / APP_CONFIG.UNINSTALLED_MARKER_NAME)
+    if uninstalled_marker.is_file():
+        settings.setValue(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY,
+                          APP_CONFIG.APP_VERSION)
+        discard_pending_installer(settings)
+        try:
+            uninstalled_marker.unlink()
+        except OSError as e:
+            logger.warning("Could not remove the uninstall marker at %s: %s",
+                           uninstalled_marker, e)
+        logger.info("Retained data from an uninstalled copy: seeded update "
+                    "baseline %s.", APP_CONFIG.APP_VERSION)
 
     # A portable update's own boot. The handoff note was written before the
     # previous copy quit, and only a boot already running the note's target

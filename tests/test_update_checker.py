@@ -32,6 +32,7 @@ from core.update_checker import (APP_STATE_CURRENT, APP_STATE_FAILED,
                                  _content_range_start, _find_update_asset,
                                  classify_network_failure,
                                  clear_applied_installer, digest_hex,
+                                 discard_pending_installer,
                                  is_newer_version, is_prerelease_tag,
                                  is_safe_download_url, is_valid_sha256,
                                  parse_release_feed, rate_limit_wait,
@@ -1112,6 +1113,70 @@ def test_an_unrecorded_boot_reads_nothing(tmp_path, monkeypatch):
     settings = _DictSettings()
 
     assert clear_applied_installer(settings, "1.4.5") == ""
+    assert settings.values == {}
+
+
+def test_discarding_a_retained_installer_clears_the_pair_and_temp_payload(
+        tmp_path, monkeypatch):
+    """A fresh installation over retained data inherits update bookkeeping
+    from the old copy; nothing it names may become an announcement, and a
+    payload still inside the temp dir is cleaned up silently."""
+    settings, payload = _recorded_installer(tmp_path, monkeypatch)
+
+    discard_pending_installer(settings)
+
+    assert not payload.exists()
+    assert not settings.value(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
+    assert not settings.value(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY)
+
+
+def test_discarding_an_installer_outside_the_temp_dir_only_forgets_it(
+        tmp_path, monkeypatch):
+    import core.update_checker as update_checker_module
+
+    temp = tmp_path / "Temp"
+    temp.mkdir()
+    monkeypatch.setattr(update_checker_module.tempfile, "gettempdir",
+                        lambda: str(temp))
+    outside = tmp_path / "elsewhere" / "ShamsiTraySetup-1.4.5.exe"
+    outside.parent.mkdir()
+    outside.write_bytes(b"MZ-setup")
+    settings = _DictSettings({
+        APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY: str(outside),
+        APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY: "1.4.5",
+    })
+
+    discard_pending_installer(settings)
+
+    assert outside.is_file()
+    assert not settings.value(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
+    assert not settings.value(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY)
+
+
+def test_discarding_an_unremovable_installer_still_clears_the_pair(
+        tmp_path, monkeypatch):
+    settings, payload = _recorded_installer(tmp_path, monkeypatch)
+    real_unlink = type(payload).unlink
+
+    def refusing_unlink(self, *args, **kwargs):
+        if self.name == payload.name:
+            raise PermissionError("still running")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(payload), "unlink", refusing_unlink)
+
+    discard_pending_installer(settings)
+
+    assert payload.is_file()
+    assert not settings.value(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
+    assert not settings.value(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY)
+
+
+def test_discarding_an_unrecorded_installer_writes_nothing():
+    settings = _DictSettings()
+
+    discard_pending_installer(settings)
+
     assert settings.values == {}
 
 
