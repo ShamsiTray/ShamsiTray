@@ -453,6 +453,30 @@ def test_launch_uses_a_working_directory_outside_the_app_tree(
     assert not Path(cwd).resolve().is_relative_to(app_dir.resolve())
 
 
+def test_launch_sanitizes_pyinstaller_state_from_the_environment(
+        tree, monkeypatch):
+    """The onefile updater must not inherit this frozen app's PyInstaller
+    bootstrap state: its `_PYI_*` vars and reset marker would make the updater
+    resolve its runtime from the app's extraction folder."""
+    app_dir, zip_path, _ = tree
+    seen = {}
+
+    def fake_popen(argv, **kwargs):
+        seen.update(kwargs)
+        return object()
+
+    monkeypatch.setenv("_PYI_APPLICATION_HOME_DIR", r"C:\app\_internal")
+    monkeypatch.setenv("PYINSTALLER_RESET_ENVIRONMENT", "0")
+    monkeypatch.setattr(portable_update.subprocess, "Popen", fake_popen)
+    portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1",
+                                     pc.sha256_file(zip_path))
+
+    env = seen["env"]
+    assert "_PYI_APPLICATION_HOME_DIR" not in env
+    assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+    assert env == pc.sanitized_launch_env()
+
+
 def test_a_temp_folder_inside_the_app_tree_refuses(tree, monkeypatch):
     """An updater launched from a temp folder inside the app tree cannot let
     the app folder be renamed: refusing before anything is staged leaves the
