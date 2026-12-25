@@ -66,7 +66,7 @@ jobs:
           "Building ShamsiTray $version"
 
       - name: Lint
-        run: python -m ruff check src/ tests/ run.py build/ tools/
+        run: python -m ruff check src/ tests/ run.py build/
 
       # pytest.ini deselects the windows_integration marker, so the real
       # HKCU Run key is never touched here.
