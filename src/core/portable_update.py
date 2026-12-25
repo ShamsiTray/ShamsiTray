@@ -67,9 +67,11 @@ def _launch(argv: list) -> subprocess.Popen:
     """Call-through seam for tests (the one Popen the app side makes)."""
     # Launch from outside the app tree: on Windows a process's current
     # directory stays locked against rename, and the updater must be able to
-    # rename app_dir once the tray exits.
+    # rename app_dir once the tray exits. The sanitized env keeps this frozen
+    # app's PyInstaller state from leaking into the onefile updater.
     return subprocess.Popen(argv, creationflags=_LAUNCH_CREATIONFLAGS,
-                            cwd=pc.shared_temp_dir())
+                            cwd=pc.shared_temp_dir(),
+                            env=pc.sanitized_launch_env())
 
 
 def _destination_state(path: Path):
