@@ -1658,7 +1658,8 @@ def test_download_falls_back_when_the_size_probe_is_refused(http_server, checker
 
 
 def test_cancel_download_stops_every_segment(http_server, checker, qtbot, tmp_path):
-    """Cancel covers the whole pool: nothing saved and no spent .part left."""
+    """Stopping covers the whole pool: the complete ranges from zero survive
+    as a contiguous prefix, and the next attempt resumes from it."""
     handler, base = http_server
     handler.range_support = True
     hold = threading.Event()
@@ -1683,7 +1684,19 @@ def test_cancel_download_stops_every_segment(http_server, checker, qtbot, tmp_pa
 
     assert failed == ["canceled"]
     assert not destination.exists()
+    assert part.exists()
+    assert part.stat().st_size == 5 * _SEGMENT_SPAN
+    assert part.read_bytes() == payload[:5 * _SEGMENT_SPAN]
+
+    handler.hold_range_start = None
+    with qtbot.waitSignal(checker.update_downloaded, timeout=20000) as blocker:
+        checker.download_update(f"{base}/installer.exe", destination,
+                                hashlib.sha256(payload).hexdigest())
+    assert blocker.args == [str(destination), "",
+                            hashlib.sha256(payload).hexdigest()]
+    assert destination.read_bytes() == payload
     assert not part.exists()
+    assert handler.request_headers[-1].get("Range") == f"bytes={5 * _SEGMENT_SPAN}-"
 
 
 def test_a_failed_segment_keeps_the_contiguous_prefix_a_retry_resumes(http_server, checker, qtbot, tmp_path):
@@ -1726,9 +1739,95 @@ def test_a_failed_segment_keeps_the_contiguous_prefix_a_retry_resumes(http_serve
     assert handler.request_headers[-1].get("Range") == f"bytes={5 * _SEGMENT_SPAN}-"
 
 
+def test_stopping_mid_download_keeps_the_prefix_the_next_attempt_resumes(
+        checker, qtbot, tmp_path):
+    """Explicit stop keeps the bytes already received, and the next attempt
+    continues them with Range instead of starting over."""
+    payload = b"0123456789abcdef" * 4000
+    cut = 40000
+    started = threading.Event()
+    release = threading.Event()
+    seen_ranges = []
+
+    class StopMidBody(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+
+        def do_GET(self):
+            range_header = self.headers.get("Range")
+            seen_ranges.append(range_header)
+            if range_header:
+                span = _range_span(range_header, len(payload))
+                if span:
+                    start, end = span
+                    self.send_response(206)
+                    self.send_header(
+                        "Content-Range",
+                        f"bytes {start}-{end}/{len(payload)}")
+                    self.send_header("Content-Length", str(end - start + 1))
+                    self.end_headers()
+                    self.wfile.write(payload[start:end + 1])
+                    return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            if started.is_set():
+                self.wfile.write(payload)
+                return
+            self.wfile.write(payload[:cut])
+            self.wfile.flush()
+            started.set()
+            release.wait(timeout=30)
+
+        def log_message(self, *args):
+            pass
+
+        def handle_error(self, request, client_address):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), StopMidBody)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    destination = tmp_path / "ShamsiTraySetup-99.0.0.exe"
+    part = destination.with_name(destination.name + ".part")
+    failed = []
+    checker.download_failed.connect(lambda reason: failed.append(reason))
+    base = f"http://127.0.0.1:{server.server_address[1]}/installer.exe"
+    try:
+        checker.download_update(
+            base, destination, hashlib.sha256(payload).hexdigest())
+        qtbot.waitUntil(
+            lambda: started.is_set() and part.exists()
+            and part.stat().st_size >= cut, timeout=15000)
+        checker.cancel_download()
+        qtbot.waitUntil(lambda: bool(failed), timeout=10000)
+
+        assert failed == ["canceled"]
+        assert not destination.exists()
+        assert part.exists()
+        kept = part.read_bytes()
+        assert payload.startswith(kept)
+        assert len(kept) == cut
+
+        with qtbot.waitSignal(checker.update_downloaded, timeout=15000) as blocker:
+            checker.download_update(
+                base, destination, hashlib.sha256(payload).hexdigest())
+        assert blocker.args == [str(destination), "",
+                                hashlib.sha256(payload).hexdigest()]
+        assert destination.read_bytes() == payload
+        assert not part.exists()
+        assert seen_ranges[-1] == f"bytes={len(kept)}-"
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+
+
 def test_cancel_download_aborts_and_cleans_up(http_server, checker, qtbot, tmp_path):
-    """A cancel while the server is stalled yields download_failed('canceled'),
-    no destination file and no stray .part."""
+    """A stop before any byte arrives yields download_failed('canceled')
+    and leaves no empty .part behind."""
     handler, base = http_server
     gate = threading.Event()
     release = threading.Event()
