@@ -1724,3 +1724,49 @@ def test_main_does_not_double_announce_a_handoff_proven_update(
     assert len(_update_notices(stubbed)) == 1
     assert "بروزرسانی شد" in _update_notices(stubbed)[0][0][2]
 
+
+def test_main_treats_a_reinstall_over_retained_data_as_a_fresh_install(
+        stubbed, monkeypatch, tmp_path):
+    """Uninstalling without removing the data leaves the update marker; the
+    next install must seed its own version instead of claiming the app just
+    updated, and must forget a stale pending installer without losing any of
+    the retained preferences."""
+    import core.update_checker as update_checker_module
+    from utils.json_settings import JsonSettings
+
+    temp = tmp_path / "Temp"
+    temp.mkdir()
+    monkeypatch.setattr(update_checker_module.tempfile, "gettempdir",
+                        lambda: str(temp))
+    stale_payload = temp / "ShamsiTraySetup-9.9.9.exe"
+    stale_payload.write_bytes(b"MZ-setup")
+    monkeypatch.setattr(APP_CONFIG, "APP_VERSION", "9.9.9")
+
+    settings_path = Path(APP_CONFIG.SETTINGS_FILE_PATH)
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    stored = JsonSettings(settings_path)
+    stored.setValue(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY, "1.4.0")
+    stored.setValue(APP_CONFIG.CURRENT_THEME_CHOICE_SETTING_KEY,
+                    "catppuccin_latte")
+    stored.setValue(APP_CONFIG.TUTORIAL_SHOWN_SETTING_KEY, True)
+    stored.setValue(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY,
+                    str(stale_payload))
+    stored.setValue(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY, "9.9.9")
+    marker = APP_CONFIG.USER_DATA_DIR / APP_CONFIG.UNINSTALLED_MARKER_NAME
+    marker.write_text("retained", encoding="utf-8")
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    assert _update_notices(stubbed) == []
+    reloaded = JsonSettings(settings_path)
+    assert reloaded.value(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY) == "9.9.9"
+    assert (reloaded.value(APP_CONFIG.CURRENT_THEME_CHOICE_SETTING_KEY)
+            == "catppuccin_latte")
+    assert (reloaded.value(APP_CONFIG.TUTORIAL_SHOWN_SETTING_KEY, False,
+                           type=bool) is True)
+    assert not reloaded.value(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
+    assert not reloaded.value(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY)
+    assert not stale_payload.exists()
+    assert not marker.exists()
+

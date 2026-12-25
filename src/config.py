@@ -124,6 +124,11 @@ class Config:
     SETTINGS_FILE_PATH = USER_DATA_DIR / 'settings.json'
     USER_EVENTS_FILE_PATH = USER_DATA_DIR / 'user_events.json'
     HOLIDAYS_STORE_PATH = USER_DATA_DIR / 'holidays.json'
+    # Written by the uninstaller when the user keeps their data, and consumed
+    # by the next install's first boot: retained data must seed a fresh
+    # installation's update baseline rather than announce an update the old
+    # install never ran. SetupScript.iss writes the same filename.
+    UNINSTALLED_MARKER_NAME = 'uninstalled.flag'
 
     def ensure_user_data_dirs(self) -> bool:
         """Create the user data directories if missing. Returns True when present."""
