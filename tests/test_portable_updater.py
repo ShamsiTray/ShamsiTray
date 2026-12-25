@@ -600,61 +600,70 @@ def test_a_failed_run_leaves_no_staging_tree(staged, failing_call):
     assert not staged.stage_path().exists(), "the staging tree must not linger"
 
 
-def test_a_held_folder_is_reported_as_in_use(staged):
-    """A folder another program holds (Windows' sharing violation) is the
-    ordinary cause, and the report names it plainly: the raw WinError text
-    stays in the log, the user reads what to close."""
+@pytest.mark.parametrize("winerror", [5, 32, 33])
+def test_a_blocked_folder_is_reported_as_possibly_in_use(staged, winerror):
+    """A folder move refused by a hold can arrive as access denied (5) just as
+    often as a sharing/lock violation (32/33), so all three word the cause as
+    possibly held or denied, name what to close, and keep the raw WinError and
+    paths in the log only."""
+    raw_path = "C:/private/ShamsiTray"
     error = PermissionError(
-        13, "The process cannot access the file because it is being used by "
-            "another process")
-    error.winerror = 32
+        13, f"Access is denied: {raw_path} -> {raw_path}.old")
+    error.winerror = winerror
     staged.patch_rename_to_fail_on({1}, error=error)
 
     assert staged.run() == um.FAILED_RESTORED_EXIT
 
     text = staged.box_text()
-    assert "another program is using it" in text
-    assert "Close any window" in text
+    assert "Windows refused to move the app folder" in text
+    assert "another program may have the app folder open" in text
+    assert "or Windows denied access" in text
+    for holder in ("File Explorer", "terminal", "archive tool",
+                   "antivirus scan"):
+        assert holder in text
+    assert "Close anything using that folder" in text
+    assert "open ShamsiTray and check for updates again" in text
     assert "WinError" not in text
+    assert raw_path not in text
     assert "Nothing was moved" in text
     assert not staged.stage_path().exists()
 
-
-def test_access_denied_is_not_reported_as_a_folder_in_use(staged):
-    """A permissions refusal (ERROR_ACCESS_DENIED) is a different problem:
-    telling the user another program holds the folder would send them closing
-    windows that were never the cause."""
-    error = PermissionError(13, "Access is denied")
-    error.winerror = 5
-    staged.patch_rename_to_fail_on({1}, error=error)
-
-    assert staged.run() == um.FAILED_RESTORED_EXIT
-
-    text = staged.box_text()
-    assert "another program is using it" not in text
-    assert "Close any window" not in text
-    assert "Access is denied" in text  # the technical cause still names itself
+    log = (staged.tmp / "updater.log").read_text(encoding="utf-8")
+    assert f"[WinError {winerror}]" in log
+    assert raw_path in log
+    assert "nothing had been moved" in log
 
 
-def test_a_mid_swap_sharing_failure_still_reverses_and_cleans_up(staged):
+@pytest.mark.parametrize("winerror", [5, 32, 33])
+def test_a_mid_swap_blocked_folder_still_reverses_and_cleans_up(staged,
+                                                               winerror):
     """The reported shape when the hold bites on a later move: the app folder
     already retired to the backup, then the lift is refused. The previous
     version comes back, the staging tree does not survive, and the report
-    names the holder instead of a raw WinError."""
-    error = PermissionError(13, "in use")
-    error.winerror = 32
+    names the possible holder instead of a raw WinError."""
+    raw_path = "C:/private/ShamsiTray"
+    error = PermissionError(13, f"Access is denied: {raw_path}")
+    error.winerror = winerror
     before = staged.snapshot()
     staged.patch_rename_to_fail_on({2}, error=error)
 
     assert staged.run() == um.FAILED_RESTORED_EXIT
 
     text = staged.box_text()
-    assert "another program is using it" in text
+    assert "another program may have the app folder open" in text
+    assert "or Windows denied access" in text
     assert "back in place" in text
+    assert "Close anything using that folder" in text
+    assert "open ShamsiTray and check for updates again" in text
     assert "WinError" not in text
+    assert raw_path not in text
     assert staged.snapshot() == before
     assert not staged.stage_path().exists()
     assert not staged.backup_path().exists()
+
+    log = (staged.tmp / "updater.log").read_text(encoding="utf-8")
+    assert f"[WinError {winerror}]" in log
+    assert raw_path in log
 
 
 def test_rollback_failure_names_the_manual_recovery(staged):
