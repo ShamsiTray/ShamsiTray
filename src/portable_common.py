@@ -886,7 +886,7 @@ def record_boot_failure(text: str) -> Optional[Path]:
 # the updater's worst honest run on a slow stick: the ~100 MB digest
 # re-verify and the staged-tree extract (tens of seconds each), the pid wait
 # (updater_main's PARENT_EXIT_TIMEOUT_MS is 30 s), then the swap and the
-# 2 s launch confirm. A record the updater already settled (state=failed,
+# 30 s launch confirm. A record the updater already settled (state=failed,
 # or a temp copy gone or outside the tempdir) is never live and never waits.
 APPLY_LIVENESS_CAP_S = 180.0
 APPLY_SETTLE_POLL_S = 0.15

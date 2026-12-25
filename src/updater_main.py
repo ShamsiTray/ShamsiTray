@@ -85,11 +85,11 @@ _SHARING_WINERRORS = (32, 33)
 _IN_USE_ADVICE = ("Close any window, editor or antivirus scan that is using "
                   "that folder, then check for updates again.")
 
-# A relaunched tray app is proven when it is still alive this long after
-# Popen. Any exit within the window is a failed boot and rolls back - the
-# one sanctioned exception (the single-instance contention code) is stated
-# in _launch_confirmed.
-LAUNCH_CONFIRM_MS = 2_000
+# A relaunched tray app is proven when it writes the readiness file after its
+# startup checks and tray show. Cold starts can take several seconds (first
+# run and slow antivirus scans longer), so a 2 s window rolled back healthy
+# updates; allow 30 s while still treating any exit as an immediate failure.
+LAUNCH_CONFIRM_MS = 30_000
 _LAUNCH_POLL_INTERVAL_S = 0.05
 _TERMINATE_WAIT_S = 2.0
 

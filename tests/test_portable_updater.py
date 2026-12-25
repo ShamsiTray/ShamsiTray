@@ -852,6 +852,22 @@ def test_contention_exit_is_refused_and_left_applied_without_rollback(staged):
     assert staged.read_back_record()["state"] == "failed"
 
 
+def test_a_slow_boot_confirming_readiness_after_two_seconds_is_accepted(
+        tmp_path, monkeypatch):
+    """A healthy cold start can exceed two seconds; the confirm window must
+    wait long enough for the readiness signal instead of rolling it back."""
+    now = [0.0]
+    monkeypatch.setattr(um.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        um.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    monkeypatch.setattr(um.pc, "update_ready_confirmed",
+                        lambda token: now[0] >= 5.0)
+    monkeypatch.setattr(um, "_log_path", lambda: tmp_path / "updater.log")
+
+    assert um._launch_confirmed(FakeProc(rc=None), "0" * 32) is None
+    assert now[0] >= 5.0
+
+
 def test_a_surviving_boot_that_never_confirms_readiness_rolls_back(staged):
     """The readiness file is the boot signal: a process that stays alive
     without writing it is stuck in or before startup, so the swap rolls
