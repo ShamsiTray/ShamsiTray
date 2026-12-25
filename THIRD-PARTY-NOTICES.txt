@@ -2,7 +2,7 @@ ShamsiTray - third-party notices
 ================================
 
 This application bundles the Qt 6 runtime libraries (Qt 6.12.x), provided
-through PySide6-Essentials 6.12.0:
+through PySide6-Essentials 6.12.1:
 
     https://pypi.org/project/PySide6-Essentials/
 
