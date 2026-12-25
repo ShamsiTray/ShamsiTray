@@ -19,7 +19,7 @@ Design notes:
   the transfer (``canceled``, wired by the controller to
   ``UpdateChecker.cancel_download``; the subsequent
   ``download_failed("canceled")`` is handled quietly there). Esc and
-  «ادامه در پسزمینه» collapse the card instead: the card is hidden, the
+  «ادامه در پس‌زمینه» collapse the card instead: the card is hidden, the
   transfer keeps streaming, and ``hide_requested`` lets the controller park a
   ``DownloadProgressBubble`` in the tray corner until the user clicks it.
   Esc used to abort, which made the one reflexive key on a window lose a
@@ -352,10 +352,10 @@ class DownloadUpdateDialog(HoverDriverMixin, FramelessDragMixin, QDialog):
 
     canceled = Signal()
     # A collapse, not a cancel: the card asks to be hidden while the download
-    # keeps running (Esc, «ادامه در پسزمینه»). Alt+F4 and «لغو» still abort.
+    # keeps running (Esc, «ادامه در پس‌زمینه»). Alt+F4 and «لغو» still abort.
     hide_requested = Signal()
 
-    HIDE_CAPTION = "ادامه در پسزمینه"
+    HIDE_CAPTION = "ادامه در پس‌زمینه"
 
     # The card's designed width; the layout's horizontal margins (20 + 20) are
     # the least a narrowed card keeps, so inner widgets never clip.
@@ -506,7 +506,7 @@ class DownloadUpdateDialog(HoverDriverMixin, FramelessDragMixin, QDialog):
         QDialog.reject(self)
 
     def reject(self):
-        """Esc and «ادامه در پسزمینه»: collapse, never abort.
+        """Esc and «ادامه در پس‌زمینه»: collapse, never abort.
 
         The transfer keeps streaming; the controller answers ``hide_requested``
         by hiding this card and parking the tray-corner bubble, which is the

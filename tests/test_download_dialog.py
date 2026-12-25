@@ -229,7 +229,7 @@ def test_alt_f4_aborts_the_running_download(qtbot):
 
 
 def test_the_collapse_button_is_the_way_out_of_the_way(qtbot):
-    """«ادامه در پسزمینه» is the card's own collapse control: accent-filled
+    """«ادامه در پس‌زمینه» is the card's own collapse control: accent-filled
     (the default read) beside the destructive «لغو», and it asks to hide
     rather than aborts; the controller owns the actual hide."""
     dialog = DownloadUpdateDialog("1.4.0")
@@ -238,6 +238,7 @@ def test_the_collapse_button_is_the_way_out_of_the_way(qtbot):
     QApplication.processEvents()
     assert dialog.hide_button.text() == DownloadUpdateDialog.HIDE_CAPTION
     assert dialog.hide_button.accessibleName() == DownloadUpdateDialog.HIDE_CAPTION
+    assert DownloadUpdateDialog.HIDE_CAPTION == "ادامه در پس\u200cزمینه"
     palette = APP_CONFIG.get_current_palette()
     assert palette["ACCENT_COLOR"] in dialog.hide_button.styleSheet()
     hidden, canceled = [], []
