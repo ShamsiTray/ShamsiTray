@@ -55,9 +55,8 @@ ShamsiTray is a Python PySide6 system-tray calendar app for Windows that display
       stylesheet_guard.py  # The one styling seam: an identical setStyleSheet never reaches Qt
       holiday_io.py      # Holiday data loading, versioned AppData store, atomic update swap
   assets/                # Icons, fonts, holidays.json, screenshots, welcome.gif
-  build/                 # PyInstaller config, Inno Setup script, version details, the release scripts
+  build/                 # PyInstaller config, Inno Setup script, version details, release scripts, update-test repo generator
   output/                # Local-only installer output (gitignored; released installers attached to GitHub)
-  tools/                 # Developer tools (make_update_test_repo.py: the derived repo that rehearses updates)
   tests/                 # pytest + pytest-qt suite (offscreen platform via tests/conftest.py)
   ruff.toml              # Ruff lint config (run by CI and locally)
   .github/workflows/     # ci.yml (gates on push/PR), windows.yml (the reusable gates + build + smoke tests), release.yml (tag-driven publish)
@@ -107,7 +106,7 @@ pytest
 | `build/setup_icon.py` | The one thing Inno cannot express: the app logo on the Setup while `unins000.exe` keeps Inno's own icon. Stamps the compiled SetupLdr's icon group, puts back the payload Windows' resource writer drops and re-points the `TSetupLdrOffsetTable` (RCDATA id 11111) - refusing any layout it does not recognise |
 | `build/build_progress.py` | Both release steps' console feedback: a weighted phase bar on stderr (one plain line per phase when the output is redirected) and `run_streaming`, which folds a build tool's output into a bounded tail while feeding the bar one pulse per line |
 | `build/freeze_app.py` | The freeze step without the GUI: translates `build/PyinstallerConfig.json` into PyInstaller's command line (refusing an option it does not know, or hand-written `manualArguments` a script cannot honour), runs the 4-way version gate first, and writes `output\ShamsiTray` - so a CI release and the auto-py-to-exe button freeze the same tree by construction |
-| `tools/make_update_test_repo.py` | Generates the derived repository that rehearses updates end to end: `git archive HEAD` into a folder, then the endpoint slug and app identity rewritten through counted exact-text substitutions (a pattern that no longer matches fails loudly), an initial commit on `main`, and optionally `gh repo create --push` |
+| `build/make_update_test_repo.py` | Generates the derived repository that rehearses updates end to end: `git archive HEAD` into a folder, then the endpoint slug and app identity rewritten through counted exact-text substitutions (a pattern that no longer matches fails loudly), an initial commit on `main`, and optionally `gh repo create --push` |
 | `.github/workflows/release.yml` | The tag-driven release: `v*` push builds, verifies the tag names `APP_VERSION`, publishes both assets with the matching `CHANGELOG.md` section at the tag as the release notes (or the `## [Unreleased]` section when the version heading is not there yet, falling back to GitHub's generated notes when neither has content) - accepting existing attachments only when their case-sensitive name, size and sha256 digest match the freshly built files, replacing mismatches with `--clobber`, re-verifying after upload, and on a failed upload re-reading the release and accepting it only when no asset problem remains - and then commits `update.json` to `main` from what the release actually carries (fetched fresh from `origin/main`, preserving a newer feed already there, and retrying fetch/reset/commit/push up to five times with backoff before failing loudly) - the app's static update feed (see `Config.APP_UPDATE_FEED_URL`); a `workflow_dispatch` dry run builds and smoke-tests without publishing |
 | `README.md` / `README.fa.md` | User-facing docs (English / Farsi) |
 | `pytest.ini` | Test config: `testpaths = tests`, `pythonpath = src` |
@@ -146,11 +145,11 @@ pytest
 9. Push: `git push && git push --tags`
 10. Attach BOTH release assets to the GitHub release: the installer (an installed copy updates by running it) and the portable bundle (a portable copy stages and swaps it); the release body is the tag's `CHANGELOG.md` section. Their digests ride the assets' own GitHub `digest` field - no sums file is attached, because a client reads the digest from the API and the feed carries it too. Then update `update.json` for the new tag (`schema`, `tag`, `notes`, and each asset's `name`/`size`/`sha256`) - the release workflow's last job does this from the published release; by hand it is one file edit, committed to `main`
 
-**Rehearsing an update without touching this repository** (`tools/make_update_test_repo.py`):
+**Rehearsing an update without touching this repository** (`build/make_update_test_repo.py`):
 The update check is pinned to GitHub over TLS (`core/update_checker.is_safe_download_url`), so a local mock server can never exercise a download - the only honest rehearsal is a real repository with real release assets. The generator derives one from a commit (`git archive HEAD`):
 
 ```
-python tools/make_update_test_repo.py --slug <owner>/ShamsiTray-UpdateTest --out ..\ShamsiTray-UpdateTest --create-repo --confirm-public-repo
+python build/make_update_test_repo.py --slug <owner>/ShamsiTray-UpdateTest --out ..\ShamsiTray-UpdateTest --create-repo --confirm-public-repo
 ```
 
 The generated copy reads GitHub without credentials, so a created repository must be public; `--create-repo` refuses unless `--confirm-public-repo` confirms that choice.

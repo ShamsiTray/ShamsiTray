@@ -241,7 +241,7 @@ class Config:
     # is derived from this slug so a build can never half-move to another repo -
     # the needless failure that shape produces is an update check asking one
     # host for the release and another for the holiday file.
-    # tools/make_update_test_repo.py rewrites exactly this line.
+    # build/make_update_test_repo.py rewrites exactly this line.
     UPDATE_REPO_SLUG = "ShamsiTray/ShamsiTray"
     # The PRIMARY app-update source: a file the release step commits beside the
     # release it describes, so a check spends none of GitHub's 60-an-hour API

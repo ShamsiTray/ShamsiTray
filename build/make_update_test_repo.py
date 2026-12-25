@@ -1,7 +1,7 @@
 """Derive the update-test repository: a disposable copy of this app that
 updates from itself.
 
-    python tools/make_update_test_repo.py --slug me/ShamsiTray-UpdateTest \
+    python build/make_update_test_repo.py --slug me/ShamsiTray-UpdateTest \
         --out ..\\ShamsiTray-UpdateTest [--create-repo --confirm-public-repo]
 
 Why a derived repository at all: the update check is pinned to GitHub over

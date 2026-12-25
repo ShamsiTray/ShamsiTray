@@ -1,4 +1,4 @@
-"""Tests for tools/make_update_test_repo.py - the derived repository that
+"""Tests for build/make_update_test_repo.py - the derived repository that
 rehearses a real update (see AGENTS.md section 4).
 
 The generator's whole value is that it fails loudly instead of producing a
@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / "build"))
 import make_update_test_repo as gen  # noqa: E402
 
 SLUG = "someone/ShamsiTray-UpdateTest"
