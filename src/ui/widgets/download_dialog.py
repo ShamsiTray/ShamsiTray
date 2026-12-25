@@ -15,10 +15,11 @@ Design notes:
   Content-Length) and busy (indeterminate) modes automatically.
 - Percent and megabyte counters render with Persian digits; a total of -1 or
   0 (unknown size) keeps the bar busy and shows only received megabytes.
-- The two ways out are deliberately different acts. «لغو» and Alt+F4 abort
+- The two ways out are deliberately different acts. «توقف» and Alt+F4 stop
   the transfer (``canceled``, wired by the controller to
   ``UpdateChecker.cancel_download``; the subsequent
-  ``download_failed("canceled")`` is handled quietly there). Esc and
+  ``download_failed("canceled")`` is handled quietly there, and the partial
+  download is kept so the next attempt resumes it automatically). Esc and
   «ادامه در پس‌زمینه» collapse the card instead: the card is hidden, the
   transfer keeps streaming, and ``hide_requested`` lets the controller park a
   ``DownloadProgressBubble`` in the tray corner until the user clicks it.
@@ -214,8 +215,8 @@ class DownloadProgressBubble(QWidget):
 
     A hidden card must not lose its download: this bubble stays at the edge of
     the tray's screen and says how far the transfer has got. It carries no
-    buttons on purpose - a click brings the card back, and «لغو» lives there -
-    so a stray click can never cancel a download, and a collapsed download can
+    buttons on purpose - a click brings the card back, and «توقف» lives there -
+    so a stray click can never stop a download, and a collapsed download can
     never become unreachable either. The percent and the size share one line
     (the percent in the accent ink at the reading edge, the megabytes muted at
     the other) over a rail that fills from the right, the direction the card's
@@ -348,14 +349,15 @@ class DownloadUpdateDialog(HoverDriverMixin, FramelessDragMixin, QDialog):
     """Frameless themed progress card for the installer download.
 
     Carries the same tray-click hover repair as the other frameless surfaces
-    (``HoverDriverMixin``), so its cancel button reacts before any click."""
+    (``HoverDriverMixin``), so its stop button reacts before any click."""
 
     canceled = Signal()
-    # A collapse, not a cancel: the card asks to be hidden while the download
-    # keeps running (Esc, «ادامه در پس‌زمینه»). Alt+F4 and «لغو» still abort.
+    # A collapse, not a stop: the card asks to be hidden while the download
+    # keeps running (Esc, «ادامه در پس‌زمینه»). Alt+F4 and «توقف» still stop.
     hide_requested = Signal()
 
     HIDE_CAPTION = "ادامه در پس‌زمینه"
+    STOP_CAPTION = "توقف"
 
     # The card's designed width; the layout's horizontal margins (20 + 20) are
     # the least a narrowed card keeps, so inner widgets never clip.
@@ -424,8 +426,8 @@ class DownloadUpdateDialog(HoverDriverMixin, FramelessDragMixin, QDialog):
 
         button_row = QHBoxLayout()
         # The collapse control is added first, so under RTL it sits at the
-        # reading edge with the destructive «لغو» beside it: the way out of
-        # the way is the default read, the abort is the second look.
+        # reading edge with the destructive «توقف» beside it: the way out of
+        # the way is the default read, the stop is the second look.
         self.hide_button = FocusRingButton(self.HIDE_CAPTION)
         self.hide_button.setAccessibleName(self.HIDE_CAPTION)
         self.hide_button.activate_on_return = False
@@ -433,7 +435,8 @@ class DownloadUpdateDialog(HoverDriverMixin, FramelessDragMixin, QDialog):
         self.hide_button.setDefault(False)
         self.hide_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.hide_button.clicked.connect(self.reject)
-        self.cancel_button = FocusRingButton("لغو")
+        self.cancel_button = FocusRingButton(self.STOP_CAPTION)
+        self.cancel_button.setAccessibleName(self.STOP_CAPTION)
         self.cancel_button.activate_on_return = False
         self.cancel_button.setAutoDefault(False)
         self.cancel_button.setDefault(False)
@@ -499,9 +502,10 @@ class DownloadUpdateDialog(HoverDriverMixin, FramelessDragMixin, QDialog):
             self.status_label.setText(f"{megabyte_text(max(received, 0))} مگابایت دریافت شد")
 
     def _cancel(self):
-        # «لغو» is the deliberate abort: it emits `canceled` (the controller
-        # aborts the reply) and closes through the base reject, so the close
-        # itself never asks for the bubble the way a collapse does.
+        # «توقف» is the deliberate stop: it emits `canceled` (the controller
+        # stops the reply and keeps the partial download for the next attempt)
+        # and closes through the base reject, so the close itself never asks
+        # for the bubble the way a collapse does.
         self.canceled.emit()
         QDialog.reject(self)
 
@@ -518,7 +522,7 @@ class DownloadUpdateDialog(HoverDriverMixin, FramelessDragMixin, QDialog):
         self.hide_requested.emit()
 
     def closeEvent(self, event):
-        """Alt+F4 is the deliberate close of a download window: it aborts.
+        """Alt+F4 is the deliberate close of a download window: it stops the transfer.
 
         Qt's own ``QDialog.closeEvent`` routes into ``reject()``, which is now
         the collapse path - so the close is handled here instead of being

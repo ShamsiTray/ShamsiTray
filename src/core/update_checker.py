@@ -1547,10 +1547,12 @@ class UpdateChecker(QObject):
         transfer takes the same second chance from zero, once (``_restart_depth``
         is that guard, and it is the only keyword a caller never passes): a
         part that cannot be trusted must not fail a retry that would have
-        worked. The part SURVIVES only a transport failure - a dropped
-        connection's bytes are exactly what the retry wants - while a cancel
-        (the user's no) and a wrong digest on a fresh transfer (the asset's
-        own problem) remove it.
+        worked. The part SURVIVES a transport failure and an explicit stop -
+        the bytes on disk are exactly what the next attempt wants, and a
+        stopped transfer resumes from them automatically with no extra status
+        line - while a wrong digest on a fresh transfer (the asset's own
+        problem) removes it. A stop with no bytes yet (including one during
+        the size probe) leaves no empty part behind.
 
         Robustness: exactly one download may run at a time (two would overwrite
         the shared reply/hasher state mid-flight), the readyRead slot catches
@@ -1672,13 +1674,34 @@ class UpdateChecker(QObject):
                 pass
 
         def _fail(message: str, keep_part: bool = False):
-            """Report a failed download; the part outlives only a dropped link."""
+            """Report a failed download; the part outlives a dropped link or a stop."""
             if keep_part:
                 _close_part()
             else:
                 _discard_part()
             logger.error(f"Update download failed: {message}")
             self.download_failed.emit(message)
+
+        def _keep_part_on_stop():
+            """Close the part and keep what arrived for the next attempt's resume.
+
+            A stop with nothing received yet (a fresh start or the size probe)
+            removes the empty file rather than leaving a zero-byte prefix.
+            """
+            _close_part()
+            try:
+                kept = os.path.getsize(part_path)
+            except OSError:
+                kept = 0
+            if kept:
+                logger.info(f"Update download stopped; kept {kept} bytes "
+                            "for the next attempt.")
+                return
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+            logger.info("Update download canceled.")
 
         def _take_body_whole():
             """Reopen the part from zero: what is on disk is not this body's prefix."""
@@ -1840,7 +1863,9 @@ class UpdateChecker(QObject):
                     error = reply.error()
                     if error != QNetworkReply.NetworkError.NoError:
                         if error == QNetworkReply.NetworkError.OperationCanceledError:
-                            raise RuntimeError("canceled")
+                            _keep_part_on_stop()
+                            self.download_failed.emit("canceled")
+                            return
                         message = self._error_text(reply)
                         # Only a reply that invalidated the resume earns the
                         # from-zero restart: a transport failure after a valid
@@ -1990,11 +2015,12 @@ class UpdateChecker(QObject):
 
         The promise the split cannot keep is cross-run resume, because a
         half-filled preallocated file is a prefix of nothing. A dropped link
-        therefore keeps only the CONTIGUOUS prefix its segments managed to
-        fill - the run of complete ranges from zero - and truncates the rest
-        away, which is exactly the prefix the ordinary single-stream resume
-        continues from on the retry. A cancel and a bad digest drop the file,
-        the same as they always did.
+        or an explicit stop therefore keeps only the CONTIGUOUS prefix its
+        segments managed to fill - the run of complete ranges from zero - and
+        truncates the rest away, which is exactly the prefix the ordinary
+        single-stream resume continues from on the next attempt (an empty
+        prefix removes the file). A bad digest drops the file, the same as it
+        always did.
         """
         try:
             file_handle = open(part_path, "w+b")
@@ -2235,7 +2261,7 @@ class UpdateChecker(QObject):
                 error = QNetworkReply.NetworkError.UnknownNetworkError
             _release(seg)
             if error == QNetworkReply.NetworkError.OperationCanceledError:
-                _fail("canceled")
+                _fail("canceled", keep_prefix=True)
                 return
             if error != QNetworkReply.NetworkError.NoError:
                 _fail(message, keep_prefix=True)
