@@ -750,7 +750,7 @@ def test_download_update_wires_dialog_and_installer(tray, monkeypatch):
         "http://x/ShamsiTraySetup-1.4.1.exe")
     assert dest.parent != APP_CONFIG.USER_DATA_DIR
     assert canceled_slots == [tray.update_checker.cancel_download]
-    # A collapse is a different act from a cancel: Esc and «ادامه در پسزمینه»
+    # A collapse is a different act from a cancel: Esc and «ادامه در پس‌زمینه»
     # hide the card, they never abort the transfer behind it.
     assert hide_slots == [tray._collapse_download_dialog]
     # size-truth first: adjustSize, then centered on the tray's screen, shown last.
@@ -822,7 +822,7 @@ def test_esc_collapses_a_running_download_into_the_tray_corner(tray, monkeypatch
 
 
 def test_the_collapse_button_is_the_same_collapse(tray, monkeypatch):
-    """«ادامه در پسزمینه» is the visible half of the Esc path."""
+    """«ادامه در پس‌زمینه» is the visible half of the Esc path."""
     dialog, _screen = _start_a_running_download(tray, monkeypatch)
     tray._on_download_progress(10, 100)
 
