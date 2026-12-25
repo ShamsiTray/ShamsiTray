@@ -78,12 +78,17 @@ _BACKUP_SUFFIX = ".old"
 PARENT_EXIT_TIMEOUT_MS = 30_000
 _RENAME_ATTEMPTS = 12
 _RENAME_RETRY_DELAY_S = 0.25
-# ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION: the folder is held open.
-_SHARING_WINERRORS = (32, 33)
-# What a held folder reads as, and what to do about it. The raw OSError text
-# (with its WinError number) stays in the log: it told a user nothing.
-_IN_USE_ADVICE = ("Close any window, editor or antivirus scan that is using "
-                  "that folder, then check for updates again.")
+# ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION:
+# Windows reports a directory held open by a handle (File Explorer, a
+# terminal) as access denied too, not only as sharing/lock violations.
+_FOLDER_HOLD_WINERRORS = (5, 32, 33)
+# What a blocked folder move reads as, and what to do about it. The raw OSError
+# text (with its WinError number and paths) stays in the log: it told a user
+# nothing.
+_IN_USE_ADVICE = (
+    "Close anything using that folder (File Explorer, a terminal, an archive "
+    "tool, or an antivirus scan), then open ShamsiTray and check for updates "
+    "again.")
 
 # A relaunched tray app is proven when it writes the readiness file after its
 # startup checks and tray show. Cold starts can take several seconds (first
@@ -566,17 +571,16 @@ def _rename(src: Path, dst: Path) -> None:
             time.sleep(_RENAME_RETRY_DELAY_S)
 
 
-def _is_sharing_violation(error: BaseException) -> bool:
-    """True when Windows refused the move because something holds the folder.
+def _is_folder_hold_or_denial(error: BaseException) -> bool:
+    """True when Windows refused the move possibly because the folder is held.
 
-    os.rename reports a held directory as PermissionError with winerror 32
-    (ERROR_SHARING_VIOLATION), while the errno-13 shape carries no winerror at
-    all - the same pair the boot heal's liveness probe documents. A winerror
-    that IS present decides on its own: access denied (5) is a permissions
-    problem, and reporting it as "another program is using the folder" would
-    send the user closing windows that were never the cause. The cause chain is
-    walked because _swap_forward re-raises each step inside its own named
-    OSError.
+    os.rename reports a held directory as PermissionError with winerror 32/33
+    (sharing/lock violation), or as winerror 5 (ERROR_ACCESS_DENIED) - the
+    access-denied shape an open Explorer window produced. The errno-13 shape
+    carries no winerror at all, the same pair the boot heal's liveness probe
+    documents. All three are worded as possibly held or access denied rather
+    than pretending to know which. The cause chain is walked because
+    _swap_forward re-raises each step inside its own named OSError.
     """
     seen = set()
     current: Optional[BaseException] = error
@@ -584,7 +588,7 @@ def _is_sharing_violation(error: BaseException) -> bool:
         seen.add(id(current))
         winerror = getattr(current, "winerror", None)
         if winerror is not None:
-            return winerror in _SHARING_WINERRORS
+            return winerror in _FOLDER_HOLD_WINERRORS
         if isinstance(current, PermissionError):
             return True
         current = current.__cause__ or current.__context__
@@ -624,7 +628,7 @@ def _swap_forward(app_dir: Path, staging: Path, backup: Path,
 
 def _rollback(swapping: _SwapState, backup: Path,
               app_dir: Path, cause: str,
-              sharing: bool = False) -> Tuple[int, str]:
+              folder_blocked: bool = False) -> Tuple[int, str]:
     """Reverse every completed forward step; report the manual recovery when
     even the reversal fails.
 
@@ -698,25 +702,27 @@ def _rollback(swapping: _SwapState, backup: Path,
         # Nothing was ever moved, so there is nothing to restore: the folder is
         # untouched and the report says exactly that.
         _log(f"nothing had been moved - the update was not applied: {cause}")
-        reason = (f"The update was not applied: {_failure_phrase(cause, sharing)}."
+        reason = (f"The update was not applied: "
+                  f"{_failure_phrase(cause, folder_blocked)}."
                   f"\n\nNothing was moved - {app_dir} is exactly as it was, and "
                   f"your current version still runs.")
-        if sharing:
+        if folder_blocked:
             reason += "\n\n" + _IN_USE_ADVICE
         return FAILED_RESTORED_EXIT, reason
 
     _log(f"reversed the swap after a failure: {cause}")
     return FAILED_RESTORED_EXIT, (
-        f"The update failed: {_failure_phrase(cause, sharing)}\n\n"
+        f"The update failed: {_failure_phrase(cause, folder_blocked)}\n\n"
         f"The previous version is back in place and ShamsiTray was not "
-        f"changed. {_IN_USE_ADVICE if sharing else 'Check for updates again later.'}")
+        f"changed. {_IN_USE_ADVICE if folder_blocked else 'Check for updates again later.'}")
 
 
-def _failure_phrase(cause: str, sharing: bool) -> str:
-    """How the report names the cause; a held folder reads as itself."""
-    if sharing:
-        return ("Windows refused to move the app folder - another program is "
-                "using it")
+def _failure_phrase(cause: str, folder_blocked: bool) -> str:
+    """How the report names the cause; a blocked folder reads as possibly held."""
+    if folder_blocked:
+        return ("Windows refused to move the app folder - another program may "
+                "have the app folder open (File Explorer, terminal, archive "
+                "tool, or an antivirus scan), or Windows denied access")
     return cause
 
 
@@ -942,7 +948,7 @@ def _apply_update(app_dir: Path, record: dict, record_path: Path,
         _swap_forward(app_dir, staging, backup, swapping)
     except OSError as e:
         code, reason = _rollback(swapping, backup, app_dir, str(e),
-                                 sharing=_is_sharing_violation(e))
+                                 folder_blocked=_is_folder_hold_or_denial(e))
         return fail(code, reason)
 
     post_failure = _postconditions(app_dir, record, had_data, had_settings)
