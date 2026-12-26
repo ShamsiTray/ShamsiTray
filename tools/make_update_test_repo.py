@@ -117,11 +117,14 @@ def rewrites_for(slug: str, name: str) -> list:
                 "AppUpdatesURL=https://github.com/ShamsiTray/ShamsiTray/releases/latest",
                 f"AppUpdatesURL={repo_url}/releases/latest"),
         # --- the assertions that pin the product's own name ------------------
-        # The copy runs the same suite in its own CI, and these four lines are
+        # The copy runs the same suite in its own CI, and these five lines are
         # the ones that hard-code the identity the rewrites above just moved.
         Rewrite("tests/test_config.py",
                 'assert APP_CONFIG.APP_NAME == "ShamsiTray"',
                 f'assert APP_CONFIG.APP_NAME == "{name}"'),
+        Rewrite("tests/test_installer_script.py",
+                'assert \'DestDir: "{localappdata}\\\\ShamsiTray"\' in seed',
+                f'assert \'DestDir: "{{localappdata}}\\\\{name}"\' in seed'),
         Rewrite("tests/test_portable_common.py",
                 'assert pc.APP_EXE_NAME == "ShamsiTray.exe"',
                 f'assert pc.APP_EXE_NAME == "{name}.exe"'),
