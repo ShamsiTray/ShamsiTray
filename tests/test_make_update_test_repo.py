@@ -56,6 +56,9 @@ def test_the_rewrites_move_the_endpoints_and_the_identity():
     # The freeze's exe stem is APP_EXE_NAME's stem, or the updater's
     # postcondition (the live exe's version) would look at another file.
     assert applied['"value": "ShamsiTray"'] == f'"value": "{NAME}"'
+    assert applied[
+        'assert \'DestDir: "{localappdata}\\\\ShamsiTray"\' in seed'
+    ] == f'assert \'DestDir: "{{localappdata}}\\\\{NAME}"\' in seed'
 
 
 def test_the_installer_identity_is_derived_per_slug_but_stable():
