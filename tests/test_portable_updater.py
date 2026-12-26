@@ -877,6 +877,59 @@ def test_a_slow_boot_confirming_readiness_after_two_seconds_is_accepted(
     assert now[0] >= 5.0
 
 
+def _drive_confirm_to(monkeypatch, tmp_path, arrival_s, ready_at=None,
+                      proc=None):
+    """Run the real 30 s confirm window on a deterministic clock at arrival_s."""
+    now = [0.0]
+
+    def sleep(_seconds):
+        now[0] = arrival_s
+
+    monkeypatch.setattr(um.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(um.time, "sleep", sleep)
+    monkeypatch.setattr(
+        um.pc, "update_ready_confirmed",
+        lambda token: ready_at is not None and now[0] >= ready_at)
+    monkeypatch.setattr(um, "_log_path", lambda: tmp_path / "updater.log")
+    return um._launch_confirmed(proc or FakeProc(rc=None), "1" * 32)
+
+
+def test_readiness_is_accepted_just_below_the_confirm_boundary(
+        tmp_path, monkeypatch):
+    assert um.LAUNCH_CONFIRM_MS == 30_000
+    proc = FakeProc(rc=None)
+
+    result = _drive_confirm_to(monkeypatch, tmp_path, 29.999, 29.999, proc)
+
+    assert result is None
+    assert proc.terminated is False
+
+
+def test_readiness_at_the_confirm_boundary_is_accepted(tmp_path, monkeypatch):
+    proc = FakeProc(rc=None)
+
+    result = _drive_confirm_to(monkeypatch, tmp_path, 30.0, 30.0, proc)
+
+    assert result is None
+    assert proc.terminated is False
+
+
+@pytest.mark.parametrize("arrival_s,ready_at", [
+    (30.0, None),
+    (30.001, 30.001),
+])
+def test_the_confirm_window_times_out_at_and_above_the_boundary(
+        tmp_path, monkeypatch, arrival_s, ready_at):
+    proc = FakeProc(rc=None)
+
+    result = _drive_confirm_to(
+        monkeypatch, tmp_path, arrival_s, ready_at, proc)
+
+    assert "did not confirm" in result
+    assert "30 seconds" in result
+    assert proc.terminated is True
+
+
 def test_a_surviving_boot_that_never_confirms_readiness_rolls_back(staged):
     """The readiness file is the boot signal: a process that stays alive
     without writing it is stuck in or before startup, so the swap rolls
