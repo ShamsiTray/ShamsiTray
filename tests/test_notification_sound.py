@@ -9,6 +9,7 @@ way the theme backend's tests fake theirs, and the player is replaced wholesale.
 """
 import logging
 import os
+import struct
 import threading
 import time
 from types import SimpleNamespace
@@ -105,6 +106,61 @@ class _FakeWinSound:
         cls.calls = cls.calls + ((name, flags),)
 
 
+class _FakeWaveBackend:
+    """Fake winmm waveOut calls: records the lifecycle, opens no device."""
+    handle = 0x5A5A
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.opened = []
+        self.writes = []
+        self.leases = []
+        self.unprepared = []
+        self.resets = []
+        self.closed = []
+        self.playing = set()
+        self.open_error = None
+        self.write_error = None
+        self.open_gate = None
+        self.auto_complete = True
+        self.opened_event = threading.Event()
+
+    def open(self, fmt):
+        with self.lock:
+            self.opened.append(fmt)
+        self.opened_event.set()
+        if self.open_gate is not None:
+            self.open_gate.wait(5)
+        if self.open_error is not None:
+            raise self.open_error
+        return self.handle
+
+    def write(self, handle, samples):
+        if self.write_error is not None:
+            raise self.write_error
+        with self.lock:
+            lease = (samples, len(self.writes))
+            self.writes.append((handle, samples))
+            self.leases.append(lease)
+            if not self.auto_complete:
+                self.playing.add(lease)
+        return lease
+
+    def unprepare(self, handle, lease):
+        with self.lock:
+            self.unprepared.append((handle, lease))
+            return lease not in self.playing
+
+    def reset(self, handle):
+        with self.lock:
+            self.resets.append(handle)
+            self.playing.clear()
+
+    def close(self, handle):
+        with self.lock:
+            self.closed.append(handle)
+
+
 @pytest.fixture(autouse=True)
 def fake_sound_stack(monkeypatch):
     _FakeWinReg.scheme_opened = False
@@ -116,10 +172,14 @@ def fake_sound_stack(monkeypatch):
     ns._MEMORY_CACHE = None
     ns._MEMORY_BUFFERS.clear()
     ns._PLAY_FAILURE_LOGGED = False
+    device = ns._PersistentWaveOut(backend_factory=_FakeWaveBackend)
+    monkeypatch.setattr(ns, "_WAVEOUT_DEVICE", device)
     monkeypatch.setattr(ns, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(ns, "winreg", _FakeWinReg, raising=False)
     monkeypatch.setattr(ns, "winsound", _FakeWinSound, raising=False)
     monkeypatch.delenv("SystemRoot", raising=False)
+    yield
+    device.close()
 
 
 class _Captured(logging.Handler):
@@ -629,6 +689,138 @@ def test_off_windows_the_ping_touches_nothing(monkeypatch):
     assert player.calls == []
 
 
+# --- prewarm and the synchronous memory fast path ------------------------------------
+
+
+def test_prewarm_caches_the_plan_and_wav_samples(monkeypatch, tmp_path):
+    wav = tmp_path / "ping.wav"
+    wav.write_bytes(b"RIFF....WAVEfmt ")
+    _assigned(str(wav))
+    reads = []
+    monkeypatch.setattr(ns, "_read_wav",
+                        lambda path: reads.append(path) or b"RIFF....WAVEfmt ")
+    ns.prewarm_reminder_sound(exists=lambda path: True)
+    assert reads == [str(wav)]
+    assert ns._MEMORY_CACHE is not None
+    assert ns._MEMORY_CACHE[0][0] == str(wav)
+
+
+def test_a_warmed_memory_ping_plays_on_the_caller_thread(monkeypatch, tmp_path):
+    """Prewarmed, the default memory ping skips the worker: no thread sits
+    between the caller and winmm, and the cached samples are not read again."""
+    wav = tmp_path / "ping.wav"
+    wav.write_bytes(b"RIFF....WAVEfmt ")
+    _assigned(str(wav))
+    reads = []
+    monkeypatch.setattr(ns, "_read_wav",
+                        lambda path: reads.append(path) or b"RIFF....WAVEfmt ")
+    monkeypatch.setattr(ns, "_winmm_play", lambda data, flags: True)
+    ns.prewarm_reminder_sound(exists=lambda path: True)
+    caller = threading.get_ident()
+    seen = []
+
+    class ThreadPlayer(ns.ReminderSoundPlayer):
+        def play_memory(self, path):
+            seen.append(threading.get_ident())
+            super().play_memory(path)
+
+    player = ThreadPlayer()
+    assert ns.play_reminder_sound(player=player,
+                                  exists=lambda path: True) is None
+    assert seen == [caller]
+    assert reads == [str(wav)]
+    assert ns._MEMORY_BUFFERS == [b"RIFF....WAVEfmt "]
+
+
+def test_a_cache_for_another_wav_still_uses_the_worker(monkeypatch, tmp_path):
+    """The fast path only covers a cache hit for the planned wav: a stale
+    cache from another file must not play the wrong sound."""
+    old = tmp_path / "old.wav"
+    new = tmp_path / "new.wav"
+    old.write_bytes(b"RIFFold")
+    new.write_bytes(b"RIFFnew")
+    _assigned(str(old))
+    monkeypatch.setattr(ns, "_winmm_play", lambda data, flags: True)
+    ns.prewarm_reminder_sound(exists=lambda path: True)
+    _assigned(str(new))
+    player = _RecordingPlayer()
+    worker = ns.play_reminder_sound(player=player,
+                                    exists=lambda path: True)
+    assert worker is not None
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert player.calls == [("memory", str(new))]
+
+
+def test_a_non_memory_method_uses_a_worker_even_when_warmed(
+        monkeypatch, tmp_path):
+    wav = tmp_path / "ping.wav"
+    wav.write_bytes(b"RIFF....WAVEfmt ")
+    _assigned(str(wav))
+    monkeypatch.setattr(ns, "_winmm_play", lambda data, flags: True)
+    ns.prewarm_reminder_sound(exists=lambda path: True)
+    player = _RecordingPlayer()
+    worker = ns.play_reminder_sound(player=player, method="alias",
+                                    exists=lambda path: True)
+    assert worker is not None
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert player.calls == [("alias", ns.REMINDER_ALIAS)]
+
+
+def test_a_muted_ping_after_prewarm_returns_none_and_plays_nothing(
+        monkeypatch, tmp_path):
+    wav = tmp_path / "ping.wav"
+    wav.write_bytes(b"RIFF....WAVEfmt ")
+    _assigned(str(wav))
+    monkeypatch.setattr(ns, "_winmm_play", lambda data, flags: True)
+    ns.prewarm_reminder_sound(exists=lambda path: True)
+    _assigned("(None)")
+    player = _RecordingPlayer()
+    assert ns.play_reminder_sound(player=player,
+                                  exists=lambda path: True) is None
+    assert player.calls == []
+
+
+def test_a_warmed_plan_failure_logs_and_warns_without_a_worker(
+        monkeypatch, tmp_path, captured):
+    wav = tmp_path / "ping.wav"
+    wav.write_bytes(b"RIFF....WAVEfmt ")
+    _assigned(str(wav))
+    monkeypatch.setattr(ns, "_winmm_play", lambda data, flags: True)
+    ns.prewarm_reminder_sound(exists=lambda path: True)
+
+    def explode(path):
+        raise RuntimeError("probe exploded")
+
+    player = _RecordingPlayer()
+    assert ns.play_reminder_sound(player=player, exists=explode) is None
+    assert player.calls == []
+    assert len(captured.warnings) == 1
+    assert "probe exploded" in captured.warnings[0]
+
+
+def test_a_prewarm_failure_is_debug_only(captured, monkeypatch):
+    def explode(*args, **kwargs):
+        raise RuntimeError("registry unavailable")
+
+    monkeypatch.setattr(ns, "reminder_plan", explode)
+    ns.prewarm_reminder_sound()
+    assert ns._MEMORY_CACHE is None
+    assert captured.warnings == []
+    assert any("Reminder sound prewarm skipped: registry unavailable"
+               in record.getMessage() for record in captured.records)
+
+
+def test_off_windows_prewarm_touches_nothing(monkeypatch):
+    monkeypatch.setattr(ns.sys, "platform", "linux")
+    calls = []
+    monkeypatch.setattr(ns, "reminder_plan", lambda *a, **k: calls.append(1))
+    ns.prewarm_reminder_sound()
+    assert calls == []
+    assert ns._MEMORY_CACHE is None
+
+
 # --- the memory route's cache ---------------------------------------------------------
 
 
@@ -774,3 +966,289 @@ def test_the_mci_route_plays_nothing_when_the_wav_cannot_be_read(
     worker.join(timeout=5)
     assert tried.is_set()
     assert player.calls == []
+
+
+# --- the persistent waveOut route -----------------------------------------------------
+
+
+def _pcm_wav(channels=2, rate=48000, bits=16, frames=2, *,
+             tag=1, extra_chunks=b"", data=None):
+    """A RIFF/WAVE buffer with one PCM fmt chunk and one data chunk."""
+    align = channels * (bits // 8)
+    samples = (data if data is not None
+               else bytes(range(1, align * frames + 1)))
+    fmt = struct.pack("<HHIIHH", tag, channels, rate,
+                      rate * align, align, bits)
+    body = (b"WAVE" + b"fmt " + struct.pack("<I", len(fmt)) + fmt
+            + extra_chunks
+            + b"data" + struct.pack("<I", len(samples)) + samples)
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
+def _wait_until(predicate, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return False
+
+
+def _pcm_parsed(channels=2, rate=48000, bits=16):
+    align = channels * (bits // 8)
+    fmt = ns._PcmFormat(channels, rate, rate * align, align, bits)
+    return ns._PcmWav(fmt, b"\x00" * align)
+
+
+def test_parse_pcm_wav_reads_the_format_and_data_chunk():
+    wav = _pcm_wav(channels=1, rate=22050, bits=16, data=b"\x01\x02\x03\x04",
+                   extra_chunks=b"JUNK" + struct.pack("<I", 3) + b"abc\x00")
+    parsed = ns._parse_pcm_wav(wav)
+    assert parsed is not None
+    assert parsed.format == ns._PcmFormat(1, 22050, 44100, 2, 16)
+    assert parsed.samples == b"\x01\x02\x03\x04"
+
+
+@pytest.mark.parametrize("payload", [
+    b"",
+    b"RIFF\x00\x00\x00\x00WAVE",
+    _pcm_wav(tag=3),                    # not PCM
+    _pcm_wav(bits=20),                  # unsupported sample width
+    _pcm_wav(channels=2, bits=16, data=b"abc"),  # not whole frames
+    _pcm_wav()[:-1],                    # truncated data chunk
+    b"not a wav at all",
+])
+def test_parse_pcm_wav_rejects_what_the_fast_path_cannot_represent(payload):
+    assert ns._parse_pcm_wav(payload) is None
+
+
+def test_the_persistent_waveout_warms_once_and_reuses_the_handle():
+    """The device opens once at prewarm; two pings write through the same
+    already-open handle without another waveOutOpen."""
+    backend = _FakeWaveBackend()
+    device = ns._PersistentWaveOut(backend_factory=lambda: backend)
+    parsed = _pcm_parsed()
+    worker = device.warm(parsed.format)
+    assert worker is not None
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert backend.opened == [parsed.format]
+    assert device.play(parsed) is True
+    assert device.play(parsed) is True
+    assert backend.opened == [parsed.format]
+    assert backend.writes == [(backend.handle, parsed.samples),
+                              (backend.handle, parsed.samples)]
+    device.close()
+    assert backend.closed == [backend.handle]
+
+
+def test_warming_the_persistent_device_runs_off_the_caller_thread():
+    """waveOutOpen can take hundreds of milliseconds; warm() returns at once
+    and a ping arriving while it is still opening uses the fallback instead of
+    waiting or starting a second open."""
+    gate = threading.Event()
+    backend = _FakeWaveBackend()
+    backend.open_gate = gate
+    device = ns._PersistentWaveOut(backend_factory=lambda: backend)
+    parsed = _pcm_parsed()
+    began = time.perf_counter()
+    worker = device.warm(parsed.format)
+    assert time.perf_counter() - began < 0.25
+    assert worker is not None and worker.is_alive()
+    assert backend.opened_event.wait(2)
+    assert device.play(parsed) is False
+    assert len(backend.opened) == 1
+    gate.set()
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert device.play(parsed) is True
+    assert len(backend.opened) == 1
+    device.close()
+
+
+def test_a_failed_persistent_write_disables_the_handle_and_reopens():
+    """A device error falls back for that ping, closes the broken handle and
+    warms a fresh one for the next ping."""
+    backend = _FakeWaveBackend()
+    device = ns._PersistentWaveOut(backend_factory=lambda: backend)
+    parsed = _pcm_parsed()
+    worker = device.warm(parsed.format)
+    worker.join(timeout=5)
+    backend.write_error = OSError("device lost")
+    backend.opened_event.clear()
+    assert device.play(parsed) is False
+    assert backend.closed == [backend.handle]
+    assert backend.opened_event.wait(5), "the retry open never started"
+    backend.write_error = None
+    assert _wait_until(lambda: device.play(parsed))
+    assert len(backend.opened) == 2
+    device.close()
+
+
+def test_a_still_playing_buffer_is_reset_before_the_next_ping_writes():
+    """Two pings close together: the previous buffer is unprepared, reset
+    when still playing, unprepared again, and then the new write lands."""
+    backend = _FakeWaveBackend()
+    backend.auto_complete = False
+    device = ns._PersistentWaveOut(backend_factory=lambda: backend)
+    parsed = _pcm_parsed()
+    worker = device.warm(parsed.format)
+    worker.join(timeout=5)
+    assert device.play(parsed) is True
+    first = backend.leases[-1]
+    assert device.play(parsed) is True
+    assert backend.resets == [backend.handle]
+    assert backend.unprepared == [(backend.handle, first),
+                                  (backend.handle, first)]
+    assert len(backend.writes) == 2
+    device.close()
+    assert backend.resets == [backend.handle, backend.handle]
+    assert backend.closed == [backend.handle]
+
+
+def test_a_different_wav_format_uses_the_fallback_without_reopening():
+    backend = _FakeWaveBackend()
+    device = ns._PersistentWaveOut(backend_factory=lambda: backend)
+    first = _pcm_parsed(channels=2, rate=48000, bits=16)
+    other = _pcm_parsed(channels=1, rate=22050, bits=16)
+    worker = device.warm(first.format)
+    worker.join(timeout=5)
+    assert device.play(other) is False
+    assert backend.opened == [first.format]
+    assert backend.writes == []
+    device.close()
+
+
+def test_a_backend_construction_failure_is_debug_only(captured):
+    def explode():
+        raise OSError("winmm missing")
+
+    device = ns._PersistentWaveOut(backend_factory=explode)
+    parsed = _pcm_parsed()
+    assert device.warm(parsed.format) is None
+    assert device.play(parsed) is False
+    assert any("Persistent waveOut open failed: winmm missing"
+               in record.getMessage() for record in captured.records)
+    assert captured.warnings == []
+
+
+def test_prewarm_opens_the_persistent_device_for_a_pcm_wav(
+        monkeypatch, tmp_path):
+    wav = tmp_path / "ping.wav"
+    payload = _pcm_wav(channels=2, rate=48000, bits=16)
+    wav.write_bytes(payload)
+    _assigned(str(wav))
+    backend = _FakeWaveBackend()
+    device = ns._PersistentWaveOut(backend_factory=lambda: backend)
+    monkeypatch.setattr(ns, "_WAVEOUT_DEVICE", device)
+    ns.prewarm_reminder_sound(exists=lambda path: True)
+    assert _wait_until(lambda: device._handle == backend.handle)
+    assert len(backend.opened) == 1
+    assert backend.opened[0] == ns._parse_pcm_wav(payload).format
+    assert ns._MEMORY_CACHE[1] == payload
+    device.close()
+
+
+def test_prewarm_does_not_open_the_device_for_a_non_pcm_wav(
+        monkeypatch, tmp_path):
+    wav = tmp_path / "ping.wav"
+    wav.write_bytes(b"RIFF....WAVEfmt ")
+    _assigned(str(wav))
+    backend = _FakeWaveBackend()
+    device = ns._PersistentWaveOut(backend_factory=lambda: backend)
+    monkeypatch.setattr(ns, "_WAVEOUT_DEVICE", device)
+    ns.prewarm_reminder_sound(exists=lambda path: True)
+    assert ns._MEMORY_CACHE is not None
+    assert backend.opened == []
+    assert device._opening_key is None and device._open_token is None
+
+
+def test_prewarm_warms_the_persistent_device_only_for_the_memory_route(
+        monkeypatch, tmp_path):
+    wav = tmp_path / "ping.wav"
+    wav.write_bytes(_pcm_wav())
+    _assigned(str(wav))
+    backend = _FakeWaveBackend()
+    device = ns._PersistentWaveOut(backend_factory=lambda: backend)
+    monkeypatch.setattr(ns, "_WAVEOUT_DEVICE", device)
+    ns.prewarm_reminder_sound(method="file", exists=lambda path: True)
+    assert ns._MEMORY_CACHE is not None
+    assert backend.opened == []
+
+
+def test_a_warmed_memory_ping_writes_through_the_persistent_device(
+        monkeypatch, tmp_path):
+    """The warm synchronous path hands the samples straight to the already
+    open waveOut handle - never to PlaySound's SND_MEMORY fallback."""
+    wav = tmp_path / "ping.wav"
+    payload = _pcm_wav(channels=2, rate=48000, bits=16)
+    wav.write_bytes(payload)
+    _assigned(str(wav))
+    backend = _FakeWaveBackend()
+    device = ns._PersistentWaveOut(backend_factory=lambda: backend)
+    monkeypatch.setattr(ns, "_WAVEOUT_DEVICE", device)
+    fallback = []
+    monkeypatch.setattr(ns, "_winmm_play",
+                        lambda data, flags: fallback.append(data) or True)
+    ns.prewarm_reminder_sound(exists=lambda path: True)
+    assert _wait_until(lambda: device._handle == backend.handle)
+    assert ns.play_reminder_sound(exists=lambda path: True) is None
+    assert fallback == []
+    assert backend.writes == [
+        (backend.handle, ns._parse_pcm_wav(payload).samples)]
+    assert ns._MEMORY_BUFFERS == []
+    device.close()
+
+
+def test_the_memory_player_falls_back_when_the_device_is_not_ready(
+        monkeypatch, tmp_path):
+    wav = tmp_path / "ping.wav"
+    wav.write_bytes(_pcm_wav())
+    backend = _FakeWaveBackend()
+    device = ns._PersistentWaveOut(backend_factory=lambda: backend)
+    monkeypatch.setattr(ns, "_WAVEOUT_DEVICE", device)
+    fallback = []
+    monkeypatch.setattr(ns, "_winmm_play",
+                        lambda data, flags: fallback.append(data) or True)
+    player = ns.ReminderSoundPlayer()
+    player.play_memory(str(wav))
+    assert fallback == [wav.read_bytes()]
+    assert ns._MEMORY_BUFFERS == [wav.read_bytes()]
+    assert _wait_until(lambda: device._handle == backend.handle)
+    device.close()
+
+
+def test_an_unsupported_wav_skips_the_persistent_device(
+        monkeypatch, tmp_path):
+    wav = tmp_path / "ping.wav"
+    wav.write_bytes(_pcm_wav(tag=3))
+    backend = _FakeWaveBackend()
+    device = ns._PersistentWaveOut(backend_factory=lambda: backend)
+    monkeypatch.setattr(ns, "_WAVEOUT_DEVICE", device)
+    fallback = []
+    monkeypatch.setattr(ns, "_winmm_play",
+                        lambda data, flags: fallback.append(data) or True)
+    ns.ReminderSoundPlayer().play_memory(str(wav))
+    assert backend.opened == []
+    assert fallback == [wav.read_bytes()]
+    device.close()
+
+
+def test_a_persistent_write_failure_falls_back_to_play_sound(
+        monkeypatch, tmp_path):
+    wav = tmp_path / "ping.wav"
+    wav.write_bytes(_pcm_wav())
+    backend = _FakeWaveBackend()
+    device = ns._PersistentWaveOut(backend_factory=lambda: backend)
+    monkeypatch.setattr(ns, "_WAVEOUT_DEVICE", device)
+    parsed = ns._parse_pcm_wav(wav.read_bytes())
+    worker = device.warm(parsed.format)
+    worker.join(timeout=5)
+    backend.write_error = OSError("device lost")
+    fallback = []
+    monkeypatch.setattr(ns, "_winmm_play",
+                        lambda data, flags: fallback.append(data) or True)
+    ns.ReminderSoundPlayer().play_memory(str(wav))
+    assert fallback == [wav.read_bytes()]
+    assert backend.closed == [backend.handle]
+    device.close()

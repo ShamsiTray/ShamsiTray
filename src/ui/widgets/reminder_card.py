@@ -38,6 +38,7 @@ line is a statement about the moment the reminder surfaced, not a live clock.
 """
 import os
 import sys
+import time
 import weakref
 from datetime import datetime, timedelta
 from typing import List, Optional, Sequence
@@ -986,6 +987,10 @@ class ReminderCard(HoverDriverMixin, QWidget):
         # One style-loss warning per show: a repeat would only spam the log
         # while the state that caused the first one still stands.
         self._topmost_style_warned = False
+        # Timing probe: the first paint after a show says how long the card
+        # took from shown to pixels, beside the controller's round timing.
+        self._shown_at = None
+        self._painted_since_show = False
         # The raise's second ask: a just-remapped window can refuse the style
         # for a frame, and the keep-alive's next tick is 3 s away.
         self._resettle_timer = QTimer(self)
@@ -1243,6 +1248,8 @@ class ReminderCard(HoverDriverMixin, QWidget):
         # A fresh show is a fresh budget for the style-loss warning: the
         # previous show's verdict no longer describes this one.
         self._topmost_style_warned = False
+        self._shown_at = time.perf_counter()
+        self._painted_since_show = False
         self._claim_topmost()
         self._sync_topmost_timer()
 
@@ -2130,6 +2137,10 @@ class ReminderCard(HoverDriverMixin, QWidget):
     # --- look --------------------------------------------------------------------
 
     def paintEvent(self, event):
+        if self._shown_at is not None and not self._painted_since_show:
+            self._painted_since_show = True
+            logger.debug("reminder card first paint at +%.2f ms after show",
+                         (time.perf_counter() - self._shown_at) * 1000.0)
         painter = QPainter(self)
         paint_rounded_card(painter, self.rect(),
                            APP_CONFIG.current_palette['BACKGROUND_COLOR'],

@@ -106,6 +106,7 @@ def silent_reminder_pings(monkeypatch):
     import core.app_controller as controller
 
     monkeypatch.setattr(controller, "play_reminder_sound", lambda: None)
+    monkeypatch.setattr(controller, "prewarm_reminder_sound", lambda: None)
 
 
 @pytest.fixture(autouse=True)

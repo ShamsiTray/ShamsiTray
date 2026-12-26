@@ -28,10 +28,13 @@ leaves behind, with the Media folder or the whole sound scheme gone - spends one
 WARNING a session naming the plan and the last refusal, so that silence is
 answerable from the log.
 """
+import logging
 import os
+import struct
 import sys
 import threading
 import time
+from dataclasses import dataclass
 
 from utils.logger import setup_logging
 
@@ -103,6 +106,20 @@ def _wav_bytes(path: str) -> bytes:
     return data
 
 
+def _cached_wav_data(path: str) -> bytes | None:
+    """The samples when the cache holds ``path`` at its current mtime.
+
+    Used by the synchronous fast path: a cache hit means no disk read and no
+    worker thread between the caller and winmm."""
+    try:
+        key = (path, os.path.getmtime(path))
+    except OSError:
+        return None
+    if _MEMORY_CACHE is not None and _MEMORY_CACHE[0] == key:
+        return _MEMORY_CACHE[1]
+    return None
+
+
 def _winmm_play(data: bytes, flags: int) -> bool:
     """Hand a wav's samples to winmm (``SND_MEMORY``); True when accepted.
 
@@ -113,6 +130,379 @@ def _winmm_play(data: bytes, flags: int) -> bool:
     play.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_uint]
     play.restype = ctypes.c_bool
     return bool(play(data, None, flags))
+
+
+@dataclass(frozen=True)
+class _PcmFormat:
+    """The WAVEFORMATEX fields of a PCM wav."""
+    channels: int
+    sample_rate: int
+    avg_bytes_per_sec: int
+    block_align: int
+    bits_per_sample: int
+
+    def key(self) -> tuple[int, int, int, int, int]:
+        return (self.channels, self.sample_rate, self.avg_bytes_per_sec,
+                self.block_align, self.bits_per_sample)
+
+
+@dataclass(frozen=True)
+class _PcmWav:
+    """A parsed PCM wav: its device format and sample bytes."""
+    format: _PcmFormat
+    samples: bytes
+
+
+def _parse_pcm_wav(data: bytes) -> _PcmWav | None:
+    """Parse a PCM RIFF/WAVE buffer, or None when the fast path cannot use it.
+
+    The persistent waveOut route needs the format and the sample bytes without
+    a device opening per ping. Anything else - compressed wavs, truncated
+    chunks, unusual layouts - returns None so the ping keeps its existing
+    PlaySound fallback instead of guessing at a format."""
+    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        return None
+    fmt = None
+    samples = None
+    offset = 12
+    while offset + 8 <= len(data):
+        chunk_id = data[offset:offset + 4]
+        size = struct.unpack_from("<I", data, offset + 4)[0]
+        start = offset + 8
+        end = start + size
+        if end > len(data):
+            return None
+        if chunk_id == b"fmt " and fmt is None:
+            if size < 16:
+                return None
+            tag, channels, rate, avg, align, bits = struct.unpack_from(
+                "<HHIIHH", data, start)
+            if (tag != 1 or channels < 1 or rate < 1
+                    or bits not in (8, 16, 24, 32)):
+                return None
+            expected_align = channels * (bits // 8)
+            if align != expected_align or avg != rate * expected_align:
+                return None
+            fmt = _PcmFormat(channels, rate, avg, align, bits)
+        elif chunk_id == b"data" and samples is None:
+            samples = data[start:end]
+        offset = end + (size & 1)
+        if fmt is not None and samples is not None:
+            break
+    if fmt is None or not samples or len(samples) % fmt.block_align:
+        return None
+    return _PcmWav(fmt, samples)
+
+
+class _CtypesWaveOut:
+    """The winmm waveOut calls behind the persistent device.
+
+    Kept as one backend so the device lifecycle can be tested with a fake
+    without opening a real audio endpoint."""
+
+    _WAVE_MAPPER = 0xFFFFFFFF
+
+    def __init__(self):
+        import ctypes
+
+        from ctypes import wintypes
+
+        self._ctypes = ctypes
+        winmm = ctypes.WinDLL("winmm")
+
+        class WAVEFORMATEX(ctypes.Structure):
+            _fields_ = [
+                ("wFormatTag", wintypes.WORD),
+                ("nChannels", wintypes.WORD),
+                ("nSamplesPerSec", wintypes.DWORD),
+                ("nAvgBytesPerSec", wintypes.DWORD),
+                ("nBlockAlign", wintypes.WORD),
+                ("wBitsPerSample", wintypes.WORD),
+                ("cbSize", wintypes.WORD),
+            ]
+
+        class WAVEHDR(ctypes.Structure):
+            _fields_ = [
+                ("lpData", ctypes.c_void_p),
+                ("dwBufferLength", wintypes.DWORD),
+                ("dwBytesRecorded", wintypes.DWORD),
+                ("dwUser", ctypes.c_size_t),
+                ("dwFlags", wintypes.DWORD),
+                ("dwLoops", wintypes.DWORD),
+                ("lpNext", ctypes.c_void_p),
+                ("reserved", ctypes.c_size_t),
+            ]
+
+        self._WAVEFORMATEX = WAVEFORMATEX
+        self._WAVEHDR = WAVEHDR
+
+        open_fn = winmm.waveOutOpen
+        open_fn.argtypes = [ctypes.POINTER(ctypes.c_void_p), wintypes.UINT,
+                            ctypes.POINTER(WAVEFORMATEX), ctypes.c_size_t,
+                            ctypes.c_size_t, wintypes.UINT]
+        open_fn.restype = wintypes.UINT
+        self._waveOutOpen = open_fn
+
+        prepare_fn = winmm.waveOutPrepareHeader
+        prepare_fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(WAVEHDR),
+                               wintypes.UINT]
+        prepare_fn.restype = wintypes.UINT
+        self._waveOutPrepareHeader = prepare_fn
+
+        write_fn = winmm.waveOutWrite
+        write_fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(WAVEHDR),
+                             wintypes.UINT]
+        write_fn.restype = wintypes.UINT
+        self._waveOutWrite = write_fn
+
+        unprepare_fn = winmm.waveOutUnprepareHeader
+        unprepare_fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(WAVEHDR),
+                                 wintypes.UINT]
+        unprepare_fn.restype = wintypes.UINT
+        self._waveOutUnprepareHeader = unprepare_fn
+
+        reset_fn = winmm.waveOutReset
+        reset_fn.argtypes = [ctypes.c_void_p]
+        reset_fn.restype = wintypes.UINT
+        self._waveOutReset = reset_fn
+
+        close_fn = winmm.waveOutClose
+        close_fn.argtypes = [ctypes.c_void_p]
+        close_fn.restype = wintypes.UINT
+        self._waveOutClose = close_fn
+
+    def open(self, fmt: _PcmFormat) -> int:
+        ctypes = self._ctypes
+        wfx = self._WAVEFORMATEX()
+        wfx.wFormatTag = 1
+        wfx.nChannels = fmt.channels
+        wfx.nSamplesPerSec = fmt.sample_rate
+        wfx.nAvgBytesPerSec = fmt.avg_bytes_per_sec
+        wfx.nBlockAlign = fmt.block_align
+        wfx.wBitsPerSample = fmt.bits_per_sample
+        wfx.cbSize = 0
+        handle = ctypes.c_void_p()
+        code = self._waveOutOpen(ctypes.byref(handle), self._WAVE_MAPPER,
+                                 ctypes.byref(wfx), 0, 0, 0)
+        if code != 0 or not handle.value:
+            raise OSError(f"waveOutOpen failed with code {code}")
+        return handle.value
+
+    def write(self, handle: int, samples: bytes) -> tuple:
+        ctypes = self._ctypes
+        buf = ctypes.create_string_buffer(samples, len(samples))
+        header = self._WAVEHDR()
+        header.lpData = ctypes.cast(buf, ctypes.c_void_p)
+        header.dwBufferLength = len(samples)
+        raw_handle = ctypes.c_void_p(handle)
+        code = self._waveOutPrepareHeader(
+            raw_handle, ctypes.byref(header), ctypes.sizeof(self._WAVEHDR))
+        if code != 0:
+            raise OSError(f"waveOutPrepareHeader failed with code {code}")
+        code = self._waveOutWrite(
+            raw_handle, ctypes.byref(header), ctypes.sizeof(self._WAVEHDR))
+        if code != 0:
+            self._waveOutUnprepareHeader(
+                raw_handle, ctypes.byref(header),
+                ctypes.sizeof(self._WAVEHDR))
+            raise OSError(f"waveOutWrite failed with code {code}")
+        return buf, header
+
+    def unprepare(self, handle: int, lease: tuple) -> bool:
+        ctypes = self._ctypes
+        _buf, header = lease
+        code = self._waveOutUnprepareHeader(
+            ctypes.c_void_p(handle), ctypes.byref(header),
+            ctypes.sizeof(self._WAVEHDR))
+        if code == 0:
+            return True
+        if code == 33:  # WAVERR_STILLPLAYING
+            return False
+        raise OSError(f"waveOutUnprepareHeader failed with code {code}")
+
+    def reset(self, handle: int) -> None:
+        code = self._waveOutReset(self._ctypes.c_void_p(handle))
+        if code != 0:
+            raise OSError(f"waveOutReset failed with code {code}")
+
+    def close(self, handle: int) -> None:
+        raw_handle = self._ctypes.c_void_p(handle)
+        code = self._waveOutClose(raw_handle)
+        if code != 0:
+            raise OSError(f"waveOutClose failed with code {code}")
+
+
+class _PersistentWaveOut:
+    """One waveOut output handle kept open for low-latency reminder pings.
+
+    Opening a waveOut device on Windows can take hundreds of milliseconds; a
+    handle opened during app startup accepts ``waveOutWrite`` in about a
+    millisecond. Opening happens on a daemon thread so startup never waits,
+    and every failure falls back to the existing PlaySound routes instead of
+    delaying or silencing the card. Playback and cleanup are serialized by
+    one lock because several pings can arrive close together."""
+
+    def __init__(self, backend_factory=None):
+        self._lock = threading.Lock()
+        self._backend_factory = backend_factory or _CtypesWaveOut
+        self._backend = None
+        self._handle = None
+        self._format_key = None
+        self._leases = []
+        self._opening_key = None
+        self._open_token = None
+
+    def _get_backend(self):
+        with self._lock:
+            if self._backend is None:
+                self._backend = self._backend_factory()
+            return self._backend
+
+    def warm(self, fmt: _PcmFormat):
+        """Open the device for ``fmt`` in the background; returns that worker."""
+        key = fmt.key()
+        with self._lock:
+            if self._handle is not None:
+                return None
+            if self._opening_key is not None or self._open_token is not None:
+                return None
+            token = object()
+            self._opening_key = key
+            self._open_token = token
+        try:
+            backend = self._get_backend()
+        except Exception as exc:
+            self._finish_open_failure(token, exc)
+            return None
+
+        def run() -> None:
+            started = time.perf_counter()
+            try:
+                handle = backend.open(fmt)
+            except Exception as exc:
+                self._finish_open_failure(token, exc)
+                return
+            discard = False
+            with self._lock:
+                if self._open_token is not token or self._opening_key != key:
+                    discard = True
+                else:
+                    self._handle = handle
+                    self._format_key = key
+                    self._leases = []
+                    self._opening_key = None
+                    self._open_token = None
+                    elapsed = (time.perf_counter() - started) * 1000.0
+                    logger.info("Persistent waveOut device opened in %.1f ms",
+                                elapsed)
+            if discard:
+                try:
+                    backend.close(handle)
+                except Exception as exc:
+                    logger.debug("Discarded waveOut handle: %s", exc)
+
+        worker = threading.Thread(target=run, name="reminder-waveout-open",
+                                  daemon=True)
+        worker.start()
+        return worker
+
+    def _finish_open_failure(self, token, exc: Exception) -> None:
+        with self._lock:
+            if self._open_token is token:
+                self._open_token = None
+                self._opening_key = None
+        logger.debug("Persistent waveOut open failed: %s", exc)
+
+    def _disable_locked(self) -> None:
+        handle = self._handle
+        backend = self._backend
+        leases = self._leases
+        self._handle = None
+        self._format_key = None
+        self._leases = []
+        if handle is None or backend is None:
+            return
+        try:
+            backend.reset(handle)
+        except Exception as exc:
+            logger.debug("waveOut reset during cleanup failed: %s", exc)
+        for lease in leases:
+            try:
+                backend.unprepare(handle, lease)
+            except Exception as exc:
+                logger.debug("waveOut unprepare during cleanup failed: %s", exc)
+        try:
+            backend.close(handle)
+        except Exception as exc:
+            logger.debug("waveOut close failed: %s", exc)
+
+    def _retire_leases_locked(self, backend, handle: int) -> None:
+        if not self._leases:
+            return
+        still_playing = []
+        for lease in self._leases:
+            if not backend.unprepare(handle, lease):
+                still_playing.append(lease)
+        if still_playing:
+            backend.reset(handle)
+            for lease in still_playing:
+                if not backend.unprepare(handle, lease):
+                    raise OSError("waveOut buffer still queued after reset")
+        self._leases = []
+
+    def play(self, parsed: _PcmWav) -> bool:
+        """Write ``parsed`` to the persistent device when it is ready.
+
+        False means the persistent route could not take this ping (not yet
+        open, another wav format, or a device failure); the caller then uses
+        the existing PlaySound fallback chain."""
+        key = parsed.format.key()
+        retry_open = False
+        with self._lock:
+            if self._handle is None or self._format_key != key:
+                retry_open = (self._handle is None
+                              and self._opening_key is None
+                              and self._open_token is None)
+            else:
+                handle = self._handle
+                backend = self._backend
+                try:
+                    self._retire_leases_locked(backend, handle)
+                    lease = backend.write(handle, parsed.samples)
+                except Exception as exc:
+                    logger.debug("Persistent waveOut playback fell back: %s", exc)
+                    self._disable_locked()
+                    retry_open = True
+                else:
+                    self._leases.append(lease)
+                    return True
+        if retry_open:
+            self.warm(parsed.format)
+        return False
+
+    def close(self) -> None:
+        with self._lock:
+            self._open_token = None
+            self._opening_key = None
+            self._disable_locked()
+
+
+_WAVEOUT_DEVICE = _PersistentWaveOut()
+
+
+def _waveout_play(data: bytes) -> bool:
+    """Try the persistent waveOut route for one wav; False asks for fallback."""
+    parsed = _parse_pcm_wav(data)
+    if parsed is None:
+        return False
+    try:
+        if _WAVEOUT_DEVICE.play(parsed):
+            logger.debug(
+                "Reminder sound played through the persistent waveOut device")
+            return True
+    except Exception as exc:
+        logger.debug("Persistent waveOut route failed: %s", exc)
+    return False
 
 
 class ReminderSoundProbe:
@@ -160,12 +550,17 @@ class ReminderSoundPlayer:
                            | winsound.SND_NODEFAULT)
 
     def play_memory(self, path: str) -> None:
-        """Hand winmm the samples themselves (``SND_MEMORY``).
+        """Play the samples through the persistent waveOut handle first.
 
+        That handle is already open, so writing the samples starts playback
+        within a frame. If it is not ready yet, cannot represent this wav, or
+        fails, the samples go through winmm's ``SND_MEMORY`` PlaySound route.
         Through ctypes, not winsound: winsound refuses ``SND_MEMORY |
         SND_ASYNC`` outright ("Cannot play asynchronously from memory"), and
         async playback is the whole point - the card never waits on audio."""
         data = _wav_bytes(path)
+        if _waveout_play(data):
+            return
         _MEMORY_BUFFERS.append(data)
         del _MEMORY_BUFFERS[:-_MEMORY_BUFFERS_KEPT]
         flags = winsound.SND_MEMORY | winsound.SND_ASYNC | winsound.SND_NODEFAULT
@@ -366,51 +761,114 @@ def _warn_unplayed_ping(kind: str, target: str, route: str, error) -> None:
         f"The card still shows; the ping stays silent. Reported once per session.")
 
 
+def prewarm_reminder_sound(probe: ReminderSoundProbe = None,
+                           method: str = None, exists=None) -> None:
+    """Warm the ping's plan, samples and persistent waveOut handle.
+
+    The plan resolves the event's registry assignment and wav path, and the
+    file route reads those samples into the memory cache once. The default
+    memory route also opens its waveOut handle here on a daemon thread, so by
+    the time the first reminder needs it writing samples costs milliseconds
+    instead of the device-open cost. A failure is debug-only: the ping still
+    owns its normal worker and PlaySound fallbacks."""
+    if not sys.platform == 'win32':
+        return
+    probe = probe or default_probe
+    try:
+        kind, target, route = reminder_plan(probe, method, exists)
+        if kind == "file":
+            data = _wav_bytes(target)
+            if route == "memory":
+                parsed = _parse_pcm_wav(data)
+                if parsed is not None:
+                    _WAVEOUT_DEVICE.warm(parsed.format)
+    except Exception as exc:
+        logger.debug(f"Reminder sound prewarm skipped: {exc}")
+
+
+def _play_plan(kind: str, target: str, route: str,
+               probe: ReminderSoundProbe, player: ReminderSoundPlayer,
+               started: float | None = None) -> None:
+    """Carry out one resolved plan, honoring the fallbacks of its route.
+
+    Any failure is swallowed at the debug level and a ping that attempted
+    playback without managing any spends the session's one WARNING."""
+    if kind == "silent":
+        return
+    if started is not None:
+        logger.debug("Reminder sound dispatch: kind=%s route=%s at +%.1f ms",
+                     kind, route, (time.perf_counter() - started) * 1000.0)
+    played = False
+    failure = None
+    try:
+        if kind == "alias":
+            _play_alias(player, target)
+            played = True
+        elif route == "mci":
+            # MCI hands winmm a path and lets the device open the file, so
+            # it would bypass the one read every other route goes through.
+            _wav_bytes(target)
+            player.play_mci(target)
+            played = True
+        elif route == "memory":
+            played = _play_memory(player, target, probe)
+        else:
+            player.play_wav(target)
+            played = True
+    except Exception as e:
+        logger.debug(f"Reminder sound skipped: {e}")
+        failure = e
+    if not played:
+        _warn_unplayed_ping(kind, target, route, failure)
+
+
 def play_reminder_sound(probe: ReminderSoundProbe = None,
                         player: ReminderSoundPlayer = None,
                         method: str = None, exists=None):
     """One ping, honoring the user's assignment and the chosen playback route.
 
-    The whole ping - the registry reads, the wav probe and read, and the
-    playback call - runs on one short-lived daemon worker, so a slow or
-    unavailable assignment location can never stall the GUI thread that
-    asks. The three winsound routes are SND_ASYNC and the MCI route blocks
-    only its own worker. A muted event plays nothing at all. Any failure is
-    a debug line, and a ping that attempted playback without managing any is
-    one WARNING a session: the card is the reminder, the ping is garnish.
-    Returns the worker thread (None off Windows)."""
+    The default memory route plays directly on the caller's thread once its
+    samples are cached (``prewarm_reminder_sound``): with no worker thread
+    between the caller and winmm the sound starts in the same frame as the
+    card. Every other case - a cold cache, another route, or a plan that is
+    not a cached memory file - runs on one short-lived daemon worker, so a
+    slow registry read or wav read can never stall the GUI thread. The
+    winsound routes are SND_ASYNC and the MCI route blocks only its own
+    worker. A muted event plays nothing at all. Any failure is a debug line,
+    and a ping that attempted playback without managing any is one WARNING a
+    session: the card is the reminder, the ping is garnish.
+    Returns the worker thread (None when played synchronously or off
+    Windows)."""
     if not sys.platform == 'win32':
         return None
+    started = time.perf_counter()
     probe = probe or default_probe
     player = player or default_player
-
-    def run() -> None:
-        kind, target, route = "unknown", "", ""
-        played = False
-        failure = None
+    if (method or PLAYBACK_METHOD) == "memory" and _MEMORY_CACHE is not None:
         try:
             kind, target, route = reminder_plan(probe, method, exists)
-            if kind == "silent":
-                return
-            if kind == "alias":
-                _play_alias(player, target)
-                played = True
-            elif route == "mci":
-                # MCI hands winmm a path and lets the device open the file, so
-                # it would bypass the one read every other route goes through.
-                _wav_bytes(target)
-                player.play_mci(target)
-                played = True
-            elif route == "memory":
-                played = _play_memory(player, target, probe)
-            else:
-                player.play_wav(target)
-                played = True
         except Exception as e:
             logger.debug(f"Reminder sound skipped: {e}")
-            failure = e
-        if not played:
-            _warn_unplayed_ping(kind, target, route, failure)
+            _warn_unplayed_ping("unknown", "", "", e)
+            return None
+        if kind == "silent":
+            return None
+        if (kind == "file" and route == "memory"
+                and _cached_wav_data(target) is not None):
+            _play_plan(kind, target, route, probe, player, started)
+            return None
+
+    def run() -> None:
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug("Reminder sound worker entered at +%.1f ms",
+                         (time.perf_counter() - started) * 1000.0)
+        try:
+            kind, target, route = reminder_plan(probe, method, exists)
+        except Exception as e:
+            logger.debug(f"Reminder sound skipped: {e}")
+            _warn_unplayed_ping("unknown", "", "", e)
+            return
+        _play_plan(kind, target, route, probe, player, started)
 
     worker = threading.Thread(target=run, name="reminder-sound", daemon=True)
     worker.start()

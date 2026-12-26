@@ -1856,9 +1856,20 @@ def _round_line(capture):
                 if text.startswith("reminder round:"))
 
 
-def test_a_newly_surfaced_card_pings_once_after_it_is_up(due_tray, monkeypatch):
-    """The sound never precedes the thing it announces: the card is shown
-    and positioned first, then one ping - the round's order pinned."""
+def test_boot_prewarms_the_reminder_sound(make_tray, monkeypatch):
+    """The start-up warm leaves the first card's ping with no cold registry
+    read or wav read on the path that surfaces it."""
+    import core.app_controller as controller
+    calls = []
+    monkeypatch.setattr(controller, "prewarm_reminder_sound",
+                        lambda: calls.append(1))
+    make_tray()
+    assert calls == [1]
+
+
+def test_a_newly_surfaced_card_pings_once_before_it_is_shown(due_tray, monkeypatch):
+    """The ping dispatches first so async playback overlaps the card's
+    show/position work: the round's order pinned."""
     order = []
     real_position = due_tray._position_reminder_card
     monkeypatch.setattr(due_tray, "_position_reminder_card",
@@ -1866,7 +1877,7 @@ def test_a_newly_surfaced_card_pings_once_after_it_is_up(due_tray, monkeypatch):
     monkeypatch.setattr("core.app_controller.play_reminder_sound",
                         lambda: order.append("ping"))
     due_tray._on_reminder_startup_check()
-    assert order == ["position", "ping"]
+    assert order == ["ping", "position"]
     assert due_tray.reminder_card.isVisible()
 
 
