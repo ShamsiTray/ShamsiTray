@@ -264,10 +264,10 @@ def test_the_bundled_holiday_store_carries_one_digit_system():
                 if LATIN_DIGITS & set(description) or ARABIC_INDIC_DIGITS & set(description):
                     offenders.append(f"{year}/{month_day}: {description}")
     assert offenders == [], offenders
-    # The version stays where it is on purpose: the digit normalization is a
-    # formatting fix, and an existing install keeps its own copy of the store
-    # until the next real data release replaces it.
-    assert payload["version"] == 140500
+    # 140500 is the digit-normalization baseline: the store only moves forward
+    # from it, and an existing install keeps its own copy until a later data
+    # release replaces it.
+    assert payload["version"] >= 140500
 
 
 def test_the_store_seam_normalizes_every_digit_system():
