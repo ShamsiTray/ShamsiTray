@@ -198,6 +198,11 @@ class Config:
     # writes no handoff note - so the boot itself is the only witness. Absent
     # (a first run, or a store predating this key) says nothing.
     LAST_RUN_VERSION_SETTING_KEY = "Updates/LastRunVersion"
+    # Signature of the retained-data uninstall marker this store already reset
+    # update bookkeeping for. A marker whose deletion failed is retried without
+    # repeating that reset; a later uninstall writes a fresh file with its own
+    # signature and gets its own reset.
+    UNINSTALLED_MARKER_HANDLED_SETTING_KEY = "Updates/UninstalledMarkerHandled"
     # Facts that must outlive a restart. GitHub's pause is the one that bit: a
     # refusal held only in memory let the next boot ask again inside it, which
     # is the shape that escalates a pause into a ban. The ETag and the release

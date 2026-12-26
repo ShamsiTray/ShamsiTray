@@ -3,6 +3,7 @@ tutorial flow — with every external surface stubbed so main() can run to
 completion inside pytest (it normally ends with app.exec()).
 """
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -69,6 +70,23 @@ class FakeTray:
 
     def release_deferred_update_offer(self):
         self.released_offers += 1
+
+
+class UncontendedLock:
+    """A lock that always acquires; in-process reboots reuse a traceback-held
+    real QLockFile from the prior boot, which only happens in tests."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def setStaleLockTime(self, ms):
+        pass
+
+    def tryLock(self, timeout=0):
+        return True
+
+    def unlock(self):
+        pass
 
 
 class FakeSignal:
@@ -1769,4 +1787,166 @@ def test_main_treats_a_reinstall_over_retained_data_as_a_fresh_install(
     assert not reloaded.value(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY)
     assert not stale_payload.exists()
     assert not marker.exists()
+
+
+def test_main_keeps_the_uninstall_marker_while_reset_writes_are_pending(
+        stubbed, monkeypatch, tmp_path):
+    """A failed reset write lives only in memory; removing the marker would
+    let the next boot load the old bookkeeping and announce an update the
+    reset existed to suppress."""
+    import core.update_checker as update_checker_module
+    from utils.json_settings import JsonSettings
+
+    temp = tmp_path / "Temp"
+    temp.mkdir()
+    monkeypatch.setattr(update_checker_module.tempfile, "gettempdir",
+                        lambda: str(temp))
+    stale_payload = temp / "ShamsiTraySetup-9.9.9.exe"
+    stale_payload.write_bytes(b"MZ-setup")
+    monkeypatch.setattr(APP_CONFIG, "APP_VERSION", "9.9.9")
+
+    settings_path = Path(APP_CONFIG.SETTINGS_FILE_PATH)
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    stored = JsonSettings(settings_path)
+    stored.setValue(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY, "1.4.0")
+    stored.setValue(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY,
+                    str(stale_payload))
+    stored.setValue(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY, "9.9.9")
+    marker = APP_CONFIG.USER_DATA_DIR / APP_CONFIG.UNINSTALLED_MARKER_NAME
+    marker.write_text("retained", encoding="utf-8")
+
+    def disk_full(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("utils.json_settings.os.replace", disk_full)
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    assert _update_notices(stubbed) == []
+    assert marker.is_file()
+    reloaded = JsonSettings(settings_path)
+    assert reloaded.value(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY) == "1.4.0"
+    assert (reloaded.value(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
+            == str(stale_payload))
+    assert (reloaded.value(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY)
+            == "9.9.9")
+
+
+def test_main_retries_marker_cleanup_without_repeating_the_reset(
+        stubbed, monkeypatch, tmp_path):
+    """If marker deletion fails after the reset persisted, the next boot only
+    retries removing that same marker: installer state recorded after the
+    reset (a newer setup the user chose to run later) must survive."""
+    import core.update_checker as update_checker_module
+    from utils.json_settings import JsonSettings
+
+    temp = tmp_path / "Temp"
+    temp.mkdir()
+    monkeypatch.setattr(update_checker_module.tempfile, "gettempdir",
+                        lambda: str(temp))
+    stale_payload = temp / "ShamsiTraySetup-9.9.9.exe"
+    stale_payload.write_bytes(b"MZ-setup")
+    monkeypatch.setattr(APP_CONFIG, "APP_VERSION", "9.9.9")
+
+    settings_path = Path(APP_CONFIG.SETTINGS_FILE_PATH)
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    stored = JsonSettings(settings_path)
+    stored.setValue(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY, "1.4.0")
+    stored.setValue(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY,
+                    str(stale_payload))
+    stored.setValue(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY, "9.9.9")
+    marker = APP_CONFIG.USER_DATA_DIR / APP_CONFIG.UNINSTALLED_MARKER_NAME
+    marker.write_text("retained", encoding="utf-8")
+
+    real_unlink = Path.unlink
+
+    def refusing_marker_unlink(self, *args, **kwargs):
+        if Path(self).resolve() == marker.resolve():
+            raise PermissionError("marker held open")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(main_module, "QLockFile", UncontendedLock)
+    monkeypatch.setattr(Path, "unlink", refusing_marker_unlink)
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    assert marker.is_file()
+    assert _update_notices(stubbed) == []
+    reloaded = JsonSettings(settings_path)
+    assert reloaded.value(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY) == "9.9.9"
+    assert not stale_payload.exists()
+    assert not reloaded.value(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
+    assert not reloaded.value(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY)
+
+    newer_payload = temp / "ShamsiTraySetup-10.0.0.exe"
+    newer_payload.write_bytes(b"MZ-newer")
+    reloaded.setValue(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY,
+                      str(newer_payload))
+    reloaded.setValue(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY,
+                      "10.0.0")
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    assert not marker.exists()
+    assert newer_payload.is_file()
+    reloaded = JsonSettings(settings_path)
+    assert (reloaded.value(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
+            == str(newer_payload))
+    assert (reloaded.value(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY)
+            == "10.0.0")
+    assert _update_notices(stubbed) == []
+
+
+def test_main_resets_again_for_a_later_uninstall_marker(
+        stubbed, monkeypatch, tmp_path):
+    """A fresh uninstall marker has its own signature even when the previous
+    marker's cleanup completed: it gets its own retained-data reset."""
+    import core.update_checker as update_checker_module
+    from utils.json_settings import JsonSettings
+
+    temp = tmp_path / "Temp"
+    temp.mkdir()
+    monkeypatch.setattr(update_checker_module.tempfile, "gettempdir",
+                        lambda: str(temp))
+    monkeypatch.setattr(APP_CONFIG, "APP_VERSION", "9.9.9")
+    settings_path = Path(APP_CONFIG.SETTINGS_FILE_PATH)
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    marker = APP_CONFIG.USER_DATA_DIR / APP_CONFIG.UNINSTALLED_MARKER_NAME
+
+    stored = JsonSettings(settings_path)
+    stored.setValue(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY, "1.4.0")
+    marker.write_text("retained", encoding="utf-8")
+    monkeypatch.setattr(main_module, "QLockFile", UncontendedLock)
+    with pytest.raises(SystemExit):
+        main_module.main()
+    assert not marker.exists()
+    assert JsonSettings(settings_path).value(
+        APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY) == "9.9.9"
+
+    # The next install's own pending update is recorded, then that copy is
+    # uninstalled without removing data: the new marker must reset it too.
+    later_payload = temp / "ShamsiTraySetup-10.0.0.exe"
+    later_payload.write_bytes(b"MZ-later")
+    stored = JsonSettings(settings_path)
+    stored.setValue(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY, "9.9.8")
+    stored.setValue(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY,
+                    str(later_payload))
+    stored.setValue(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY, "10.0.0")
+    marker.write_text("retained", encoding="utf-8")
+    info = marker.stat()
+    os.utime(marker, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    assert not marker.exists()
+    assert not later_payload.exists()
+    reloaded = JsonSettings(settings_path)
+    assert reloaded.value(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY) == "9.9.9"
+    assert not reloaded.value(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
+    assert not reloaded.value(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY)
+    assert _update_notices(stubbed) == []
 
