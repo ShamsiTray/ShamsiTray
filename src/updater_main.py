@@ -833,10 +833,11 @@ def _launch_confirmed(proc: subprocess.Popen, token: str) -> Optional[str]:
                 # after boot, so an instant clean exit is an instant crash.
                 return (f"the updated app exited within the first "
                         f"{_confirm_seconds()} seconds (code {rc})")
-            if pc.update_ready_confirmed(token):
+            now = time.monotonic()
+            if now <= deadline and pc.update_ready_confirmed(token):
                 _log("launched copy confirmed startup readiness")
                 return None
-            if time.monotonic() >= deadline:
+            if now >= deadline:
                 if _terminate_launched(proc):
                     return (f"the updated app did not confirm it finished "
                             f"starting within the first "
