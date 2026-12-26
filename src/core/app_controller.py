@@ -1170,7 +1170,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         """Move the running download out of the way, leaving its bubble.
 
         The card is hidden, not closed: the transfer keeps streaming and the
-        bubble in the tray corner is the way back to «لغو». A collapse with no
+        bubble in the tray corner is the way back to «توقف». A collapse with no
         card on screen is a no-op (a second Esc while collapsed has nothing to
         hide), and a collapse that cannot place the bubble is refused outright
         - a hidden card with no bubble would be a download the user can no
@@ -1381,7 +1381,8 @@ class SystemTrayIcon(QSystemTrayIcon):
 
     def _on_download_failed(self, reason: str):
         """Close the progress card and report a failed download - silently
-        for a user cancel, as a themed card otherwise.
+        for a user stop, as a themed card otherwise, with the partial file
+        kept for the next attempt's automatic resume.
 
         The card carries the two things a failed transfer actually needs: a
         retry of the same release and a way to the releases page. Nothing

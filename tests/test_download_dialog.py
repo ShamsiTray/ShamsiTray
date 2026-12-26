@@ -127,7 +127,7 @@ def test_no_card_text_uses_an_em_or_en_dash(qtbot, state):
     """G11: the card is Persian prose and counters, never a typographic dash -
     in any state it can be put in. Success and failure both close the card
     through `dismiss()` (the failure notice is a separate ConfirmDialog, not
-    card text); «لغو» is the card's own reject."""
+    card text); «توقف» is the card's own stop path."""
     dialog = DownloadUpdateDialog("1.4.0")
     qtbot.addWidget(dialog)
     if state == "unknown_total":
@@ -148,12 +148,15 @@ def test_no_card_text_uses_an_em_or_en_dash(qtbot, state):
             assert dash not in text, (state, text)
 
 
-def test_cancel_button_emits_canceled_once(qtbot):
+def test_stop_button_emits_canceled_once(qtbot):
     dialog = DownloadUpdateDialog("1.4.0")
     qtbot.addWidget(dialog)
     canceled, rejected = [], []
     dialog.canceled.connect(lambda: canceled.append(1))
     dialog.rejected.connect(lambda: rejected.append(1))
+    assert dialog.cancel_button.text() == DownloadUpdateDialog.STOP_CAPTION
+    assert dialog.cancel_button.accessibleName() == DownloadUpdateDialog.STOP_CAPTION
+    assert DownloadUpdateDialog.STOP_CAPTION == "توقف"
     dialog.cancel_button.click()
     assert canceled == [1]
     assert rejected == [1]
@@ -183,11 +186,11 @@ def test_dismiss_does_not_ask_for_the_bubble(qtbot):
     assert hidden == []
 
 
-def test_esc_collapses_the_card_instead_of_aborting(qtbot):
+def test_esc_collapses_the_card_instead_of_stopping(qtbot):
     """Esc on a running card asks to hide it and keeps the transfer alive.
 
-    Esc is the reflexive "get this out of my way" key; making it abort turned
-    one keystroke into a lost download. The controller answers the hide ask
+    Esc is the reflexive "get this out of my way" key; making it stop turned
+    one keystroke into a stopped download. The controller answers the hide ask
     with the tray-corner bubble, which is the way back - and decides whether
     the card hides, so a standalone card stays visible with no bubble."""
     dialog = DownloadUpdateDialog("1.4.0")
@@ -206,8 +209,8 @@ def test_esc_collapses_the_card_instead_of_aborting(qtbot):
     assert dialog.isVisible()
 
 
-def test_alt_f4_aborts_the_running_download(qtbot):
-    """Alt+F4 is a deliberate close: it ends the transfer.
+def test_alt_f4_stops_the_running_download(qtbot):
+    """Alt+F4 is a deliberate close: it stops the transfer.
 
     Qt's own ``QDialog.closeEvent`` routes into ``reject()``, which is the
     collapse path now - so the close is handled on its own, and the two ways
@@ -229,15 +232,16 @@ def test_alt_f4_aborts_the_running_download(qtbot):
 
 
 def test_the_collapse_button_is_the_way_out_of_the_way(qtbot):
-    """«ادامه در پسزمینه» is the card's own collapse control: accent-filled
-    (the default read) beside the destructive «لغو», and it asks to hide
-    rather than aborts; the controller owns the actual hide."""
+    """«ادامه در پس‌زمینه» is the card's own collapse control: accent-filled
+    (the default read) beside the destructive «توقف», and it asks to hide
+    rather than stops; the controller owns the actual hide."""
     dialog = DownloadUpdateDialog("1.4.0")
     qtbot.addWidget(dialog)
     dialog.show()
     QApplication.processEvents()
     assert dialog.hide_button.text() == DownloadUpdateDialog.HIDE_CAPTION
     assert dialog.hide_button.accessibleName() == DownloadUpdateDialog.HIDE_CAPTION
+    assert DownloadUpdateDialog.HIDE_CAPTION == "ادامه در پس\u200cزمینه"
     palette = APP_CONFIG.get_current_palette()
     assert palette["ACCENT_COLOR"] in dialog.hide_button.styleSheet()
     hidden, canceled = [], []

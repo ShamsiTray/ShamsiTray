@@ -124,6 +124,11 @@ class Config:
     SETTINGS_FILE_PATH = USER_DATA_DIR / 'settings.json'
     USER_EVENTS_FILE_PATH = USER_DATA_DIR / 'user_events.json'
     HOLIDAYS_STORE_PATH = USER_DATA_DIR / 'holidays.json'
+    # Written by the uninstaller when the user keeps their data, and consumed
+    # by the next install's first boot: retained data must seed a fresh
+    # installation's update baseline rather than announce an update the old
+    # install never ran. SetupScript.iss writes the same filename.
+    UNINSTALLED_MARKER_NAME = 'uninstalled.flag'
 
     def ensure_user_data_dirs(self) -> bool:
         """Create the user data directories if missing. Returns True when present."""
@@ -193,6 +198,11 @@ class Config:
     # writes no handoff note - so the boot itself is the only witness. Absent
     # (a first run, or a store predating this key) says nothing.
     LAST_RUN_VERSION_SETTING_KEY = "Updates/LastRunVersion"
+    # Signature of the retained-data uninstall marker this store already reset
+    # update bookkeeping for. A marker whose deletion failed is retried without
+    # repeating that reset; a later uninstall writes a fresh file with its own
+    # signature and gets its own reset.
+    UNINSTALLED_MARKER_HANDLED_SETTING_KEY = "Updates/UninstalledMarkerHandled"
     # Facts that must outlive a restart. GitHub's pause is the one that bit: a
     # refusal held only in memory let the next boot ask again inside it, which
     # is the shape that escalates a pause into a ban. The ETag and the release
@@ -241,7 +251,7 @@ class Config:
     # is derived from this slug so a build can never half-move to another repo -
     # the needless failure that shape produces is an update check asking one
     # host for the release and another for the holiday file.
-    # tools/make_update_test_repo.py rewrites exactly this line.
+    # build/make_update_test_repo.py rewrites exactly this line.
     UPDATE_REPO_SLUG = "ShamsiTray/ShamsiTray"
     # The PRIMARY app-update source: a file the release step commits beside the
     # release it describes, so a check spends none of GitHub's 60-an-hour API

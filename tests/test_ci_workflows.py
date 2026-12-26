@@ -100,7 +100,7 @@ def test_windows_workflow_runs_every_gate_before_packaging():
     assert "type: boolean" in text
     for command in (
         "python build/check_versions.py",
-        "python -m ruff check src/ tests/ run.py build/ tools/",
+        "python -m ruff check src/ tests/ run.py build/",
         "python -m pytest -q",
     ):
         assert command in text

@@ -600,61 +600,70 @@ def test_a_failed_run_leaves_no_staging_tree(staged, failing_call):
     assert not staged.stage_path().exists(), "the staging tree must not linger"
 
 
-def test_a_held_folder_is_reported_as_in_use(staged):
-    """A folder another program holds (Windows' sharing violation) is the
-    ordinary cause, and the report names it plainly: the raw WinError text
-    stays in the log, the user reads what to close."""
+@pytest.mark.parametrize("winerror", [5, 32, 33])
+def test_a_blocked_folder_is_reported_as_possibly_in_use(staged, winerror):
+    """A folder move refused by a hold can arrive as access denied (5) just as
+    often as a sharing/lock violation (32/33), so all three word the cause as
+    possibly held or denied, name what to close, and keep the raw WinError and
+    paths in the log only."""
+    raw_path = "C:/private/ShamsiTray"
     error = PermissionError(
-        13, "The process cannot access the file because it is being used by "
-            "another process")
-    error.winerror = 32
+        13, f"Access is denied: {raw_path} -> {raw_path}.old")
+    error.winerror = winerror
     staged.patch_rename_to_fail_on({1}, error=error)
 
     assert staged.run() == um.FAILED_RESTORED_EXIT
 
     text = staged.box_text()
-    assert "another program is using it" in text
-    assert "Close any window" in text
+    assert "Windows refused to move the app folder" in text
+    assert "another program may have the app folder open" in text
+    assert "or Windows denied access" in text
+    for holder in ("File Explorer", "terminal", "archive tool",
+                   "antivirus scan"):
+        assert holder in text
+    assert "Close anything using that folder" in text
+    assert "open ShamsiTray and check for updates again" in text
     assert "WinError" not in text
+    assert raw_path not in text
     assert "Nothing was moved" in text
     assert not staged.stage_path().exists()
 
-
-def test_access_denied_is_not_reported_as_a_folder_in_use(staged):
-    """A permissions refusal (ERROR_ACCESS_DENIED) is a different problem:
-    telling the user another program holds the folder would send them closing
-    windows that were never the cause."""
-    error = PermissionError(13, "Access is denied")
-    error.winerror = 5
-    staged.patch_rename_to_fail_on({1}, error=error)
-
-    assert staged.run() == um.FAILED_RESTORED_EXIT
-
-    text = staged.box_text()
-    assert "another program is using it" not in text
-    assert "Close any window" not in text
-    assert "Access is denied" in text  # the technical cause still names itself
+    log = (staged.tmp / "updater.log").read_text(encoding="utf-8")
+    assert f"[WinError {winerror}]" in log
+    assert raw_path in log
+    assert "nothing had been moved" in log
 
 
-def test_a_mid_swap_sharing_failure_still_reverses_and_cleans_up(staged):
+@pytest.mark.parametrize("winerror", [5, 32, 33])
+def test_a_mid_swap_blocked_folder_still_reverses_and_cleans_up(staged,
+                                                               winerror):
     """The reported shape when the hold bites on a later move: the app folder
     already retired to the backup, then the lift is refused. The previous
     version comes back, the staging tree does not survive, and the report
-    names the holder instead of a raw WinError."""
-    error = PermissionError(13, "in use")
-    error.winerror = 32
+    names the possible holder instead of a raw WinError."""
+    raw_path = "C:/private/ShamsiTray"
+    error = PermissionError(13, f"Access is denied: {raw_path}")
+    error.winerror = winerror
     before = staged.snapshot()
     staged.patch_rename_to_fail_on({2}, error=error)
 
     assert staged.run() == um.FAILED_RESTORED_EXIT
 
     text = staged.box_text()
-    assert "another program is using it" in text
+    assert "another program may have the app folder open" in text
+    assert "or Windows denied access" in text
     assert "back in place" in text
+    assert "Close anything using that folder" in text
+    assert "open ShamsiTray and check for updates again" in text
     assert "WinError" not in text
+    assert raw_path not in text
     assert staged.snapshot() == before
     assert not staged.stage_path().exists()
     assert not staged.backup_path().exists()
+
+    log = (staged.tmp / "updater.log").read_text(encoding="utf-8")
+    assert f"[WinError {winerror}]" in log
+    assert raw_path in log
 
 
 def test_rollback_failure_names_the_manual_recovery(staged):
@@ -850,6 +859,75 @@ def test_contention_exit_is_refused_and_left_applied_without_rollback(staged):
     assert (staged.app_dir / pc.APP_EXE_NAME).read_bytes() == NEW_EXE
     assert (staged.backup_path() / pc.APP_EXE_NAME).read_bytes() == OLD_EXE
     assert staged.read_back_record()["state"] == "failed"
+
+
+def test_a_slow_boot_confirming_readiness_after_two_seconds_is_accepted(
+        tmp_path, monkeypatch):
+    """A healthy cold start can exceed two seconds; the confirm window must
+    wait long enough for the readiness signal instead of rolling it back."""
+    now = [0.0]
+    monkeypatch.setattr(um.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        um.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    monkeypatch.setattr(um.pc, "update_ready_confirmed",
+                        lambda token: now[0] >= 5.0)
+    monkeypatch.setattr(um, "_log_path", lambda: tmp_path / "updater.log")
+
+    assert um._launch_confirmed(FakeProc(rc=None), "0" * 32) is None
+    assert now[0] >= 5.0
+
+
+def _drive_confirm_to(monkeypatch, tmp_path, arrival_s, ready_at=None,
+                      proc=None):
+    """Run the real 30 s confirm window on a deterministic clock at arrival_s."""
+    now = [0.0]
+
+    def sleep(_seconds):
+        now[0] = arrival_s
+
+    monkeypatch.setattr(um.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(um.time, "sleep", sleep)
+    monkeypatch.setattr(
+        um.pc, "update_ready_confirmed",
+        lambda token: ready_at is not None and now[0] >= ready_at)
+    monkeypatch.setattr(um, "_log_path", lambda: tmp_path / "updater.log")
+    return um._launch_confirmed(proc or FakeProc(rc=None), "1" * 32)
+
+
+def test_readiness_is_accepted_just_below_the_confirm_boundary(
+        tmp_path, monkeypatch):
+    assert um.LAUNCH_CONFIRM_MS == 30_000
+    proc = FakeProc(rc=None)
+
+    result = _drive_confirm_to(monkeypatch, tmp_path, 29.999, 29.999, proc)
+
+    assert result is None
+    assert proc.terminated is False
+
+
+def test_readiness_at_the_confirm_boundary_is_accepted(tmp_path, monkeypatch):
+    proc = FakeProc(rc=None)
+
+    result = _drive_confirm_to(monkeypatch, tmp_path, 30.0, 30.0, proc)
+
+    assert result is None
+    assert proc.terminated is False
+
+
+@pytest.mark.parametrize("arrival_s,ready_at", [
+    (30.0, None),
+    (30.001, 30.001),
+])
+def test_the_confirm_window_times_out_at_and_above_the_boundary(
+        tmp_path, monkeypatch, arrival_s, ready_at):
+    proc = FakeProc(rc=None)
+
+    result = _drive_confirm_to(
+        monkeypatch, tmp_path, arrival_s, ready_at, proc)
+
+    assert "did not confirm" in result
+    assert "30 seconds" in result
+    assert proc.terminated is True
 
 
 def test_a_surviving_boot_that_never_confirms_readiness_rolls_back(staged):
