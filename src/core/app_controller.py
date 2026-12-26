@@ -12,6 +12,7 @@ controller for the application. It manages:
 """
 import os
 import sys
+import time
 import datetime
 import logging
 from pathlib import Path
@@ -91,7 +92,7 @@ from utils.holiday_io import read_version, resolve_holidays_store
 from utils.json_settings import JsonSettings
 from utils.logger import setup_logging
 from utils.native_events import TimeChangeEventFilter
-from utils.notification_sound import play_reminder_sound
+from utils.notification_sound import play_reminder_sound, prewarm_reminder_sound
 from utils.startup_registry import RUN_KEY_PATH, StartupRegistry
 from utils.windows_theme import WindowsThemeBackend
 from utils.ui_helpers import (center_on_screen, create_tray_pixmap,
@@ -409,6 +410,10 @@ class SystemTrayIcon(QSystemTrayIcon):
         self.update_tray_icon(force=True)
 
         # --- reminders --------------------------------------------------------------
+        # Warm the reminder ping's registry plan and wav samples now, so the
+        # first card's sound starts without a cold registry or disk read on
+        # the path that surfaces it.
+        prewarm_reminder_sound()
         # The born-ack snapshot starts None and the store hook ignores reminder
         # work while it is None, so the seed below (after the startup cleanup
         # that opened __init__) anchors the diff on the settled store and the
@@ -2259,8 +2264,9 @@ class SystemTrayIcon(QSystemTrayIcon):
         anchor makes the growth go upward, which a stale position would
         not survive. A relabel-only round (a countdown at midnight) leaves
         the geometry alone. Rows the card had not surfaced before this
-        round are the fresh ones; they cost one ping, after the card is up
-        so the sound never precedes the thing it announces. The ping does
+        round are the fresh ones; they cost one ping, dispatched just before
+        the show/position/raise work so async playback overlaps the card's
+        mapping instead of trailing it by a worker thread. The ping does
         not wait for the calendar: a card ordered beneath the open popup is
         still visible (the user can drag the popup aside), so withholding
         the sound would only delay it past the row it announces.
@@ -2277,11 +2283,13 @@ class SystemTrayIcon(QSystemTrayIcon):
             if not due:
                 return 0, "none"
             self.reminder_card = self._build_reminder_card()
+        timer_start = time.perf_counter()
         was_hidden = not self.reminder_card.isVisible()
         before_ids = {id_text for row in self.reminder_card._rows
                       for id_text in row.ids}
         changed = self.reminder_card.reconcile(due, now,
                                                resurfaced_ids=resurfaced_ids)
+        timer_reconciled = time.perf_counter()
         items = {(item.key, item.occurrence): item for item in due}
         for row in self.reminder_card._rows:
             item = items.get((row.key, row.occurrence))
@@ -2289,6 +2297,17 @@ class SystemTrayIcon(QSystemTrayIcon):
                 row.set_snooze_options(
                     allowed_snooze_kinds(item.occurrence, item.fire_at, now),
                     custom=custom_snooze_available(item.occurrence, now))
+        after_ids = {id_text for row in self.reminder_card._rows
+                     for id_text in row.ids}
+        new_ids = after_ids - before_ids
+        ping = "none"
+        timer_ping_start = timer_ping_done = None
+        if new_ids - set(silent_ids):
+            timer_ping_start = time.perf_counter()
+            self._ping_reminder()
+            timer_ping_done = time.perf_counter()
+            ping = "played"
+        timer_before_show = time.perf_counter()
         if was_hidden and self.reminder_card.row_count():
             # A card that was down re-reads the tray's screen before it
             # surfaces: the monitor may have moved under it while hidden.
@@ -2296,10 +2315,13 @@ class SystemTrayIcon(QSystemTrayIcon):
             self.reminder_card.retarget_screen(screen)
             self._wire_reminder_card_screen(screen)
             self.reminder_card.show()
+        timer_shown = time.perf_counter()
+        timer_positioned = timer_raised = None
         popup_open = (self.calendar_widget is not None
                       and self.calendar_widget.isVisible())
         if (changed or was_hidden) and self.reminder_card.isVisible():
             self._position_reminder_card()
+            timer_positioned = time.perf_counter()
             if popup_open:
                 # The card keeps its anchor and stays visible: it is ordered
                 # directly beneath the calendar, which keeps it above every
@@ -2307,13 +2329,25 @@ class SystemTrayIcon(QSystemTrayIcon):
                 self.reminder_card.order_below(self.calendar_widget)
             else:
                 self.reminder_card.raise_()
-        after_ids = {id_text for row in self.reminder_card._rows
-                     for id_text in row.ids}
-        new_ids = after_ids - before_ids
-        ping = "none"
-        if new_ids - set(silent_ids):
-            self._ping_reminder()
-            ping = "played"
+            timer_raised = time.perf_counter()
+        timer_end = time.perf_counter()
+        ping_ms = (timer_ping_done - timer_ping_start) * 1000.0 \
+            if timer_ping_done is not None else 0.0
+        show_ms = (timer_shown - timer_before_show) * 1000.0
+        position_ms = ((timer_positioned - timer_shown) * 1000.0
+                       if timer_positioned is not None else 0.0)
+        raise_ms = ((timer_raised - timer_positioned) * 1000.0
+                    if timer_raised is not None else 0.0)
+        timing_format = (
+            "reminder card timing: reconcile=%.2fms ping=%.2fms (%s) "
+            "show=%.2fms position=%.2fms raise=%.2fms total=%.2fms")
+        timing_args = (
+            (timer_reconciled - timer_start) * 1000.0, ping_ms, ping,
+            show_ms, position_ms, raise_ms, (timer_end - timer_start) * 1000.0)
+        if ping != "none":
+            logger.info(timing_format, *timing_args)
+        elif logger.isEnabledFor(logging.DEBUG):
+            logger.debug(timing_format, *timing_args)
         return len(new_ids), ping
 
     def _yield_reminder_card_to_calendar(self) -> None:
