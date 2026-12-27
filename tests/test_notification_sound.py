@@ -92,6 +92,32 @@ class _RecordingPlayer:
         self._record("mci", path)
 
 
+class _FakeSoundWatch:
+    """Fake OS change watcher: tests signal ``changed`` to stand for a
+    registry-assignment or wav-file edit."""
+    instances = []
+
+    def __init__(self, wav_path):
+        self.wav_path = wav_path
+        self.thread = threading.get_ident()
+        self.changed = threading.Event()
+        self.closed = threading.Event()
+        self.released = False
+        _FakeSoundWatch.instances.append(self)
+
+    def wait(self):
+        while not self.closed.is_set():
+            if self.changed.wait(0.02):
+                return True
+        return False
+
+    def close(self):
+        self.closed.set()
+
+    def release(self):
+        self.released = True
+
+
 class _FakeWinSound:
     """Records what the real player hands winsound; raises on demand."""
     SND_ALIAS = 0x00010000
@@ -183,6 +209,10 @@ def fake_sound_stack(monkeypatch):
     _FakeWinReg.assignment_denial = None
     _FakeWinReg.queries = ()
     _FakeWinSound.calls = ()
+    _FakeSoundWatch.instances = []
+    old_thread = ns._stop_prepared_watch()
+    if old_thread is not None and old_thread is not threading.current_thread():
+        old_thread.join(timeout=2)
     ns._MEMORY_CACHE = None
     ns._MEMORY_BUFFERS.clear()
     ns._PLAY_FAILURE_LOGGED = False
@@ -190,11 +220,19 @@ def fake_sound_stack(monkeypatch):
     ns._PREWARM_TOKEN = None
     device = ns._PersistentWaveOut(backend_factory=_FakeWaveBackend)
     monkeypatch.setattr(ns, "_WAVEOUT_DEVICE", device)
+    monkeypatch.setattr(ns, "_CREATE_SOUND_WATCH", _FakeSoundWatch)
     monkeypatch.setattr(ns, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(ns, "winreg", _FakeWinReg, raising=False)
     monkeypatch.setattr(ns, "winsound", _FakeWinSound, raising=False)
     monkeypatch.delenv("SystemRoot", raising=False)
     yield
+    thread = ns._stop_prepared_watch()
+    if thread is not None and thread is not threading.current_thread():
+        thread.join(timeout=2)
+    with ns._PREWARM_LOCK:
+        ns._PREWARM_TOKEN = None
+        ns._PREPARED = None
+        ns._MEMORY_CACHE = None
     device.close()
 
 
@@ -1173,7 +1211,10 @@ def test_prewarm_opens_the_persistent_device_for_a_pcm_wav(
     backend = _FakeWaveBackend()
     device = ns._PersistentWaveOut(backend_factory=lambda: backend)
     monkeypatch.setattr(ns, "_WAVEOUT_DEVICE", device)
-    ns.prewarm_reminder_sound(exists=lambda path: True)
+    worker = ns.prewarm_reminder_sound(exists=lambda path: True)
+    assert worker is not None
+    worker.join(timeout=5)
+    assert not worker.is_alive()
     assert _wait_until(lambda: device._handle == backend.handle)
     assert len(backend.opened) == 1
     assert backend.opened[0] == ns._parse_pcm_wav(payload).format
@@ -1417,7 +1458,7 @@ def test_the_whole_prewarm_runs_on_the_worker_thread(monkeypatch, tmp_path):
     caller = threading.get_ident()
     seen = []
     real_plan = ns.reminder_plan
-    real_entry = ns._wav_entry
+    real_entry = ns._load_wav_entry
     real_parse = ns._parse_pcm_wav
     real_local = ns._is_local_path
     real_warm = device.warm
@@ -1443,7 +1484,7 @@ def test_the_whole_prewarm_runs_on_the_worker_thread(monkeypatch, tmp_path):
         return real_warm(fmt)
 
     monkeypatch.setattr(ns, "reminder_plan", spy_plan)
-    monkeypatch.setattr(ns, "_wav_entry", spy_entry)
+    monkeypatch.setattr(ns, "_load_wav_entry", spy_entry)
     monkeypatch.setattr(ns, "_parse_pcm_wav", spy_parse)
     monkeypatch.setattr(ns, "_is_local_path", spy_local)
     monkeypatch.setattr(device, "warm", spy_warm)
@@ -1463,13 +1504,24 @@ def test_the_whole_prewarm_runs_on_the_worker_thread(monkeypatch, tmp_path):
 def test_a_remote_wav_is_never_prepared_for_inline_playback(monkeypatch):
     remote = r"\\server\share\ping.wav"
     _assigned(remote)
+    metadata = []
+
+    def stub_getmtime(path):
+        metadata.append(path)
+        return 1234.0
+
+    monkeypatch.setattr(ns.os.path, "getmtime", stub_getmtime)
     monkeypatch.setattr(ns, "_read_wav", lambda path: _pcm_wav())
     monkeypatch.setattr(ns, "_winmm_play", lambda data, flags: True)
+    # Keep the real local-drive probe under test: it must refuse the UNC name.
+    assert ns._is_local_path(remote) is False
     worker = ns.prewarm_reminder_sound(exists=lambda path: True)
     assert worker is not None
     worker.join(timeout=5)
     assert not worker.is_alive()
     assert ns._PREPARED is None
+    assert _FakeSoundWatch.instances == []
+    assert metadata == [remote]
     player = _RecordingPlayer()
     ping_worker = ns.play_reminder_sound(player=player,
                                          exists=lambda path: True)
@@ -1643,6 +1695,251 @@ def test_a_stale_prewarm_worker_cannot_publish_over_a_newer_one(
     first.join(timeout=5)
     assert not first.is_alive()
     assert ns._PREPARED is published
+
+
+def test_a_superseded_prewarm_cannot_replace_the_published_cache(
+        monkeypatch, tmp_path):
+    """A stale worker finishing its wav read after a newer prewarm published
+    must leave both the cache entry and the prepared fast path alone."""
+    wav = tmp_path / "ping.wav"
+    wav.write_bytes(_pcm_wav())
+    _assigned(str(wav))
+    monkeypatch.setattr(ns, "_winmm_play", lambda data, flags: True)
+    entered = threading.Event()
+    release = threading.Event()
+    real_load = ns._load_wav_entry
+    stale_payload = _pcm_wav(data=b"\x11" * 8)
+    calls = []
+
+    def controlled_load(path):
+        calls.append(path)
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(5)
+            return (path, 1234.0), stale_payload
+        return real_load(path)
+
+    monkeypatch.setattr(ns, "_load_wav_entry", controlled_load)
+    first = ns.prewarm_reminder_sound(exists=lambda path: True)
+    assert first is not None
+    assert entered.wait(5)
+    second = ns.prewarm_reminder_sound(exists=lambda path: True)
+    assert second is not None
+    second.join(timeout=5)
+    assert not second.is_alive()
+    published = ns._PREPARED
+    assert published is not None
+    newer_cache = ns._MEMORY_CACHE
+    assert newer_cache is not None
+    assert newer_cache[1] is published.data
+    release.set()
+    first.join(timeout=5)
+    assert not first.is_alive()
+    assert ns._MEMORY_CACHE is newer_cache
+    assert ns._PREPARED is published
+    assert _FakeSoundWatch.instances[0].released is True
+    assert _FakeSoundWatch.instances[-1].released is False
+    seen = []
+
+    class PreparedPlayer(_RecordingPlayer):
+        def play_prepared_memory(self, data, parsed):
+            seen.append((threading.get_ident(), data, parsed))
+
+    caller = threading.get_ident()
+    assert ns.play_reminder_sound(player=PreparedPlayer()) is None
+    assert seen == [(caller, published.data, published.wav)]
+
+
+def test_a_watch_assignment_change_invalidates_and_reprewarms(
+        monkeypatch, tmp_path):
+    first_wav = tmp_path / "first.wav"
+    second_wav = tmp_path / "second.wav"
+    first_payload = _pcm_wav(data=b"\x01" * 8)
+    second_payload = _pcm_wav(data=b"\x02" * 8)
+    first_wav.write_bytes(first_payload)
+    second_wav.write_bytes(second_payload)
+    _assigned(str(first_wav))
+    monkeypatch.setattr(ns, "_winmm_play", lambda data, flags: True)
+    caller = threading.get_ident()
+    entered = threading.Event()
+    release = threading.Event()
+    real_load = ns._load_wav_entry
+    loads = []
+
+    def controlled_load(path):
+        loads.append(threading.get_ident())
+        if len(loads) == 2:
+            entered.set()
+            assert release.wait(5)
+        return real_load(path)
+
+    monkeypatch.setattr(ns, "_load_wav_entry", controlled_load)
+    worker = ns.prewarm_reminder_sound(exists=lambda path: True)
+    assert worker is not None
+    worker.join(timeout=5)
+    assert ns._PREPARED is not None
+    assert ns._PREPARED.target == str(first_wav)
+    first_watch = _FakeSoundWatch.instances[-1]
+    _assigned(str(second_wav))
+    first_watch.changed.set()
+    assert entered.wait(5)
+    assert ns._PREPARED is None
+    assert ns._MEMORY_CACHE is None
+    player = _RecordingPlayer()
+    ping = ns.play_reminder_sound(player=player, exists=lambda path: True)
+    assert ping is not None
+    ping.join(timeout=5)
+    assert not ping.is_alive()
+    assert player.calls == [("memory", str(second_wav))]
+    release.set()
+    assert _wait_until(
+        lambda: ns._PREPARED is not None
+        and ns._PREPARED.target == str(second_wav))
+    assert _wait_until(lambda: first_watch.released)
+    second_watch = _FakeSoundWatch.instances[-1]
+    assert second_watch is not first_watch
+    assert second_watch.thread != caller
+    assert all(ident != caller for ident in loads)
+    prepared = []
+    caller = threading.get_ident()
+
+    class PreparedPlayer(_RecordingPlayer):
+        def play_prepared_memory(self, data, parsed):
+            prepared.append((threading.get_ident(), data))
+
+    assert ns.play_reminder_sound(player=PreparedPlayer()) is None
+    assert prepared == [(caller, second_payload)]
+
+
+def test_a_watch_mute_toggle_invalidates_prepared_playback(
+        monkeypatch, tmp_path):
+    wav = tmp_path / "ping.wav"
+    wav.write_bytes(_pcm_wav())
+    _assigned(str(wav))
+    monkeypatch.setattr(ns, "_winmm_play", lambda data, flags: True)
+    caller = threading.get_ident()
+    real_plan = ns.reminder_plan
+    plan_threads = []
+
+    def spy_plan(*args, **kwargs):
+        plan_threads.append(threading.get_ident())
+        return real_plan(*args, **kwargs)
+
+    monkeypatch.setattr(ns, "reminder_plan", spy_plan)
+    worker = ns.prewarm_reminder_sound(exists=lambda path: True)
+    assert worker is not None
+    worker.join(timeout=5)
+    assert ns._PREPARED is not None
+    watch = _FakeSoundWatch.instances[-1]
+    _assigned("(None)")
+    watch.changed.set()
+    assert _wait_until(lambda: watch.released)
+    assert _wait_until(lambda: ns._PREPARED is None)
+    assert ns._MEMORY_CACHE is None
+    player = _RecordingPlayer()
+    ping = ns.play_reminder_sound(player=player, exists=lambda path: True)
+    assert ping is not None
+    ping.join(timeout=5)
+    assert not ping.is_alive()
+    assert player.calls == []
+    assert _FakeSoundWatch.instances == [watch]
+    assert plan_threads and all(ident != caller for ident in plan_threads)
+
+
+def test_a_watch_wav_edit_invalidates_prepared_samples(
+        monkeypatch, tmp_path):
+    wav = tmp_path / "ping.wav"
+    first_payload = _pcm_wav(data=b"\x01" * 8)
+    second_payload = _pcm_wav(data=b"\x02" * 8)
+    wav.write_bytes(first_payload)
+    _assigned(str(wav))
+    monkeypatch.setattr(ns, "_winmm_play", lambda data, flags: True)
+    caller = threading.get_ident()
+    reads = []
+    real_read = ns._read_wav
+
+    def spy_read(path):
+        reads.append(threading.get_ident())
+        return real_read(path)
+
+    monkeypatch.setattr(ns, "_read_wav", spy_read)
+    worker = ns.prewarm_reminder_sound(exists=lambda path: True)
+    assert worker is not None
+    worker.join(timeout=5)
+    assert ns._PREPARED is not None
+    assert ns._PREPARED.data == first_payload
+    watch = _FakeSoundWatch.instances[-1]
+    wav.write_bytes(second_payload)
+    stat = wav.stat()
+    os.utime(wav, (stat.st_atime, stat.st_mtime + 5))
+    watch.changed.set()
+    assert _wait_until(
+        lambda: ns._PREPARED is not None
+        and ns._PREPARED.data == second_payload)
+    assert _wait_until(lambda: watch.released)
+    assert ns._MEMORY_CACHE[1] == second_payload
+    assert len(reads) == 2
+    assert all(ident != caller for ident in reads)
+    replacement = _FakeSoundWatch.instances[-1]
+    assert replacement is not watch
+    assert replacement.thread != caller
+    prepared = []
+
+    class PreparedPlayer(_RecordingPlayer):
+        def play_prepared_memory(self, data, parsed):
+            prepared.append((threading.get_ident(), data))
+
+    assert ns.play_reminder_sound(player=PreparedPlayer()) is None
+    assert prepared == [(caller, second_payload)]
+
+
+def test_a_prewarm_read_failure_releases_its_watch(
+        monkeypatch, captured, tmp_path):
+    wav = tmp_path / "ping.wav"
+    wav.write_bytes(_pcm_wav())
+    _assigned(str(wav))
+
+    def broken_load(path):
+        raise OSError("file vanished")
+
+    monkeypatch.setattr(ns, "_load_wav_entry", broken_load)
+    worker = ns.prewarm_reminder_sound(exists=lambda path: True)
+    assert worker is not None
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert ns._PREPARED is None
+    assert len(_FakeSoundWatch.instances) == 1
+    assert _FakeSoundWatch.instances[0].closed.is_set()
+    assert _FakeSoundWatch.instances[0].released is True
+    assert captured.warnings == []
+
+
+def test_a_failed_watch_disables_prepared_playback(
+        monkeypatch, tmp_path):
+    wav = tmp_path / "ping.wav"
+    wav.write_bytes(_pcm_wav())
+    _assigned(str(wav))
+
+    class BrokenWatch(_FakeSoundWatch):
+        def wait(self):
+            raise OSError("watch failed")
+
+    monkeypatch.setattr(ns, "_CREATE_SOUND_WATCH", BrokenWatch)
+    monkeypatch.setattr(ns, "_winmm_play", lambda data, flags: True)
+    worker = ns.prewarm_reminder_sound(exists=lambda path: True)
+    assert worker is not None
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert _wait_until(lambda: ns._PREPARED is None)
+    assert ns._MEMORY_CACHE is None
+    assert len(BrokenWatch.instances) == 1
+    assert _wait_until(lambda: BrokenWatch.instances[0].released)
+    player = _RecordingPlayer()
+    ping = ns.play_reminder_sound(player=player, exists=lambda path: True)
+    assert ping is not None
+    ping.join(timeout=5)
+    assert not ping.is_alive()
+    assert player.calls == [("memory", str(wav))]
 
 
 def test_starting_a_prewarm_clears_the_previous_prepared_plan(

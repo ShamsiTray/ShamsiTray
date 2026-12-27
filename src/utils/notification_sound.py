@@ -88,6 +88,11 @@ _PREPARED = None
 # token check with the assignment it guards.
 _PREWARM_TOKEN = None
 _PREWARM_LOCK = threading.Lock()
+# The running change watcher behind _PREPARED. _CREATE_SOUND_WATCH is the
+# factory seam tests replace so they never open a watch on the host's real
+# registry; _WindowsSoundWatch below is the production default.
+_PREPARED_WATCH = None
+_PREPARED_WATCH_THREAD = None
 # A ping that tried to play and played nothing is worth one log line per
 # session: the card is the reminder and the ping is garnish, so a failure never
 # reaches a dialog - but on a stripped Windows image (the Media folder wiped,
@@ -104,14 +109,26 @@ def _read_wav(path: str) -> bytes:
         return handle.read()
 
 
+def _load_wav_entry(path: str) -> tuple[tuple, bytes]:
+    """Read a wav's cache key and samples without touching the shared cache."""
+    key = (path, os.path.getmtime(path))
+    return key, _read_wav(path)
+
+
 def _wav_entry(path: str) -> tuple[tuple, bytes]:
     """The wav's cache key and samples, read once per (path, modification time)."""
     global _MEMORY_CACHE
     key = (path, os.path.getmtime(path))
-    if _MEMORY_CACHE is not None and _MEMORY_CACHE[0] == key:
-        return key, _MEMORY_CACHE[1]
+    with _PREWARM_LOCK:
+        cached = _MEMORY_CACHE
+    if cached is not None and cached[0] == key:
+        return key, cached[1]
     data = _read_wav(path)
-    _MEMORY_CACHE = (key, data)
+    with _PREWARM_LOCK:
+        cached = _MEMORY_CACHE
+        if cached is not None and cached[0] == key:
+            return key, cached[1]
+        _MEMORY_CACHE = (key, data)
     return key, data
 
 
@@ -178,6 +195,305 @@ class _WarmedSound:
     cache_key: tuple
     data: bytes
     wav: _PcmWav
+
+
+class _WindowsSoundWatch:
+    """Event-driven watcher for the prepared reminder wav and its assignment.
+
+    ``wait()`` blocks on Windows change-notification handles for the reminder
+    sound scheme's registry tree (assignment edits and mutes) and the assigned
+    wav's folder (file edits and replacements), plus a private stop event.
+    Every call waits for one change; the owner closes the watch once it acted
+    on that change or is preparing a replacement."""
+
+    _KEY_NOTIFY = 0x0010
+    _REG_NOTIFY_FILTER = 0x00000001 | 0x00000002 | 0x00000004
+    _FILE_NOTIFY_FILTER = 0x00000001 | 0x00000008 | 0x00000010 | 0x00000040
+    # HKEY_CURRENT_USER is (HKEY)(LONG)0x80000001 - sign-extended on 64-bit.
+    _HKEY_CURRENT_USER = -0x7FFFFFFF
+    _WAIT_OBJECT_0 = 0
+    _WAIT_FAILED = 0xFFFFFFFF
+
+    def __init__(self, wav_path: str):
+        import ctypes
+        from ctypes import wintypes
+
+        self._ctypes = ctypes
+        self._wintypes = wintypes
+        self._lock = threading.Lock()
+        self._closed = False
+        self._released = False
+        self._stop_event = None
+        self._reg_key = None
+        self._reg_event = None
+        self._file_handle = None
+        self._handles = []
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+        self._kernel = kernel
+        self._advapi = advapi
+
+        kernel.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL,
+                                        wintypes.BOOL, wintypes.LPCWSTR]
+        kernel.CreateEventW.restype = wintypes.HANDLE
+        kernel.SetEvent.argtypes = [wintypes.HANDLE]
+        kernel.SetEvent.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle.restype = wintypes.BOOL
+        kernel.WaitForMultipleObjects.argtypes = [
+            wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE),
+            wintypes.BOOL, wintypes.DWORD]
+        kernel.WaitForMultipleObjects.restype = wintypes.DWORD
+        kernel.FindFirstChangeNotificationW.argtypes = [
+            wintypes.LPCWSTR, wintypes.BOOL, wintypes.DWORD]
+        kernel.FindFirstChangeNotificationW.restype = wintypes.HANDLE
+        kernel.FindCloseChangeNotification.argtypes = [wintypes.HANDLE]
+        kernel.FindCloseChangeNotification.restype = wintypes.BOOL
+        advapi.RegOpenKeyExW.argtypes = [
+            wintypes.HKEY, wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+            ctypes.POINTER(wintypes.HKEY)]
+        advapi.RegOpenKeyExW.restype = wintypes.LONG
+        advapi.RegNotifyChangeKeyValue.argtypes = [
+            wintypes.HKEY, wintypes.BOOL, wintypes.DWORD, wintypes.HANDLE,
+            wintypes.BOOL]
+        advapi.RegNotifyChangeKeyValue.restype = wintypes.LONG
+        advapi.RegCloseKey.argtypes = [wintypes.HKEY]
+        advapi.RegCloseKey.restype = wintypes.LONG
+
+        try:
+            stop = kernel.CreateEventW(None, True, False, None)
+            if not stop:
+                raise OSError("CreateEventW failed")
+            self._stop_event = stop
+            self._handles.append(stop)
+            self._open_registry_watch()
+            self._open_file_watch(wav_path)
+            if self._reg_event is None or self._file_handle is None:
+                raise OSError("a Windows change notification was unavailable")
+        except Exception:
+            self._release_handles()
+            raise
+
+    def _open_registry_watch(self) -> None:
+        wintypes = self._wintypes
+        ctypes = self._ctypes
+        hkey = wintypes.HKEY()
+        for root in self._registry_roots():
+            result = self._advapi.RegOpenKeyExW(
+                wintypes.HKEY(self._HKEY_CURRENT_USER), root, 0,
+                self._KEY_NOTIFY, ctypes.byref(hkey))
+            if result == 0:
+                break
+        else:
+            logger.debug("Reminder sound registry watch unavailable")
+            return
+        event = self._kernel.CreateEventW(None, True, False, None)
+        if not event:
+            self._advapi.RegCloseKey(hkey)
+            logger.debug("Reminder sound registry watch event failed")
+            return
+        if self._advapi.RegNotifyChangeKeyValue(
+                hkey, True, self._REG_NOTIFY_FILTER, event, True) != 0:
+            self._advapi.RegCloseKey(hkey)
+            self._kernel.CloseHandle(event)
+            logger.debug("Reminder sound registry notification failed")
+            return
+        self._reg_key = hkey
+        self._reg_event = event
+        self._handles.append(event)
+
+    @staticmethod
+    def _registry_roots() -> tuple[str, ...]:
+        parent = SCHEME_PATH.rsplit("\\", 1)[0]
+        return (parent, r"AppEvents\Schemes\Apps", r"AppEvents\Schemes")
+
+    def _open_file_watch(self, wav_path: str) -> None:
+        directory = os.path.dirname(os.path.abspath(wav_path))
+        handle = self._kernel.FindFirstChangeNotificationW(
+            directory, False, self._FILE_NOTIFY_FILTER)
+        invalid = self._ctypes.c_void_p(-1).value
+        if not handle or handle == invalid:
+            logger.debug("Reminder sound file watch unavailable for %s",
+                         directory)
+            return
+        self._file_handle = handle
+        self._handles.append(handle)
+
+    def wait(self) -> bool:
+        with self._lock:
+            if self._closed or self._released:
+                return False
+            handles = list(self._handles)
+        wintypes = self._wintypes
+        array = (wintypes.HANDLE * len(handles))(*handles)
+        result = self._kernel.WaitForMultipleObjects(
+            len(handles), array, False, 0xFFFFFFFF)
+        if result == self._WAIT_FAILED:
+            raise OSError("WaitForMultipleObjects failed")
+        if result == self._WAIT_OBJECT_0:
+            return False
+        return result < self._WAIT_OBJECT_0 + len(handles)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            stop = self._stop_event
+        if stop is not None:
+            try:
+                self._kernel.SetEvent(stop)
+            except Exception:
+                pass
+
+    def release(self) -> None:
+        self._release_handles()
+
+    def _release_handles(self) -> None:
+        with self._lock:
+            if self._released:
+                return
+            self._released = True
+            reg_key = self._reg_key
+            reg_event = self._reg_event
+            file_handle = self._file_handle
+            stop_event = self._stop_event
+            self._reg_key = None
+            self._reg_event = None
+            self._file_handle = None
+            self._stop_event = None
+            self._handles = []
+        if reg_key is not None:
+            try:
+                self._advapi.RegCloseKey(reg_key)
+            except Exception:
+                pass
+        if file_handle is not None:
+            try:
+                self._kernel.FindCloseChangeNotification(file_handle)
+            except Exception:
+                pass
+        for handle in (reg_event, stop_event):
+            if handle is not None:
+                try:
+                    self._kernel.CloseHandle(handle)
+                except Exception:
+                    pass
+
+
+_CREATE_SOUND_WATCH = _WindowsSoundWatch
+
+
+def _stop_prepared_watch():
+    """Stop the active prepared-sound watch; returns its thread for joining."""
+    global _PREPARED_WATCH, _PREPARED_WATCH_THREAD
+    with _PREWARM_LOCK:
+        watch = _PREPARED_WATCH
+        thread = _PREPARED_WATCH_THREAD
+        _PREPARED_WATCH = None
+        _PREPARED_WATCH_THREAD = None
+    if watch is not None:
+        try:
+            watch.close()
+        except Exception as exc:
+            logger.debug("Reminder sound watch close failed: %s", exc)
+    return thread
+
+
+def _discard_watch(watch) -> None:
+    if watch is None:
+        return
+    try:
+        watch.close()
+    except Exception:
+        pass
+    try:
+        watch.release()
+    except Exception:
+        pass
+
+
+def _create_prepared_watch(target: str):
+    """Open the change watch off the caller thread; None when unavailable."""
+    factory = _CREATE_SOUND_WATCH
+    if factory is None:
+        return None
+    try:
+        return factory(target)
+    except Exception as exc:
+        logger.debug("Reminder sound watch not created: %s", exc)
+        return None
+
+
+def _publish_prepared(token, watch, key, data, target, route, parsed,
+                      probe, play_method, exists) -> bool:
+    """Publish the cache and prepared plan together, with their watch.
+
+    The watch is already open before the wav snapshot; starting its thread in
+    the same token-checked section as the publish keeps a superseded worker
+    from installing a watch the current prewarm replaced."""
+    global _MEMORY_CACHE, _PREPARED, _PREPARED_WATCH, _PREPARED_WATCH_THREAD
+
+    def run() -> None:
+        global _MEMORY_CACHE, _PREPARED, _PREPARED_WATCH
+        global _PREPARED_WATCH_THREAD
+        try:
+            changed = watch.wait()
+            if not changed:
+                return
+            with _PREWARM_LOCK:
+                if (_PREWARM_TOKEN is not token
+                        or _PREPARED_WATCH is not watch):
+                    return
+                _PREPARED = None
+                _MEMORY_CACHE = None
+                _PREPARED_WATCH = None
+                _PREPARED_WATCH_THREAD = None
+            try:
+                prewarm_reminder_sound(probe=probe, method=play_method,
+                                       exists=exists)
+            except Exception as exc:
+                logger.debug("Reminder sound re-prewarm skipped: %s", exc)
+        except Exception as exc:
+            with _PREWARM_LOCK:
+                if _PREPARED_WATCH is watch:
+                    _PREPARED = None
+                    _MEMORY_CACHE = None
+                    _PREPARED_WATCH = None
+                    _PREPARED_WATCH_THREAD = None
+            logger.debug("Reminder sound watch failed: %s", exc)
+        finally:
+            try:
+                watch.release()
+            except Exception:
+                pass
+
+    try:
+        worker = threading.Thread(target=run, name="reminder-sound-watch",
+                                  daemon=True)
+    except Exception as exc:
+        worker = None
+        logger.debug("Reminder sound watch thread could not be built: %s", exc)
+    with _PREWARM_LOCK:
+        if _PREWARM_TOKEN is not token:
+            return False
+        if worker is None:
+            return False
+        try:
+            worker.start()
+        except Exception as exc:
+            logger.debug("Reminder sound watch thread did not start: %s", exc)
+            return False
+        _MEMORY_CACHE = (key, data)
+        _PREPARED = _WarmedSound(route, target, key, data, parsed)
+        previous = _PREPARED_WATCH
+        _PREPARED_WATCH = watch
+        _PREPARED_WATCH_THREAD = worker
+    if previous is not None and previous is not watch:
+        try:
+            previous.close()
+        except Exception:
+            pass
+    return True
 
 
 def _parse_pcm_wav(data: bytes) -> _PcmWav | None:
@@ -850,8 +1166,10 @@ def _warn_unplayed_ping(kind: str, target: str, route: str, error) -> None:
 def _prepared_wav_ready(prepared: _WarmedSound, player: ReminderSoundPlayer) -> bool:
     """True when ``prepared`` is still the cached sound for the default plan.
 
-    Everything here reads process memory only: the filesystem, registry and
-    local-path probes all ran on the prewarm worker."""
+    Everything here reads process memory only: the filesystem, registry,
+    local-path probes and change watches all ran off the caller thread."""
+    if _PREPARED is not prepared:
+        return False
     cache = _MEMORY_CACHE
     if cache is None:
         return False
@@ -875,34 +1193,66 @@ def prewarm_reminder_sound(probe: ReminderSoundProbe = None,
         return None
     probe = probe or default_probe
     token = object()
+    _stop_prepared_watch()
     with _PREWARM_LOCK:
         _PREWARM_TOKEN = token
         _PREPARED = None
 
     def run() -> None:
-        global _PREPARED
+        global _MEMORY_CACHE, _PREPARED
+        watch = None
         try:
-            kind, target, route = reminder_plan(probe, method, exists)
-            if kind != "file":
-                return
-            with _PREWARM_LOCK:
-                if _PREWARM_TOKEN is not token:
+            for _ in range(3):
+                kind, target, route = reminder_plan(probe, method, exists)
+                if kind != "file":
                     return
-            key, data = _wav_entry(target)
-            if route != "memory":
-                return
-            parsed = _parse_pcm_wav(data)
-            if parsed is None or not _is_local_path(target):
-                return
-            with _PREWARM_LOCK:
-                if _PREWARM_TOKEN is not token:
+                with _PREWARM_LOCK:
+                    if _PREWARM_TOKEN is not token:
+                        return
+                local_memory = (route == "memory"
+                                and _is_local_path(target))
+                watch = None
+                if local_memory:
+                    watch = _create_prepared_watch(target)
+                    if watch is not None:
+                        # The watch opened after the plan read, so a changed
+                        # assignment in between is caught here; any change
+                        # after this point signals the open watch.
+                        changed_plan = reminder_plan(probe, method, exists)
+                        if changed_plan != (kind, target, route):
+                            _discard_watch(watch)
+                            watch = None
+                            continue
+                with _PREWARM_LOCK:
+                    if _PREWARM_TOKEN is not token:
+                        return
+                key, data = _load_wav_entry(target)
+                parsed = None
+                if local_memory:
+                    candidate = _parse_pcm_wav(data)
+                    if candidate is not None:
+                        parsed = candidate
+                if parsed is None or watch is None:
+                    _discard_watch(watch)
+                    watch = None
+                    with _PREWARM_LOCK:
+                        if _PREWARM_TOKEN is not token:
+                            return
+                        _MEMORY_CACHE = (key, data)
                     return
+                with _PREWARM_LOCK:
+                    if _PREWARM_TOKEN is not token:
+                        return
                 _WAVEOUT_DEVICE.warm(parsed.format)
-                if _PREWARM_TOKEN is not token:
+                if _publish_prepared(token, watch, key, data, target,
+                                     route, parsed, probe, method, exists):
+                    watch = None
                     return
-                _PREPARED = _WarmedSound(route, target, key, data, parsed)
+                return
         except Exception as exc:
             logger.debug(f"Reminder sound prewarm skipped: {exc}")
+        finally:
+            _discard_watch(watch)
 
     try:
         worker = threading.Thread(target=run, name="reminder-sound-prewarm",
