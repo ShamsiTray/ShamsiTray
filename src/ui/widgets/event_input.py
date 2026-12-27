@@ -2268,7 +2268,11 @@ class EventInputWidget(QWidget):
         else:
             # The whole shared panel rides the checkbox in the wide editor:
             # its headings are part of it, so nothing of the block peeks
-            # out while the reminder is off.
+            # out while the reminder is off. Clear a pointer-held control
+            # inside it before the hide, or Qt advances to a ringed
+            # neighbour without the editor's own focus repair running.
+            if not checked:
+                self._drop_pointer_focus(self.lead_panel)
             self.lead_panel.setVisible(checked)
         self._update_reminder_hint()
         if self.reminder_checkbox.mouse_toggle_in_progress and self._shape_parked:
@@ -2493,9 +2497,12 @@ class EventInputWidget(QWidget):
             # A same-day reminder cannot repeat: the flag dies with the
             # hide, the same verdict a recurrence flip gives auto-delete.
             daily.checkbox.setChecked(False)
-        daily.setVisible(alive and lead is not None and lead >= 1)
-        if not daily.isVisible():
+        visible = alive and lead is not None and lead >= 1
+        if not visible:
+            # Clear a pointer-held switch before hiding its row: hiding the
+            # focused child first lets Qt advance to a ringed neighbour.
             self._drop_pointer_focus(daily)
+        daily.setVisible(visible)
         # The span line rides the live lead («از ۲ روز قبل تا روز رویداد»),
         # hidden whenever the lead denies it a span.
         daily.set_span(lead)

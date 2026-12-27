@@ -31,6 +31,7 @@ from ui.widgets.event_input import (DAY_ACCESSIBLE_NAME, DateSelectorRow,
                                     _PinnedStack, _jalali_day_month,
                                     delete_confirmation_message,
                                     recurrence_label, reminder_lead_label)
+from ui.windows.event_manager_window import EventManagerWindow
 from ui.widgets.reminder_controls import (_CELL_BORDER_PX, _CELL_CARET_PX,
                                           _CELL_H_PAD_PX,
                                           _CELL_TEXT_MARGIN_PX,
@@ -6503,7 +6504,9 @@ def test_pointer_sub_page_chip_returned_home_at_midnight_rings_nothing(
 
 def test_pointer_daily_box_hidden_at_midnight_rings_nothing(qtbot, monkeypatch):
     """The «هر روز» row hides when the event day becomes past; a pointer-held
-    daily switch is cleared before the hide instead of arming a neighbour."""
+    daily switch is cleared before the hide instead of arming a neighbour -
+    even while the reminder sub-page stays open, so the page closure cannot
+    mask the daily row's own focus repair."""
     today = jdatetime.date(1404, 7, 18)
     _freeze_editor_clock(monkeypatch, datetime.datetime(2025, 10, 10, 23, 59),
                          today=today)
@@ -6524,10 +6527,206 @@ def test_pointer_daily_box_hidden_at_midnight_rings_nothing(qtbot, monkeypatch):
 
     _freeze_editor_clock(monkeypatch, datetime.datetime(2025, 10, 11, 0, 0),
                          today=today + jdatetime.timedelta(days=1))
-    editor._update_reminder_hint()
+    editor._refresh_daily_row(True)
     QApplication.processEvents()
     assert (editor._reminder_stack.currentWidget()
-            is editor._reminder_home_page)
+            is editor._reminder_scroll)
     assert editor.daily_row.isHidden()
     assert editor.focusWidget() is None
     assert _visible_ringed_controls(editor) == []
+
+
+def _assert_calendar_overlay_fits(calendar, editor):
+    width = calendar.width() - 2 * calendar.EDITOR_SIDE_PAD_PX
+    band = (calendar.height() - calendar.EDITOR_TOP_PAD_PX
+            - calendar.EDITOR_BOTTOM_PAD_PX)
+    height = int(min(editor.fitted_height(width), band))
+    assert editor.geometry().getRect() == (
+        (calendar.width() - width) // 2, calendar.EDITOR_TOP_PAD_PX,
+        width, height)
+    assert editor.geometry().bottom() <= (
+        calendar.height() - calendar.EDITOR_BOTTOM_PAD_PX)
+
+
+def _assert_manager_overlay_fits(manager, editor):
+    margin = manager.EDITOR_OVERLAY_MARGIN_PX
+    width = manager.width() - 60
+    cap = manager.height() - 2 * margin
+    height = int(min(cap, editor.fitted_height(width)))
+    expected_y = min(manager.EDITOR_PREFERRED_TOP_PX,
+                     manager.height() - margin - height)
+    assert editor.geometry().getRect() == (
+        (manager.width() - width) // 2, expected_y, width, height)
+    geom = editor.geometry()
+    assert geom.left() >= margin
+    assert manager.width() - geom.right() >= margin
+    assert geom.top() >= margin
+    assert manager.height() - geom.bottom() >= margin
+
+
+def _open_manager_add_editor(qtbot, tray):
+    manager = EventManagerWindow(tray)
+    qtbot.addWidget(manager)
+    manager.show()
+    _activate_for_focus(manager)
+    manager._on_add_requested()
+    QApplication.processEvents()
+    return manager, manager.event_input_widget
+
+
+def test_calendar_host_midnight_closes_page_and_refits_overlay(
+        tray, qtbot, monkeypatch):
+    """Host flow: a calendar editor left open across midnight with the reminder
+    sub-page up closes the page, disables the reminder/auto-delete gates and
+    hides the daily row, drops a pointer-held daily focus without ringing a
+    host control, and re-fits the overlay inside the fixed popup."""
+    today = jdatetime.date(1404, 7, 18)
+    _freeze_editor_clock(monkeypatch, datetime.datetime(2025, 10, 10, 23, 59),
+                         today=today)
+    calendar = tray.calendar_widget
+    calendar.show()
+    _activate_for_focus(calendar)
+    calendar._show_event_input_widget(today)
+    QApplication.processEvents()
+    editor = calendar.event_input_widget
+    try:
+        QTest.mouseClick(editor.remove_after_finish_checkbox,
+                         Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert editor.remove_after_finish_checkbox.isChecked()
+        QTest.mouseClick(editor.reminder_checkbox, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert editor.reminder_checkbox.isChecked()
+        QTest.mouseClick(editor._reminder_pill, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert editor._reminder_stack.currentWidget() is editor._reminder_scroll
+        chip = editor.lead_picker._chips[7]
+        QTest.mouseClick(chip, Qt.MouseButton.LeftButton,
+                         pos=chip.rect().center())
+        QApplication.processEvents()
+        assert editor.lead_picker.value() == 7
+        assert editor.daily_row.isVisible()
+        daily = editor.daily_checkbox
+        QTest.mouseClick(daily, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert daily.isChecked()
+        assert QApplication.focusWidget() is daily
+        assert daily.property("keyboardFocused") is not True
+        _assert_calendar_overlay_fits(calendar, editor)
+
+        _freeze_editor_clock(monkeypatch,
+                             datetime.datetime(2025, 10, 11, 0, 0),
+                             today=today + jdatetime.timedelta(days=1))
+        editor._reminder_hint_timer.timeout.emit()
+        QApplication.processEvents()
+        assert (editor._reminder_stack.currentWidget()
+                is editor._reminder_home_page)
+        assert not editor.reminder_checkbox.isChecked()
+        assert not editor.reminder_checkbox.isEnabled()
+        assert not editor.remove_after_finish_checkbox.isChecked()
+        assert not editor.remove_after_finish_checkbox.isEnabled()
+        assert editor.daily_row.isHidden()
+        assert QApplication.focusWidget() is None
+        assert _visible_ringed_controls(calendar) == []
+        _assert_calendar_overlay_fits(calendar, editor)
+    finally:
+        calendar._hide_event_input_widget()
+
+
+def test_manager_host_midnight_checkbox_gate_clears_pointer_focus(tray, qtbot,
+                                                                   monkeypatch):
+    """Host flow: the manager's wide editor crosses midnight with a pointer-held
+    reminder checkbox; the past-date gate disables it, the daily row and
+    auto-delete box, clears focus without ringing the manager's controls, and
+    re-fits the overlay with its margins whole."""
+    today = jdatetime.date(1404, 7, 18)
+    _freeze_editor_clock(monkeypatch, datetime.datetime(2025, 10, 10, 23, 59),
+                         today=today)
+    manager, editor = _open_manager_add_editor(qtbot, tray)
+    try:
+        QTest.mouseClick(editor.remove_after_finish_checkbox,
+                         Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert editor.remove_after_finish_checkbox.isChecked()
+        QTest.mouseClick(editor.reminder_checkbox, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert editor.reminder_checkbox.isChecked()
+        chip = editor.lead_picker._chips[7]
+        QTest.mouseClick(chip, Qt.MouseButton.LeftButton,
+                         pos=chip.rect().center())
+        QApplication.processEvents()
+        assert editor.lead_picker.value() == 7
+        assert editor.daily_row.isVisible()
+        # The chip click takes focus; two pointer clicks return it to the
+        # checkbox without leaving the tick off at the end.
+        for _ in range(2):
+            QTest.mouseClick(editor.reminder_checkbox,
+                             Qt.MouseButton.LeftButton)
+            QApplication.processEvents()
+        assert editor.reminder_checkbox.isChecked()
+        assert QApplication.focusWidget() is editor.reminder_checkbox
+        assert editor.reminder_checkbox.property("keyboardFocused") is not True
+        _assert_manager_overlay_fits(manager, editor)
+
+        _freeze_editor_clock(monkeypatch,
+                             datetime.datetime(2025, 10, 11, 0, 0),
+                             today=today + jdatetime.timedelta(days=1))
+        editor._reminder_hint_timer.timeout.emit()
+        QApplication.processEvents()
+        assert not editor.reminder_checkbox.isChecked()
+        assert not editor.reminder_checkbox.isEnabled()
+        assert not editor.remove_after_finish_checkbox.isChecked()
+        assert not editor.remove_after_finish_checkbox.isEnabled()
+        assert editor.daily_row.isHidden()
+        assert QApplication.focusWidget() is None
+        assert _visible_ringed_controls(manager) == []
+        _assert_manager_overlay_fits(manager, editor)
+    finally:
+        manager.close()
+
+
+def test_manager_host_midnight_daily_hide_clears_pointer_focus(tray, qtbot,
+                                                              monkeypatch):
+    """Host flow for the daily row's own midnight hide: the wide manager editor
+    keeps its panel inline (no page close to mask the hide), so the fix's
+    ordering is exercised on the real host - focus clears before the row hides,
+    no manager control rings, and the overlay re-fits inside its margins."""
+    today = jdatetime.date(1404, 7, 18)
+    _freeze_editor_clock(monkeypatch, datetime.datetime(2025, 10, 10, 23, 59),
+                         today=today)
+    manager, editor = _open_manager_add_editor(qtbot, tray)
+    try:
+        QTest.mouseClick(editor.remove_after_finish_checkbox,
+                         Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        QTest.mouseClick(editor.reminder_checkbox, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        chip = editor.lead_picker._chips[7]
+        QTest.mouseClick(chip, Qt.MouseButton.LeftButton,
+                         pos=chip.rect().center())
+        QApplication.processEvents()
+        assert editor.daily_row.isVisible()
+        daily = editor.daily_checkbox
+        QTest.mouseClick(daily, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert daily.isChecked()
+        assert QApplication.focusWidget() is daily
+        assert daily.property("keyboardFocused") is not True
+        _assert_manager_overlay_fits(manager, editor)
+        before_height = editor.height()
+
+        _freeze_editor_clock(monkeypatch,
+                             datetime.datetime(2025, 10, 11, 0, 0),
+                             today=today + jdatetime.timedelta(days=1))
+        editor._reminder_hint_timer.timeout.emit()
+        QApplication.processEvents()
+        assert editor.daily_row.isHidden()
+        assert not editor.reminder_checkbox.isChecked()
+        assert not editor.reminder_checkbox.isEnabled()
+        assert not editor.remove_after_finish_checkbox.isEnabled()
+        assert QApplication.focusWidget() is None
+        assert _visible_ringed_controls(manager) == []
+        _assert_manager_overlay_fits(manager, editor)
+        assert editor.height() < before_height
+    finally:
+        manager.close()
