@@ -1416,12 +1416,28 @@ class LeadChipPicker(QWidget):
             self._value_edit.setText(to_persian_digits(str(self._days)))
         finally:
             self._box_writing = False
-        self._minus_button.setEnabled(self._days > 0)
+        self._set_step_enabled(self._minus_button, self._days > 0)
         # The ceiling itself is reachable, so its button stays live
         # there; only a held lead the cap has since passed (a stored value
         # the date spent) sits above it and disables the step.
-        self._plus_button.setEnabled(self._days <= self._ceiling())
+        self._set_step_enabled(self._plus_button, self._days <= self._ceiling())
         self._refresh_limit_verdict()
+
+    def _set_step_enabled(self, button, enabled: bool) -> None:
+        """Disable a step button without arming a pointer user's ring.
+
+        Disabling the focused button makes Qt hand focus to the next
+        control in the tab chain with a Tab reason - arming the keyboard
+        ring on a control the pointer never touched. A pointer press
+        already cleared the button's own keyboard verdict, so its focus
+        is dropped before the disable; a keyboard-walked focus keeps Qt's
+        advance and the ring, so the Tab chain continues at the range's
+        end.
+        """
+        if (not enabled and button.hasFocus()
+                and not button.property(KEYBOARD_FOCUS_PROPERTY)):
+            button.clearFocus()
+        button.setEnabled(enabled)
 
     def _start_hold(self, delta: int, button) -> None:
         """A press on a step button: the first step lands right now, the

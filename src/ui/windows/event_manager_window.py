@@ -905,7 +905,7 @@ class EventManagerWindow(BaseFramelessWindow):
                            occurrence_acked(key, entry, acked_ids, today=today),
                            today)
 
-        self._sync_rows(target, states, today)
+        restore_focus = self._sync_rows(target, states, today)
         shown = len(target)
 
         self._chain_row_actions()
@@ -938,6 +938,7 @@ class EventManagerWindow(BaseFramelessWindow):
         # in-date row expired and a spent row's chip grey with no store
         # change, so the snapshot must carry the date beside the stores.
         self._built_today = today
+        self._restore_synced_row_focus(restore_focus)
 
     def _sync_rows(self, target, states, today):
         """Bring the row widgets in line with ``target``, reusing what still fits.
@@ -947,9 +948,17 @@ class EventManagerWindow(BaseFramelessWindow):
         moved to its index instead of being destroyed and rebuilt. Rebuilding
         every match is what made typing in the search box freeze - one widget
         per event, per keystroke.
+
+        Returns the focused row action to hand the keyboard back to after the
+        rebuild (see ``_relocate_row_focus``/``_restore_synced_row_focus``).
         """
         existing = {row.key: row for row in self._rows}
         previous = self._row_states
+        kept_ids = {
+            id(existing[key]) for key in target
+            if key in existing and previous.get(key) == states[key]}
+        detaching = [row for row in self._rows if id(row) not in kept_ids]
+        restore_focus = self._relocate_row_focus(detaching)
         rows = []
         for key in target:
             state = states[key]
@@ -975,6 +984,62 @@ class EventManagerWindow(BaseFramelessWindow):
             self.rows_layout.insertWidget(index, row)
         self._rows = rows
         self._row_states = {key: states[key] for key in target}
+        return restore_focus
+
+    def _relocate_row_focus(self, detaching):
+        """Lift focus off a row being detached before Qt's own tab walk.
+
+        Hiding a focused child makes Qt hand focus to the next widget in the
+        tab chain with a Tab reason, which arms that control's keyboard ring
+        after a pointer action. Seat focus on the window deliberately; the
+        captured action is restored after the rebuild for a keyboard hold.
+        """
+        if not detaching or not self.isVisible():
+            return None
+        focused = self.focusWidget()
+        if focused is None:
+            return None
+        detaching_ids = {id(row) for row in detaching}
+        for index, row in enumerate(self._rows):
+            if id(row) not in detaching_ids:
+                continue
+            if focused is not row and not row.isAncestorOf(focused):
+                continue
+            action = None
+            if focused is row.edit_button:
+                action = "edit"
+            elif focused is row.delete_button:
+                action = "delete"
+            keyboard = bool(action and focused._keyboard_focused)
+            self._seat_window_focus()
+            return (row.key, index, action, keyboard)
+        return None
+
+    def _restore_synced_row_focus(self, restore) -> None:
+        if restore is None or not self.isVisible():
+            return
+        key, index, action, keyboard = restore
+        if not keyboard:
+            return
+        row = next((row for row in self._rows if row.key == key), None)
+        if row is not None:
+            button = row.delete_button if action == "delete" else row.edit_button
+        elif self._rows:
+            row = self._rows[min(index, len(self._rows) - 1)]
+            button = row.edit_button
+        else:
+            self._seat_window_focus()
+            return
+        if not self._widget_can_take_focus(button):
+            self._seat_window_focus()
+            return
+        self.scroll_area.ensureWidgetVisible(row)
+        button.clearFocus()
+        button.setFocus(Qt.FocusReason.ShortcutFocusReason)
+
+    def _seat_window_focus(self) -> None:
+        self.clearFocus()
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _detach_row(self, row) -> None:
         # The same immediate-leave rule as the viewer's rebuild keeps stale
@@ -1075,9 +1140,29 @@ class EventManagerWindow(BaseFramelessWindow):
             event_preview=True,
             confirm_text="حذف", cancel_text="انصراف", danger=True)
 
+    def _focused_row_action(self, key: str):
+        """Whether the keyboard held the row action a delete ask will cover."""
+        focused = self.focusWidget()
+        if focused is None:
+            return None
+        for index, row in enumerate(self._rows):
+            if row.key != key:
+                continue
+            if focused is not row and not row.isAncestorOf(focused):
+                return None
+            keyboard = bool(
+                (focused is row.edit_button or focused is row.delete_button)
+                and focused._keyboard_focused)
+            return index, keyboard
+        return None
+
     def _on_delete_requested(self, key: str):
         if key not in self.user_events:
             return
+        # The modal ask takes focus itself and may return it with an
+        # activation reason, forgetting whether a keyboard user held the row
+        # action. Snapshot the verdict before the ask opens.
+        focused_action = self._focused_row_action(key)
         if not self._confirm_delete(key):
             return
         # Through the service: the save is transactional, and on failure the
@@ -1087,6 +1172,12 @@ class EventManagerWindow(BaseFramelessWindow):
         if self.event_store.delete_key(key):
             logger.info(f"Event {key!r} deleted from the event manager.")
             self.events_changed.emit()
+            if focused_action is not None:
+                index, keyboard = focused_action
+                if keyboard:
+                    self._restore_edit_focus((key, index))
+                else:
+                    self._restore_edit_focus(None)
 
     def _on_add_requested(self):
         """Open the same editor the calendar uses, plus a date picker row."""

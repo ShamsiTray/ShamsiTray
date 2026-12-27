@@ -2,9 +2,9 @@
 
 import jdatetime
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QWidget
 
 from utils.event_io import make_event_key
 
@@ -119,7 +119,6 @@ def test_a_pointer_add_close_returns_to_the_window_seat(manager, qtbot, finish):
     assert not manager.add_button._keyboard_focused
 
 
-
 def test_a_row_that_vanished_hands_focus_to_its_neighbour(tray, manager, qtbot):
     second = make_event_key(jdatetime.date.today() + jdatetime.timedelta(days=3))
     tray.user_events[second] = {"text": "Other", "recurrence": "none",
@@ -128,3 +127,88 @@ def test_a_row_that_vanished_hands_focus_to_its_neighbour(tray, manager, qtbot):
     gone = "0000-13-01"  # a key no rebuilt row carries
     manager._restore_edit_focus((gone, 0))
     assert manager.focusWidget() is manager._rows[0].edit_button
+
+
+def _add_second_row(manager, tray) -> str:
+    second = make_event_key(jdatetime.date.today() + jdatetime.timedelta(days=3))
+    tray.user_events[second] = {"text": "Other", "recurrence": "none",
+                                "remove_after_finish": False}
+    manager.refresh_list()
+    QApplication.processEvents()
+    return second
+
+
+def _answer_delete_ask(window, *, keyboard: bool):
+    """Answer the manager's delete confirmation from inside its modal loop."""
+    seen = []
+    timer = QTimer(window)
+    timer.setSingleShot(True)
+
+    def answer():
+        dialog = QApplication.activeModalWidget()
+        if dialog is None or not dialog.isVisible():
+            if not seen:
+                timer.start(10)
+            return
+        seen.append(dialog)
+        if keyboard:
+            focused = dialog.focusWidget()
+            QTest.keyClick(focused, Qt.Key.Key_Return)
+        else:
+            QTest.mouseClick(dialog.confirm_button, Qt.MouseButton.LeftButton)
+        # Offscreen leaves the modal dialog as the active window after it
+        # closes; the real desktop hands activation back to the manager
+        # before the delete handler resumes.
+        window.activateWindow()
+
+    timer.timeout.connect(answer)
+    timer.start(50)
+    return seen
+
+
+def test_a_pointer_delete_settles_on_the_manager_seat(tray, manager, qtbot):
+    """Deleting a row by mouse must not arm a ringed neighbour.
+
+    Destroying the focused delete glyph makes Qt advance through the tab chain
+    with a Tab reason, painting the next row's edit ring as if the keyboard
+    had moved there. The pointer delete settles on the manager's own seat
+    with no visible ring.
+    """
+    survivor_key = _add_second_row(manager, tray)
+    doomed_key = manager._rows[0].key
+    seen = _answer_delete_ask(manager, keyboard=False)
+    QTest.mouseClick(manager._rows[0].delete_button,
+                     Qt.MouseButton.LeftButton)
+    assert seen, "the delete ask never opened"
+    assert doomed_key not in tray.user_events
+    assert [row.key for row in manager._rows] == [survivor_key]
+    assert manager.focusWidget() is manager
+    survivor = manager._rows[0]
+    assert not survivor.edit_button.hasFocus()
+    assert survivor.edit_button.property("keyboardFocused") is not True
+    assert [w for w in manager.findChildren(QWidget)
+            if w.isVisible()
+            and w.property("keyboardFocused") is True] == []
+
+
+def test_a_keyboard_delete_rings_the_surviving_neighbour(tray, manager, qtbot):
+    """A keyboard delete hands its ring back deliberately.
+
+    The deleted row is gone, so the restored target is the surviving row's
+    edit action - focused with the shortcut reason so its ring is armed
+    without a stale Tab walk.
+    """
+    survivor_key = _add_second_row(manager, tray)
+    doomed_key = manager._rows[0].key
+    delete_button = manager._rows[0].delete_button
+    delete_button.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    assert delete_button._keyboard_focused
+    seen = _answer_delete_ask(manager, keyboard=True)
+    QTest.keyClick(delete_button, Qt.Key.Key_Return)
+    assert seen, "the delete ask never opened"
+    assert doomed_key not in tray.user_events
+    survivor = next(row for row in manager._rows if row.key == survivor_key)
+    assert len(manager._rows) == 1
+    assert manager.focusWidget() is survivor.edit_button
+    assert survivor.edit_button.property("keyboardFocused") is True
