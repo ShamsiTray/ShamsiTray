@@ -822,10 +822,14 @@ def _launch_confirmed(proc: subprocess.Popen, token: str) -> Optional[str]:
     launch deadline, not by when a poll observed it or by the loop clock
     sampled before the read: a timely signal first seen after a slow poll
     still counts, and a late signal read while the old clock still looked
-    early does not.
+    early does not. Both deadline forms are derived from one start sample so
+    a gap between clock reads cannot extend the window, and a poll that is
+    about to terminate at the deadline re-reads the signal once more so a
+    timely write landing between its readiness read and deadline sample is
+    still accepted.
     """
-    deadline = time.monotonic() + LAUNCH_CONFIRM_MS / 1000
-    deadline_ns = time.monotonic_ns() + LAUNCH_CONFIRM_MS * 1_000_000
+    start_ns = time.monotonic_ns()
+    deadline_ns = start_ns + LAUNCH_CONFIRM_MS * 1_000_000
     try:
         while True:
             rc = proc.poll()
@@ -844,8 +848,11 @@ def _launch_confirmed(proc: subprocess.Popen, token: str) -> Optional[str]:
             if ready_at_ns is not None and ready_at_ns <= deadline_ns:
                 _log("launched copy confirmed startup readiness")
                 return None
-            now = time.monotonic()
-            if now >= deadline:
+            if time.monotonic_ns() >= deadline_ns:
+                ready_at_ns = pc.update_ready_signal_time_ns(token)
+                if ready_at_ns is not None and ready_at_ns <= deadline_ns:
+                    _log("launched copy confirmed startup readiness")
+                    return None
                 if _terminate_launched(proc):
                     return (f"the updated app did not confirm it finished "
                             f"starting within the first "
