@@ -495,14 +495,20 @@ def update_ready_path(token: str) -> Path:
 
 
 def signal_update_ready(token: str) -> bool:
-    """Atomically write the readiness file for `token`; best-effort."""
+    """Atomically publish the readiness signal for `token`; best-effort.
+
+    The signal names the moment it became ready (monotonic ns on its second
+    line), so the updater judges arrival against its launch deadline from the
+    signal itself instead of from whenever a poll happened to observe it.
+    """
     try:
         ready_path = update_ready_path(token)
     except ValueError:
         return False
     tmp = ready_path.with_name(ready_path.name + ".tmp")
     try:
-        tmp.write_text(token + "\n", encoding="utf-8")
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(f"{token}\n{time.monotonic_ns()}\n")
         os.replace(tmp, ready_path)
         return True
     except OSError:
@@ -514,13 +520,28 @@ def signal_update_ready(token: str) -> bool:
             pass
 
 
-def update_ready_confirmed(token: str) -> bool:
-    """True when the app echoed `token` into its ready file."""
+def update_ready_signal_time_ns(token: str) -> Optional[int]:
+    """Monotonic ns stamped on the valid readiness signal for `token`.
+
+    None when the signal is absent, torn or names another token: a missing
+    timestamp is not readiness either, because arrival could not be judged.
+    """
     try:
         ready_path = update_ready_path(token)
-        return ready_path.read_text(encoding="utf-8").strip() == token
+        lines = ready_path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError, ValueError):
-        return False
+        return None
+    if len(lines) < 2 or lines[0].strip() != token:
+        return None
+    try:
+        return int(lines[1].strip())
+    except ValueError:
+        return None
+
+
+def update_ready_confirmed(token: str) -> bool:
+    """True when the app published a valid readiness signal for `token`."""
+    return update_ready_signal_time_ns(token) is not None
 
 # The app's single-instance contention exit (src/main.py). The constant lives
 # in this Qt-free leaf because the updater's launch-confirm window reads it,

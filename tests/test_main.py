@@ -1900,6 +1900,86 @@ def test_main_retries_marker_cleanup_without_repeating_the_reset(
     assert _update_notices(stubbed) == []
 
 
+def test_main_defers_uninstall_marker_work_until_its_signature_is_readable(
+        stubbed, monkeypatch, tmp_path):
+    """An unreadable marker state keeps the marker and its bookkeeping
+    untouched - no reset, no persisted empty handled signature and no unlink
+    attempt - so the reset happens once on a later boot that can identify the
+    marker instead of repeating after an empty signature."""
+    import core.update_checker as update_checker_module
+    from utils.json_settings import JsonSettings
+
+    temp = tmp_path / "Temp"
+    temp.mkdir()
+    monkeypatch.setattr(update_checker_module.tempfile, "gettempdir",
+                        lambda: str(temp))
+    stale_payload = temp / "ShamsiTraySetup-9.9.8.exe"
+    stale_payload.write_bytes(b"MZ-setup")
+    monkeypatch.setattr(APP_CONFIG, "APP_VERSION", "9.9.9")
+
+    settings_path = Path(APP_CONFIG.SETTINGS_FILE_PATH)
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    stored = JsonSettings(settings_path)
+    stored.setValue(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY, "9.9.9")
+    stored.setValue(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY,
+                    str(stale_payload))
+    stored.setValue(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY, "9.9.8")
+    marker = APP_CONFIG.USER_DATA_DIR / APP_CONFIG.UNINSTALLED_MARKER_NAME
+    marker.write_text("retained", encoding="utf-8")
+
+    real_unlink = Path.unlink
+    unlink_attempts = []
+
+    def refusing_marker_unlink(self, *args, **kwargs):
+        if Path(self).resolve() == marker.resolve():
+            unlink_attempts.append(Path(self))
+            raise PermissionError("marker held open")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(main_module, "QLockFile", UncontendedLock)
+    monkeypatch.setattr(Path, "unlink", refusing_marker_unlink)
+    real_signature = main_module._uninstall_marker_signature
+    signatures = iter([""])
+    monkeypatch.setattr(
+        main_module, "_uninstall_marker_signature",
+        lambda path: next(signatures, real_signature(path)))
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    assert marker.is_file()
+    assert unlink_attempts == []
+    assert _update_notices(stubbed) == []
+    reloaded = JsonSettings(settings_path)
+    assert reloaded.value(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY) == "9.9.9"
+    assert (reloaded.value(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
+            == str(stale_payload))
+    assert (reloaded.value(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY)
+            == "9.9.8")
+    assert stale_payload.is_file()
+    assert not reloaded.value(
+        APP_CONFIG.UNINSTALLED_MARKER_HANDLED_SETTING_KEY)
+
+    newer_payload = temp / "ShamsiTraySetup-10.0.0.exe"
+    newer_payload.write_bytes(b"MZ-newer")
+    reloaded.setValue(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY,
+                      str(newer_payload))
+    reloaded.setValue(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY,
+                      "10.0.0")
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    assert not marker.exists()
+    assert _update_notices(stubbed) == []
+    reloaded = JsonSettings(settings_path)
+    assert reloaded.value(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY) == "9.9.9"
+    assert not reloaded.value(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY)
+    assert not reloaded.value(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY)
+    assert not newer_payload.exists()
+
+
 def test_main_resets_again_for_a_later_uninstall_marker(
         stubbed, monkeypatch, tmp_path):
     """A fresh uninstall marker has its own signature even when the previous

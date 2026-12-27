@@ -817,8 +817,15 @@ def _launch_confirmed(proc: subprocess.Popen, token: str) -> Optional[str]:
     rolls back under a live instance. A readiness failure with no contender
     terminates the launched process best-effort before the caller rolls the
     swap back.
+
+    Readiness is judged by the signal's own monotonic stamp against the
+    launch deadline, not by when a poll observed it or by the loop clock
+    sampled before the read: a timely signal first seen after a slow poll
+    still counts, and a late signal read while the old clock still looked
+    early does not.
     """
     deadline = time.monotonic() + LAUNCH_CONFIRM_MS / 1000
+    deadline_ns = time.monotonic_ns() + LAUNCH_CONFIRM_MS * 1_000_000
     try:
         while True:
             rc = proc.poll()
@@ -833,10 +840,11 @@ def _launch_confirmed(proc: subprocess.Popen, token: str) -> Optional[str]:
                 # after boot, so an instant clean exit is an instant crash.
                 return (f"the updated app exited within the first "
                         f"{_confirm_seconds()} seconds (code {rc})")
-            now = time.monotonic()
-            if now <= deadline and pc.update_ready_confirmed(token):
+            ready_at_ns = pc.update_ready_signal_time_ns(token)
+            if ready_at_ns is not None and ready_at_ns <= deadline_ns:
                 _log("launched copy confirmed startup readiness")
                 return None
+            now = time.monotonic()
             if now >= deadline:
                 if _terminate_launched(proc):
                     return (f"the updated app did not confirm it finished "
