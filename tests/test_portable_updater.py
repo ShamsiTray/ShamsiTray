@@ -869,8 +869,10 @@ def test_a_slow_boot_confirming_readiness_after_two_seconds_is_accepted(
     monkeypatch.setattr(um.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(
         um.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
-    monkeypatch.setattr(um.pc, "update_ready_confirmed",
-                        lambda token: now[0] >= 5.0)
+    monkeypatch.setattr(um.time, "monotonic_ns", lambda: 0)
+    monkeypatch.setattr(
+        um.pc, "update_ready_signal_time_ns",
+        lambda token: 5_000_000_000 if now[0] >= 5.0 else None)
     monkeypatch.setattr(um, "_log_path", lambda: tmp_path / "updater.log")
 
     assert um._launch_confirmed(FakeProc(rc=None), "0" * 32) is None
@@ -878,18 +880,34 @@ def test_a_slow_boot_confirming_readiness_after_two_seconds_is_accepted(
 
 
 def _drive_confirm_to(monkeypatch, tmp_path, arrival_s, ready_at=None,
-                      proc=None):
-    """Run the real 30 s confirm window on a deterministic clock at arrival_s."""
+                      proc=None, ready_observed_at=None):
+    """Run the real 30 s confirm window on a deterministic clock.
+
+    ``arrival_s`` is when the first poll loop wakes; ``ready_at`` is the
+    readiness signal's wall-clock stamp in seconds since launch (None means it
+    is never written), and ``ready_observed_at`` is when a poll first sees it
+    (defaults to the signal's own stamp).
+    """
     now = [0.0]
 
-    def sleep(_seconds):
-        now[0] = arrival_s
+    def sleep(seconds):
+        if now[0] < arrival_s:
+            now[0] = arrival_s
+        else:
+            now[0] += seconds
+
+    if ready_observed_at is None:
+        ready_observed_at = ready_at
+
+    def signal_time(_token):
+        if ready_at is None or now[0] < ready_observed_at:
+            return None
+        return int(round(ready_at * 1_000_000_000))
 
     monkeypatch.setattr(um.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(um.time, "sleep", sleep)
-    monkeypatch.setattr(
-        um.pc, "update_ready_confirmed",
-        lambda token: ready_at is not None and now[0] >= ready_at)
+    monkeypatch.setattr(um.time, "monotonic_ns", lambda: 0)
+    monkeypatch.setattr(um.pc, "update_ready_signal_time_ns", signal_time)
     monkeypatch.setattr(um, "_log_path", lambda: tmp_path / "updater.log")
     return um._launch_confirmed(proc or FakeProc(rc=None), "1" * 32)
 
@@ -927,6 +945,50 @@ def test_the_confirm_window_times_out_at_and_above_the_boundary(
 
     assert "did not confirm" in result
     assert "30 seconds" in result
+    assert proc.terminated is True
+
+
+def test_readiness_written_before_the_deadline_is_accepted_when_observed_after(
+        tmp_path, monkeypatch):
+    """A timely signal first noticed by a poll that wakes after the deadline
+    still confirms the boot; the signal's stamp is what decides."""
+    proc = FakeProc(rc=None)
+
+    result = _drive_confirm_to(
+        monkeypatch, tmp_path, 30.05, 29.999, proc,
+        ready_observed_at=30.05)
+
+    assert result is None
+    assert proc.terminated is False
+
+
+def test_readiness_written_after_the_deadline_is_rejected_during_a_read(
+        tmp_path, monkeypatch):
+    """A late signal must not pass through a poll that sampled the loop clock
+    before reading it, even when the clock moves past the deadline while the
+    readiness file is being read."""
+    now = [0.0]
+    reads = [0]
+
+    def signal_time(_token):
+        reads[0] += 1
+        if reads[0] == 1:
+            # The app publishes its readiness file after the deadline while
+            # this poll is inside the read.
+            now[0] = 30.001
+        return 30_001_000_000
+
+    monkeypatch.setattr(um.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        um.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    monkeypatch.setattr(um.time, "monotonic_ns", lambda: 0)
+    monkeypatch.setattr(um.pc, "update_ready_signal_time_ns", signal_time)
+    monkeypatch.setattr(um, "_log_path", lambda: tmp_path / "updater.log")
+    proc = FakeProc(rc=None)
+
+    result = um._launch_confirmed(proc, "1" * 32)
+
+    assert "did not confirm" in result
     assert proc.terminated is True
 
 

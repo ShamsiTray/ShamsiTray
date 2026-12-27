@@ -591,33 +591,42 @@ def main():
     # installer state the user recorded after the reset. The marker stays
     # until every reset write has reached the disk, so a failed flush cannot
     # let the next boot read old bookkeeping without the marker to correct it.
+    # An unreadable signature cannot identify the marker for a later retry,
+    # so it defers all marker work - reset included - to a boot that can read
+    # it instead of recording an empty identity.
     uninstalled_marker = (APP_CONFIG.USER_DATA_DIR
                           / APP_CONFIG.UNINSTALLED_MARKER_NAME)
     if uninstalled_marker.is_file():
         marker_signature = _uninstall_marker_signature(uninstalled_marker)
-        handled_signature = str(settings.value(
-            APP_CONFIG.UNINSTALLED_MARKER_HANDLED_SETTING_KEY, "") or "")
-        if not marker_signature or handled_signature != marker_signature:
-            settings.setValue(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY,
-                              APP_CONFIG.APP_VERSION)
-            discard_pending_installer(settings)
-            settings.setValue(
-                APP_CONFIG.UNINSTALLED_MARKER_HANDLED_SETTING_KEY,
-                marker_signature)
-            logger.info("Retained data from an uninstalled copy: seeded update "
-                        "baseline %s.", APP_CONFIG.APP_VERSION)
+        if not marker_signature:
+            logger.warning("Could not read the uninstall marker at %s; "
+                           "keeping it and its update bookkeeping for a "
+                           "later boot.", uninstalled_marker)
         else:
-            logger.info("Retrying removal of the already-processed uninstall "
-                        "marker.")
-        if _reset_has_pending_writes(settings):
-            logger.warning("Keeping the uninstall marker at %s: retained-data "
-                           "reset writes are still pending.", uninstalled_marker)
-        else:
-            try:
-                uninstalled_marker.unlink()
-            except OSError as e:
-                logger.warning("Could not remove the uninstall marker at %s: %s",
-                               uninstalled_marker, e)
+            handled_signature = str(settings.value(
+                APP_CONFIG.UNINSTALLED_MARKER_HANDLED_SETTING_KEY, "") or "")
+            if handled_signature != marker_signature:
+                settings.setValue(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY,
+                                  APP_CONFIG.APP_VERSION)
+                discard_pending_installer(settings)
+                settings.setValue(
+                    APP_CONFIG.UNINSTALLED_MARKER_HANDLED_SETTING_KEY,
+                    marker_signature)
+                logger.info("Retained data from an uninstalled copy: seeded "
+                            "update baseline %s.", APP_CONFIG.APP_VERSION)
+            else:
+                logger.info("Retrying removal of the already-processed "
+                            "uninstall marker.")
+            if _reset_has_pending_writes(settings):
+                logger.warning("Keeping the uninstall marker at %s: "
+                               "retained-data reset writes are still pending.",
+                               uninstalled_marker)
+            else:
+                try:
+                    uninstalled_marker.unlink()
+                except OSError as e:
+                    logger.warning("Could not remove the uninstall marker "
+                                   "at %s: %s", uninstalled_marker, e)
 
     # A portable update's own boot. The handoff note was written before the
     # previous copy quit, and only a boot already running the note's target

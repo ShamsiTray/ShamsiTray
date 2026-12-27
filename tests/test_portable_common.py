@@ -669,9 +669,21 @@ def test_readiness_token_round_trip_and_validation(tmp_path, monkeypatch):
     ready_path = pc.update_ready_path(token)
     assert ready_path.parent == temp_dir
     assert not pc.update_ready_confirmed(token)
+    before = time.monotonic_ns()
     assert pc.signal_update_ready(token) is True
+    after = time.monotonic_ns()
     assert pc.update_ready_confirmed(token)
-    assert ready_path.read_text(encoding="utf-8").strip() == token
+    ready_at = pc.update_ready_signal_time_ns(token)
+    assert ready_at is not None and before <= ready_at <= after
+    assert ready_path.read_text(encoding="utf-8").splitlines()[:2] == [
+        token, str(ready_at)]
+    # A token without its signal stamp (or a stamp that is not a number)
+    # cannot be judged against the confirm deadline, so it is not readiness.
+    ready_path.write_text(token + "\n", encoding="utf-8")
+    assert pc.update_ready_signal_time_ns(token) is None
+    assert pc.update_ready_confirmed(token) is False
+    ready_path.write_text(f"{token}\nnot-a-timestamp\n", encoding="utf-8")
+    assert pc.update_ready_signal_time_ns(token) is None
 
 
 def test_sanitized_launch_env_strips_a_stale_readiness_token(monkeypatch):
