@@ -349,9 +349,10 @@ def dispose_tray_controllers(monkeypatch):
             icon.deleteLater()
             for name in ("calendar_widget", "converter_window", "distance_window",
                          "event_manager_window", "holiday_viewer_window",
+                         "help_window", "theme_gallery_window", "tutorial_window",
                          "reminder_card"):
                 window = getattr(icon, name, None)
-                if window is not None:
+                if window is not None and hasattr(window, "deleteLater"):
                     window.deleteLater()
         except RuntimeError:
             pass  # this controller's C++ side is already gone
