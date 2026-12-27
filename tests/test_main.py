@@ -1980,6 +1980,52 @@ def test_main_defers_uninstall_marker_work_until_its_signature_is_readable(
     assert not newer_payload.exists()
 
 
+def test_main_defers_the_generic_version_notice_while_the_uninstall_marker_is_unreadable(
+        stubbed, monkeypatch, tmp_path):
+    """An unreadable retained-data marker defers the generic update notice and
+    baseline write too: neither may overwrite the baseline the marker must
+    seed once its signature can be read."""
+    import core.update_checker as update_checker_module
+    from utils.json_settings import JsonSettings
+
+    temp = tmp_path / "Temp"
+    temp.mkdir()
+    monkeypatch.setattr(update_checker_module.tempfile, "gettempdir",
+                        lambda: str(temp))
+    monkeypatch.setattr(APP_CONFIG, "APP_VERSION", "9.9.9")
+    settings_path = Path(APP_CONFIG.SETTINGS_FILE_PATH)
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    stored = JsonSettings(settings_path)
+    stored.setValue(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY, "9.9.8")
+    marker = APP_CONFIG.USER_DATA_DIR / APP_CONFIG.UNINSTALLED_MARKER_NAME
+    marker.write_text("retained", encoding="utf-8")
+
+    monkeypatch.setattr(main_module, "QLockFile", UncontendedLock)
+    real_signature = main_module._uninstall_marker_signature
+    signatures = iter([""])
+    monkeypatch.setattr(
+        main_module, "_uninstall_marker_signature",
+        lambda path: next(signatures, real_signature(path)))
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    assert _update_notices(stubbed) == []
+    assert marker.is_file()
+    reloaded = JsonSettings(settings_path)
+    assert reloaded.value(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY) == "9.9.8"
+    assert not reloaded.value(
+        APP_CONFIG.UNINSTALLED_MARKER_HANDLED_SETTING_KEY)
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    assert _update_notices(stubbed) == []
+    assert not marker.exists()
+    reloaded = JsonSettings(settings_path)
+    assert reloaded.value(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY) == "9.9.9"
+
+
 def test_main_resets_again_for_a_later_uninstall_marker(
         stubbed, monkeypatch, tmp_path):
     """A fresh uninstall marker has its own signature even when the previous

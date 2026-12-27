@@ -592,13 +592,17 @@ def main():
     # until every reset write has reached the disk, so a failed flush cannot
     # let the next boot read old bookkeeping without the marker to correct it.
     # An unreadable signature cannot identify the marker for a later retry,
-    # so it defers all marker work - reset included - to a boot that can read
-    # it instead of recording an empty identity.
+    # so it defers all marker work - reset included, plus the generic version
+    # notice and baseline write that would otherwise overwrite the baseline
+    # the marker must seed - to a boot that can read it instead of recording
+    # an empty identity.
     uninstalled_marker = (APP_CONFIG.USER_DATA_DIR
                           / APP_CONFIG.UNINSTALLED_MARKER_NAME)
+    marker_deferred = False
     if uninstalled_marker.is_file():
         marker_signature = _uninstall_marker_signature(uninstalled_marker)
         if not marker_signature:
+            marker_deferred = True
             logger.warning("Could not read the uninstall marker at %s; "
                            "keeping it and its update bookkeeping for a "
                            "later boot.", uninstalled_marker)
@@ -684,8 +688,8 @@ def main():
         settings.value(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY, "") or "")
     version_moved = _version_changed(last_run_version, APP_CONFIG.APP_VERSION)
     pending_install = pending_installer_matches(settings, APP_CONFIG.APP_VERSION)
-    if not announced_version and not applied_version and not pending_install \
-            and last_run_version and version_moved:
+    if not marker_deferred and not announced_version and not applied_version \
+            and not pending_install and last_run_version and version_moved:
         if is_newer_version(APP_CONFIG.APP_VERSION, last_run_version):
             logger.info("boot: the app moved up from %s to %s outside its own "
                         "update flow.", last_run_version, APP_CONFIG.APP_VERSION)
@@ -701,7 +705,7 @@ def main():
                 f"نسخه برنامه اکنون {to_persian_digits(APP_CONFIG.APP_VERSION)} است.",
                 detail=f"نسخه قبلی {to_persian_digits(last_run_version)} بود.",
                 glyph=APP_CONFIG.FAS.FA_SQUARE_CHECK_SOLID)
-    if last_run_version != APP_CONFIG.APP_VERSION:
+    if not marker_deferred and last_run_version != APP_CONFIG.APP_VERSION:
         settings.setValue(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY,
                           APP_CONFIG.APP_VERSION)
 

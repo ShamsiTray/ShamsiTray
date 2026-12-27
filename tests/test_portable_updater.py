@@ -868,8 +868,9 @@ def test_a_slow_boot_confirming_readiness_after_two_seconds_is_accepted(
     now = [0.0]
     monkeypatch.setattr(um.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(
+        um.time, "monotonic_ns", lambda: int(round(now[0] * 1_000_000_000)))
+    monkeypatch.setattr(
         um.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
-    monkeypatch.setattr(um.time, "monotonic_ns", lambda: 0)
     monkeypatch.setattr(
         um.pc, "update_ready_signal_time_ns",
         lambda token: 5_000_000_000 if now[0] >= 5.0 else None)
@@ -906,7 +907,8 @@ def _drive_confirm_to(monkeypatch, tmp_path, arrival_s, ready_at=None,
 
     monkeypatch.setattr(um.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(um.time, "sleep", sleep)
-    monkeypatch.setattr(um.time, "monotonic_ns", lambda: 0)
+    monkeypatch.setattr(
+        um.time, "monotonic_ns", lambda: int(round(now[0] * 1_000_000_000)))
     monkeypatch.setattr(um.pc, "update_ready_signal_time_ns", signal_time)
     monkeypatch.setattr(um, "_log_path", lambda: tmp_path / "updater.log")
     return um._launch_confirmed(proc or FakeProc(rc=None), "1" * 32)
@@ -980,8 +982,9 @@ def test_readiness_written_after_the_deadline_is_rejected_during_a_read(
 
     monkeypatch.setattr(um.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(
+        um.time, "monotonic_ns", lambda: int(round(now[0] * 1_000_000_000)))
+    monkeypatch.setattr(
         um.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
-    monkeypatch.setattr(um.time, "monotonic_ns", lambda: 0)
     monkeypatch.setattr(um.pc, "update_ready_signal_time_ns", signal_time)
     monkeypatch.setattr(um, "_log_path", lambda: tmp_path / "updater.log")
     proc = FakeProc(rc=None)
@@ -990,6 +993,69 @@ def test_readiness_written_after_the_deadline_is_rejected_during_a_read(
 
     assert "did not confirm" in result
     assert proc.terminated is True
+
+
+def test_a_clock_gap_between_start_reads_cannot_extend_the_readiness_deadline(
+        tmp_path, monkeypatch):
+    """Both deadline forms come from one start sample: a scheduling gap at
+    startup cannot leave deadline_ns later than the loop deadline and accept
+    a readiness stamp that arrived after the nominal 30 s window."""
+    now_ns = [0]
+
+    def tick():
+        sampled = now_ns[0]
+        now_ns[0] += 5_000_000
+        return sampled
+
+    def sleep(_seconds):
+        now_ns[0] = max(now_ns[0], 31_000_000_001)
+
+    monkeypatch.setattr(um.time, "monotonic_ns", tick)
+    monkeypatch.setattr(
+        um.time, "monotonic", lambda: tick() / 1_000_000_000)
+    monkeypatch.setattr(um.time, "sleep", sleep)
+    monkeypatch.setattr(
+        um.pc, "update_ready_signal_time_ns",
+        lambda token: 30_003_000_000)
+    monkeypatch.setattr(um, "_log_path", lambda: tmp_path / "updater.log")
+    proc = FakeProc(rc=None)
+
+    result = um._launch_confirmed(proc, "1" * 32)
+
+    assert "did not confirm" in result
+    assert proc.terminated is True
+
+
+def test_readiness_written_before_the_deadline_is_accepted_when_the_deadline_sample_sees_it(
+        tmp_path, monkeypatch):
+    """A timely signal published after a poll's readiness read but before its
+    deadline sample is re-read and accepted instead of terminating a healthy
+    boot."""
+    now_ns = [0]
+    reads = [0]
+
+    def signal_time(_token):
+        reads[0] += 1
+        if reads[0] == 1:
+            now_ns[0] = 30_000_000_000
+            return None
+        return 29_999_000_000
+
+    monkeypatch.setattr(um.time, "monotonic_ns", lambda: now_ns[0])
+    monkeypatch.setattr(um.time, "monotonic", lambda: now_ns[0] / 1e9)
+    monkeypatch.setattr(
+        um.time, "sleep",
+        lambda seconds: now_ns.__setitem__(
+            0, now_ns[0] + int(round(seconds * 1_000_000_000))))
+    monkeypatch.setattr(um.pc, "update_ready_signal_time_ns", signal_time)
+    monkeypatch.setattr(um, "_log_path", lambda: tmp_path / "updater.log")
+    proc = FakeProc(rc=None)
+
+    result = um._launch_confirmed(proc, "1" * 32)
+
+    assert result is None
+    assert proc.terminated is False
+    assert reads[0] == 2
 
 
 def test_a_surviving_boot_that_never_confirms_readiness_rolls_back(staged):
