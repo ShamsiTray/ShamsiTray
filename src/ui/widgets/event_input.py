@@ -60,7 +60,7 @@ from utils.event_io import (RECURRENCE_MONTHLY, RECURRENCE_NONE, RECURRENCE_YEAR
                             REMINDER_DAILY_FIELD, REMINDER_MAX_DAYS_BEFORE,
                             make_event_key, normalize_reminder,
                             recurrence_of_key)
-from utils.ui_helpers import (DigitsFirstCombo, FittingCombo,
+from utils.ui_helpers import (DigitsFirstCombo, FittingCombo, KEYBOARD_FOCUS_PROPERTY,
                               KeyboardFocusRingMixin,
                               YearRangeValidationMixin,
                               accent_button_stylesheet, center_combo_items,
@@ -1494,6 +1494,7 @@ class EventInputWidget(QWidget):
             # fill. A mouse «بازگشت» never held the save's focus, so the
             # cancel button keeps the click's own focus there.
             save_had_focus = self.save_button.hasFocus()
+            self._drop_pointer_focus(self._reminder_scroll)
             self._reminder_stack.setCurrentWidget(self._reminder_home_page)
             # The buttons return to the event page's work, and the save
             # rule is re-derived from the event state the home page shows.
@@ -2315,6 +2316,30 @@ class EventInputWidget(QWidget):
             self._past_gate_snapshot = None
             self._apply_past_gate(reminder_checked=reminder_checked, disabled=False)
 
+    def _drop_pointer_focus(self, container) -> None:
+        """Drop pointer-driven focus inside a surface about to leave.
+
+        Hiding or disabling the focused child makes Qt advance to the next
+        widget in the tab chain with a Tab reason, which arms that
+        control's keyboard ring after a pointer action. A pointer-driven
+        focus is cleared first; a keyboard-driven one keeps Qt's advance,
+        so Tab continuity and its ring stay.
+        """
+        focus = self.focusWidget()
+        if focus is None:
+            return
+        if focus is not container and not container.isAncestorOf(focus):
+            return
+        if focus.property(KEYBOARD_FOCUS_PROPERTY):
+            return
+        focus.clearFocus()
+
+    def _set_box_enabled(self, widget, enabled: bool) -> None:
+        """Disable a box without arming a pointer user's neighbour ring"""
+        if not enabled:
+            self._drop_pointer_focus(widget)
+        widget.setEnabled(enabled)
+
     def _apply_past_gate(self, reminder_checked: bool, disabled: bool) -> None:
         """Write the past-date verdict onto the reminder box.
 
@@ -2324,7 +2349,7 @@ class EventInputWidget(QWidget):
         answers for both gates that can take its tick down."""
         self._past_gate_busy = True
         try:
-            self.reminder_checkbox.setEnabled(not disabled)
+            self._set_box_enabled(self.reminder_checkbox, not disabled)
             self.reminder_checkbox.update_visuals()
             self.reminder_checkbox.setChecked(reminder_checked)
         finally:
@@ -2382,7 +2407,7 @@ class EventInputWidget(QWidget):
             return
         self._auto_delete_busy = True
         try:
-            checkbox.setEnabled(enabled)
+            self._set_box_enabled(checkbox, enabled)
             checkbox.setChecked(checked)
         finally:
             self._auto_delete_busy = False
@@ -2415,7 +2440,8 @@ class EventInputWidget(QWidget):
         dead = self._reminder_dead(occurrence)
         # The checkbox draws itself, so the grey-out needs an explicit
         # restyle - the auto-delete checkbox's same dance.
-        self.reminder_checkbox.setEnabled(
+        self._set_box_enabled(
+            self.reminder_checkbox,
             not dead or self.reminder_checkbox.isChecked())
         self.reminder_checkbox.update_visuals()
         if occurrence is not None:
@@ -2468,6 +2494,8 @@ class EventInputWidget(QWidget):
             # hide, the same verdict a recurrence flip gives auto-delete.
             daily.checkbox.setChecked(False)
         daily.setVisible(alive and lead is not None and lead >= 1)
+        if not daily.isVisible():
+            self._drop_pointer_focus(daily)
         # The span line rides the live lead («از ۲ روز قبل تا روز رویداد»),
         # hidden whenever the lead denies it a span.
         daily.set_span(lead)

@@ -6321,3 +6321,213 @@ def test_the_late_reminder_verdict_reads_the_day_from_the_editor_clock(
     QApplication.processEvents()
     assert editor._reminder_late() is False
     assert editor.save_button.isEnabled()
+
+
+# --- pointer-driven focus leaves without arming a neighbour's ring -------------
+
+def _activate_for_focus(widget):
+    widget.show()
+    widget.activateWindow()
+    QApplication.processEvents()
+    if (QApplication.platformName() == "offscreen"
+            and QApplication.activeWindow() is not widget.window()):
+        QApplication.setActiveWindow(widget.window())
+    QApplication.processEvents()
+
+
+def _visible_ringed_controls(widget):
+    return [child for child in widget.findChildren(QWidget)
+            if child.isVisible()
+            and child.property("keyboardFocused") is True]
+
+
+def _shown_stepper_picker(qtbot):
+    picker = LeadChipPicker()
+    qtbot.addWidget(picker)
+    picker.resize(300, picker.sizeHint().height())
+    picker.show()
+    _activate_for_focus(picker)
+    picker.set_value(1)
+    picker._open_stepper()
+    QApplication.processEvents()
+    return picker
+
+
+def test_pointer_minus_at_the_floor_rings_nothing(qtbot):
+    """Disabling the focused minus at the floor must not arm the box's ring.
+
+    A pointer press clears the button's keyboard verdict before the step
+    disables it; Qt's own Tab walk from the disabled button would otherwise
+    ring the value box after a click the pointer never meant as keyboard
+    focus.
+    """
+    picker = _shown_stepper_picker(qtbot)
+    minus = picker._minus_button
+    QTest.mouseClick(minus, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert picker.value() == 0
+    assert not minus.isEnabled()
+    assert picker.focusWidget() is None
+    assert picker._value_edit.hasFocus() is False
+    assert _visible_ringed_controls(picker) == []
+
+
+def test_keyboard_minus_at_the_floor_rings_the_next_step_control(qtbot):
+    """The keyboard walk keeps its ring and its Tab chain: a keyboard-held
+    minus at the floor advances onto the value box with the ring armed."""
+    picker = _shown_stepper_picker(qtbot)
+    minus = picker._minus_button
+    minus.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    assert minus.property("keyboardFocused") is True
+    QTest.keyClick(minus, Qt.Key.Key_Space)
+    QApplication.processEvents()
+    assert picker.value() == 0
+    assert not minus.isEnabled()
+    assert picker.focusWidget() is picker._value_edit
+    assert picker._value_edit.property("keyboardFocused") is True
+
+
+def test_pointer_checkbox_disabled_at_midnight_rings_nothing(qtbot, monkeypatch):
+    """Crossing midnight under a pointer-clicked reminder tick disables the
+    box; it must not pass Qt's Tab walk onto a ringed neighbour."""
+    today = jdatetime.date(1404, 7, 18)
+    _freeze_editor_clock(monkeypatch, datetime.datetime(2025, 10, 10, 23, 59),
+                         today=today)
+    editor = _make_editor(qtbot)
+    _activate_for_focus(editor)
+    editor.set_data("متن", RECURRENCE_NONE, False, anchor=today)
+    QApplication.processEvents()
+    checkbox = editor.reminder_checkbox
+    QTest.mouseClick(checkbox, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert checkbox.isChecked()
+    assert editor.focusWidget() is checkbox
+    assert checkbox.property("keyboardFocused") is not True
+
+    _freeze_editor_clock(monkeypatch, datetime.datetime(2025, 10, 11, 0, 0),
+                         today=today + jdatetime.timedelta(days=1))
+    editor._update_reminder_hint()
+    QApplication.processEvents()
+    assert not checkbox.isChecked()
+    assert not checkbox.isEnabled()
+    assert editor.focusWidget() is None
+    assert _visible_ringed_controls(editor) == []
+
+
+def test_keyboard_checkbox_disabled_at_midnight_keeps_its_tab_ring(
+        qtbot, monkeypatch):
+    """The keyboard half of the same midnight disable still advances with a
+    ring: only pointer-driven focus is dropped."""
+    today = jdatetime.date(1404, 7, 18)
+    _freeze_editor_clock(monkeypatch, datetime.datetime(2025, 10, 10, 23, 59),
+                         today=today)
+    editor = _make_editor(qtbot)
+    _activate_for_focus(editor)
+    editor.set_data("متن", RECURRENCE_NONE, False, anchor=today)
+    QApplication.processEvents()
+    checkbox = editor.reminder_checkbox
+    checkbox.setChecked(True)
+    checkbox.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    assert checkbox.property("keyboardFocused") is True
+
+    _freeze_editor_clock(monkeypatch, datetime.datetime(2025, 10, 11, 0, 0),
+                         today=today + jdatetime.timedelta(days=1))
+    editor._update_reminder_hint()
+    QApplication.processEvents()
+    assert not checkbox.isEnabled()
+    focused = editor.focusWidget()
+    assert focused is not None and focused.isVisible()
+    assert focused.property("keyboardFocused") is True
+
+
+def test_pointer_auto_delete_box_disabled_at_midnight_rings_nothing(
+        qtbot, monkeypatch):
+    """The auto-delete box crosses the same midnight gate; a pointer-focused
+    box must clear without ringing the next control."""
+    today = jdatetime.date(1404, 7, 18)
+    _freeze_editor_clock(monkeypatch, datetime.datetime(2025, 10, 10, 23, 59),
+                         today=today)
+    editor = _make_editor(qtbot)
+    _activate_for_focus(editor)
+    editor.set_data("متن", RECURRENCE_NONE, False, anchor=today)
+    QApplication.processEvents()
+    checkbox = editor.remove_after_finish_checkbox
+    QTest.mouseClick(checkbox, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert checkbox.isChecked()
+    assert editor.focusWidget() is checkbox
+    assert checkbox.property("keyboardFocused") is not True
+
+    _freeze_editor_clock(monkeypatch, datetime.datetime(2025, 10, 11, 0, 0),
+                         today=today + jdatetime.timedelta(days=1))
+    editor._update_reminder_hint()
+    QApplication.processEvents()
+    assert not checkbox.isChecked()
+    assert not checkbox.isEnabled()
+    assert editor.focusWidget() is None
+    assert _visible_ringed_controls(editor) == []
+
+
+def test_pointer_sub_page_chip_returned_home_at_midnight_rings_nothing(
+        qtbot, monkeypatch):
+    """A pointer-focused sub-page chip is dropped when midnight closes the
+    page, instead of letting the page swap arm a ringed home-page control."""
+    today = jdatetime.date(1404, 7, 18)
+    _freeze_editor_clock(monkeypatch, datetime.datetime(2025, 10, 10, 23, 59),
+                         today=today)
+    editor = _make_editor(qtbot)
+    _activate_for_focus(editor)
+    editor.set_data("متن", RECURRENCE_NONE, False, anchor=today,
+                    reminder={"days_before": 2, "time": "10:00"})
+    QApplication.processEvents()
+    QTest.mouseClick(editor._reminder_pill, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert editor._reminder_stack.currentWidget() is editor._reminder_scroll
+    chip = editor.lead_picker._custom_chip
+    QTest.mouseClick(chip, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert editor.focusWidget() is chip
+    assert chip.property("keyboardFocused") is not True
+
+    _freeze_editor_clock(monkeypatch, datetime.datetime(2025, 10, 11, 0, 0),
+                         today=today + jdatetime.timedelta(days=1))
+    editor._update_reminder_hint()
+    QApplication.processEvents()
+    assert (editor._reminder_stack.currentWidget()
+            is editor._reminder_home_page)
+    assert editor.focusWidget() is None
+    assert _visible_ringed_controls(editor) == []
+
+
+def test_pointer_daily_box_hidden_at_midnight_rings_nothing(qtbot, monkeypatch):
+    """The «هر روز» row hides when the event day becomes past; a pointer-held
+    daily switch is cleared before the hide instead of arming a neighbour."""
+    today = jdatetime.date(1404, 7, 18)
+    _freeze_editor_clock(monkeypatch, datetime.datetime(2025, 10, 10, 23, 59),
+                         today=today)
+    editor = _make_editor(qtbot)
+    _activate_for_focus(editor)
+    editor.set_data("متن", RECURRENCE_NONE, False, anchor=today,
+                    reminder={"days_before": 2, "time": "10:00"})
+    QApplication.processEvents()
+    QTest.mouseClick(editor._reminder_pill, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert editor._reminder_stack.currentWidget() is editor._reminder_scroll
+    assert editor.daily_row.isVisible()
+    daily = editor.daily_checkbox
+    QTest.mouseClick(daily, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert editor.focusWidget() is daily
+    assert daily.property("keyboardFocused") is not True
+
+    _freeze_editor_clock(monkeypatch, datetime.datetime(2025, 10, 11, 0, 0),
+                         today=today + jdatetime.timedelta(days=1))
+    editor._update_reminder_hint()
+    QApplication.processEvents()
+    assert (editor._reminder_stack.currentWidget()
+            is editor._reminder_home_page)
+    assert editor.daily_row.isHidden()
+    assert editor.focusWidget() is None
+    assert _visible_ringed_controls(editor) == []
