@@ -353,7 +353,10 @@ def dispose_tray_controllers(monkeypatch):
                          "reminder_card"):
                 window = getattr(icon, name, None)
                 if window is not None and hasattr(window, "deleteLater"):
-                    window.deleteLater()
+                    try:
+                        window.deleteLater()
+                    except RuntimeError:
+                        pass  # this window's C++ side is already gone
         except RuntimeError:
             pass  # this controller's C++ side is already gone
     # Land every deferred delete inside THIS teardown: a delete still pending
