@@ -412,8 +412,10 @@ class SystemTrayIcon(QSystemTrayIcon):
         # --- reminders --------------------------------------------------------------
         # Warm the reminder ping's registry plan and wav samples now, so the
         # first card's sound starts without a cold registry or disk read on
-        # the path that surfaces it.
-        prewarm_reminder_sound()
+        # the path that surfaces it. The prewarm runs off the GUI thread; a
+        # disabled sound setting skips it entirely.
+        if self._reminder_sound_enabled():
+            prewarm_reminder_sound()
         # The born-ack snapshot starts None and the store hook ignores reminder
         # work while it is None, so the seed below (after the startup cleanup
         # that opened __init__) anchors the diff on the settled store and the
@@ -2380,10 +2382,15 @@ class SystemTrayIcon(QSystemTrayIcon):
 
         Several fresh rows in one round still cost one ping - the card
         already lists them all. The setting is the only off switch, so the
-        check lives here where the play decision is made."""
+        check lives here where the play decision is made. A dispatch failure
+        is logged and swallowed so the card's show, position and raise still
+        run in the same round."""
         if not self._reminder_sound_enabled():
             return
-        play_reminder_sound()
+        try:
+            play_reminder_sound()
+        except Exception as exc:
+            logger.debug("Reminder sound dispatch failed: %s", exc)
 
     def _reminder_sound_enabled(self) -> bool:
         """The Reminders/SoundEnabled preference; default ON when never set."""
@@ -2602,6 +2609,8 @@ class SystemTrayIcon(QSystemTrayIcon):
     def _toggle_reminder_sound(self, checked: bool):
         self.settings.setValue(APP_CONFIG.REMINDERS_SOUND_ENABLED_SETTING_KEY, checked)
         logger.info(f"Reminder sound {'enabled' if checked else 'disabled'}.")
+        if checked:
+            prewarm_reminder_sound()
 
     def on_tray_icon_activated(self, reason):
         if reason == QSystemTrayIcon.ActivationReason.Trigger:

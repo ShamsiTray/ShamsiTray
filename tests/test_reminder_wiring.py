@@ -1867,9 +1867,51 @@ def test_boot_prewarms_the_reminder_sound(make_tray, monkeypatch):
     assert calls == [1]
 
 
+def test_boot_skips_the_reminder_sound_prewarm_when_it_is_disabled(
+        make_tray, monkeypatch):
+    """A muted reminder never warms audio the user turned off."""
+    import core.app_controller as controller
+    from utils.json_settings import JsonSettings
+
+    calls = []
+    monkeypatch.setattr(controller, "prewarm_reminder_sound",
+                        lambda: calls.append(1))
+    settings = JsonSettings(APP_CONFIG.SETTINGS_FILE_PATH)
+    settings.setValue(APP_CONFIG.REMINDERS_SOUND_ENABLED_SETTING_KEY, False)
+    make_tray()
+    assert calls == []
+
+
+def test_enabling_the_reminder_sound_prewarms_it(make_tray, monkeypatch):
+    import core.app_controller as controller
+
+    calls = []
+    monkeypatch.setattr(controller, "prewarm_reminder_sound",
+                        lambda: calls.append(1))
+    icon = make_tray()
+    assert calls == [1]
+    icon._toggle_reminder_sound(False)
+    assert calls == [1]
+    icon._toggle_reminder_sound(True)
+    assert calls == [1, 1]
+
+
 def test_a_newly_surfaced_card_pings_once_before_it_is_shown(due_tray, monkeypatch):
-    """The ping dispatches first so async playback overlaps the card's
-    show/position work: the round's order pinned."""
+    """The card is still hidden while the ping dispatches; it shows only
+    after, so async playback overlaps the surface work."""
+    ping_card_visible = []
+
+    def ping():
+        card = due_tray.reminder_card
+        ping_card_visible.append(None if card is None else card.isVisible())
+
+    monkeypatch.setattr("core.app_controller.play_reminder_sound", ping)
+    due_tray._on_reminder_startup_check()
+    assert ping_card_visible == [False]
+    assert due_tray.reminder_card.isVisible()
+
+
+def test_a_newly_surfaced_card_pings_before_it_is_positioned(due_tray, monkeypatch):
     order = []
     real_position = due_tray._position_reminder_card
     monkeypatch.setattr(due_tray, "_position_reminder_card",
@@ -1879,6 +1921,37 @@ def test_a_newly_surfaced_card_pings_once_before_it_is_shown(due_tray, monkeypat
     due_tray._on_reminder_startup_check()
     assert order == ["ping", "position"]
     assert due_tray.reminder_card.isVisible()
+
+
+def test_a_failed_ping_still_shows_positions_and_raises_the_card(
+        due_tray, monkeypatch):
+    """A dispatch failure is logged and swallowed: the card's show, position
+    and raise still run in the same round."""
+    order = []
+
+    def ping():
+        order.append("ping")
+        raise RuntimeError("no audio device")
+
+    monkeypatch.setattr("core.app_controller.play_reminder_sound", ping)
+    real_show = ReminderCard.show
+    real_raise = ReminderCard.raise_
+    monkeypatch.setattr(
+        ReminderCard, "show",
+        lambda self: (order.append("show"), real_show(self)))
+    monkeypatch.setattr(
+        ReminderCard, "raise_",
+        lambda self: (order.append("raise"), real_raise(self)))
+    monkeypatch.setattr(
+        due_tray, "_position_reminder_card",
+        lambda: order.append("position"))
+    with _reminder_log() as capture:
+        due_tray._on_reminder_startup_check()
+    assert order == ["ping", "show", "position", "raise"]
+    assert due_tray.reminder_card.isVisible()
+    assert due_tray.reminder_card.row_count() == 1
+    assert any("Reminder sound dispatch failed: no audio device" in line
+               for line in capture.lines)
 
 
 def test_several_fresh_rows_still_cost_one_ping(make_tray, monkeypatch):
