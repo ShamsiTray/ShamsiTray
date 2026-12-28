@@ -1687,7 +1687,7 @@ def test_main_keeps_quiet_when_only_the_spelling_of_the_version_moved(
     """A tag spells ``1.4.0`` where an exe resource spells ``1.4.0.0``: the
     same release under two spellings is not a change, and announcing one would
     tell the user their app just updated when nothing happened."""
-    _store_last_run_version(tmp_path, "1.4.0.0")
+    _store_last_run_version(tmp_path, APP_CONFIG.APP_VERSION + ".0")
 
     with pytest.raises(SystemExit):
         main_module.main()
