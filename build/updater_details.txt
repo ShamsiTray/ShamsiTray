@@ -5,8 +5,8 @@
 # strings are checked against src/config.py's APP_VERSION by build/check_versions.py.
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 4, 0, 0),
-    prodvers=(1, 4, 0, 0),
+    filevers=(1, 4, 1, 0),
+    prodvers=(1, 4, 1, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x4,
@@ -21,11 +21,11 @@ VSVersionInfo(
         [
           StringStruct('CompanyName', 'ShamsiTray'),
           StringStruct('FileDescription', 'ShamsiTray Updater'),
-          StringStruct('FileVersion', '1.4.0.0'),
+          StringStruct('FileVersion', '1.4.1.0'),
           StringStruct('LegalCopyright', 'Copyright © 2025 - ShamsiTray'),
           StringStruct('OriginalFilename', 'updater.exe'),
           StringStruct('ProductName', 'ShamsiTray'),
-          StringStruct('ProductVersion', '1.4.0.0'),
+          StringStruct('ProductVersion', '1.4.1.0'),
         ]
       )
     ]),

@@ -16,12 +16,12 @@ ShamsiTray یک برنامه تقویم شمسی (جلالی) سبک برای و
 
 ###
 
-<a href="https://github.com/ShamsiTray/ShamsiTray/releases/download/v1.4.0/ShamsiTraySetup-1.4.0.exe">
+<a href="https://github.com/ShamsiTray/ShamsiTray/releases/download/v1.4.1/ShamsiTraySetup-1.4.1.exe">
   <img src="https://github.com/user-attachments/assets/8a5171ce-1848-4399-a207-2e53b7478cf1" width="130" />
 </a>
 <br>
 
-[![فقط برای ویندوز](https://persian-badge.vercel.app/api/badge/%D9%81%D9%82%D8%B7%20%D8%A8%D8%B1%D8%A7%DB%8C%20%D9%88%DB%8C%D9%86%D8%AF%D9%88%D8%B2-0078D6?logo=windows11&logoColor=white)](#) [![پرتابل](https://persian-badge.vercel.app/api/badge/%D9%BE%D8%B1%D8%AA%D8%A7%D8%A8%D9%84-3979B8?logo=flatpak&logoColor=white)](https://github.com/ShamsiTray/ShamsiTray/releases/download/v1.4.0/ShamsiTrayPortable-1.4.0.zip) [![دانلود ها](https://persian-badge.vercel.app/api/github/downloads/ShamsiTray/ShamsiTray/total?style=flat&logo=github&logoColor=White&label=%D8%AF%D8%A7%D9%86%D9%84%D9%88%D8%AF%20%D9%87%D8%A7&labelColor=27303D&color=131921)](#)
+[![فقط برای ویندوز](https://persian-badge.vercel.app/api/badge/%D9%81%D9%82%D8%B7%20%D8%A8%D8%B1%D8%A7%DB%8C%20%D9%88%DB%8C%D9%86%D8%AF%D9%88%D8%B2-0078D6?logo=windows11&logoColor=white)](#) [![پرتابل](https://persian-badge.vercel.app/api/badge/%D9%BE%D8%B1%D8%AA%D8%A7%D8%A8%D9%84-3979B8?logo=flatpak&logoColor=white)](https://github.com/ShamsiTray/ShamsiTray/releases/download/v1.4.1/ShamsiTrayPortable-1.4.1.zip) [![دانلود ها](https://persian-badge.vercel.app/api/github/downloads/ShamsiTray/ShamsiTray/total?style=flat&logo=github&logoColor=White&label=%D8%AF%D8%A7%D9%86%D9%84%D9%88%D8%AF%20%D9%87%D8%A7&labelColor=27303D&color=131921)](#)
 </div>
 
 <blockquote dir="rtl">
