@@ -5,13 +5,13 @@
   "assets": [
     {
       "name": "ShamsiTrayPortable-1.4.0.zip",
-      "size": 52167748,
-      "sha256": "5f247c2f9329d84cac9f723e001db0b2795cf565bd42c8df342ef2251716f785"
+      "size": 52165270,
+      "sha256": "62a3ef9766302b20a2da5c74fc115fc73bd889c9e6ec43a7f3b5a27998ae192f"
     },
     {
       "name": "ShamsiTraySetup-1.4.0.exe",
-      "size": 30793648,
-      "sha256": "846526c481393759cd4906a1a3f17d6c69a31065403a4b9960ed690abf4fc9f6"
+      "size": 30804050,
+      "sha256": "0db3b57ebc6380732f104a6ae6ec3c59de6876af3f110e0242a8e2692697186e"
     }
   ]
 }
