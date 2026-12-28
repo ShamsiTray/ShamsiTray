@@ -71,8 +71,9 @@ CloseApplications=yes
 RestartApplications=no
 ; The stock install-scope dialog is the one ask a standard (non-admin) account
 ; can pass through. It implies the /ALLUSERS-/CURRENTUSER switches, so silent
-; runs keep picking a scope explicitly, and an existing install is detected
-; rather than re-asked (UsePreviousPrivileges).
+; runs keep picking a scope explicitly. UsePreviousPrivileges keeps a fresh ask
+; for a clean install only: an existing registered install keeps its scope.
+UsePreviousPrivileges=yes
 PrivilegesRequiredOverridesAllowed=dialog
 
 [Languages]
@@ -211,7 +212,12 @@ begin
     KillRule := '; foreach ($x in $a) { try { $x.Kill() } catch { } }'
   else
     KillRule := '';
-  Spawned := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+  // Inno 7 no longer rewrites a 32-bit Setup's {sys} child path to the native
+  // System32 directory the way Inno 6's Exec did. The WOW64 PowerShell behind
+  // {sys} cannot read the image path of this 64-bit tray, so it sees no match
+  // and every close path silently skips the kill. {sysnative} names the 64-bit
+  // PowerShell; ArchitecturesAllowed=x64compatible guarantees it exists.
+  Spawned := Exec(ExpandConstant('{sysnative}\WindowsPowerShell\v1.0\powershell.exe'),
     '-NoProfile -NonInteractive -Command "& { $a = @(Get-Process -Name ' +
     '''{#MyAppName}'' -ErrorAction SilentlyContinue | Where-Object { ' +
     '$_.Path -eq ' + Literal + ' })' + KillRule +

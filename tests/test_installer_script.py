@@ -85,7 +85,19 @@ def test_install_delete_never_targets_the_install_directory():
 def test_minimum_windows_is_1809_and_scope_dialog_is_allowed():
     lines = _logical_lines(_script_text())
     assert "MinVersion=10.0.17763" in lines
+    assert "UsePreviousPrivileges=yes" in lines
     assert "PrivilegesRequiredOverridesAllowed=dialog" in lines
+
+
+def test_process_probe_uses_native_powershell():
+    """Inno 7's {sys} is WOW64 PowerShell, blind to the 64-bit tray's path.
+
+    Inno 6's Exec rewrote {sys} to Sysnative for a 32-bit Setup; Inno 7 does
+    not, so AppProcessProbe must name the native System32 directory itself.
+    """
+    text = _script_text()
+    assert "'{sysnative}\\WindowsPowerShell\\v1.0\\powershell.exe'" in text
+    assert "'{sys}\\WindowsPowerShell\\v1.0\\powershell.exe'" not in text
 
 
 def test_portable_flag_guard_is_a_compile_time_error():
