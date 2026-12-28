@@ -108,8 +108,22 @@ jobs:
       - name: Package the portable bundle
         run: python build/package_portable.py
 
+      # Current stable Inno Setup (7.1.1 x64). Chocolatey's innosetup package
+      # still resolves to the old 6.7.1 line, so install the official build.
       - name: Install Inno Setup
-        run: choco install innosetup --no-progress -y
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'innosetup-7.1.1-x64.exe'
+          Invoke-WebRequest -Uri 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' -OutFile $installer
+          $proc = Start-Process -FilePath $installer -Wait -PassThru -ArgumentList @(
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-')
+          if ($proc.ExitCode -ne 0) {
+            throw "Inno Setup installer exited $($proc.ExitCode)"
+          }
+          $iscc = Join-Path ${env:ProgramFiles} 'Inno Setup 7\ISCC.exe'
+          if (-not (Test-Path $iscc)) { throw "Inno Setup 7 was not installed at $iscc" }
+          & $iscc --version
 
       # The installer packages the same folder, through the same gates, then
       # ISCC. The compile-time purity check refuses a marked folder.

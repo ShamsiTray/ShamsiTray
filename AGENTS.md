@@ -251,9 +251,8 @@ only when intentionally exercising the real Windows registry.
   `--self-check`, stages a copy with `portable.flag` and the bundle manifest,
   and writes `output\ShamsiTrayPortable-X.Y.Z.zip` plus its sha256.
 - `python build/build_installer.py` syncs and gates the same tree, then runs
-  Inno Setup (ISCC) to produce `output\ShamsiTraySetup-X.Y.Z.exe`;
-  `build/setup_icon.py` stamps the Setup icon afterward. `--check-only` runs
-  the gates without building.
+  Inno Setup (ISCC) to produce `output\ShamsiTraySetup-X.Y.Z.exe`. `--check-only`
+  runs the gates without building.
 - Keep `portable.flag` out of `output\ShamsiTray` for installer builds
   (`build/SetupScript.iss` has a compile-time `#error` backstop). `output/` and
   installers are never committed.

@@ -111,6 +111,11 @@ def test_windows_workflow_runs_every_gate_before_packaging():
     # the runner: the portable bundle and the installed flavor.
     assert text.count("ArgumentList '--self-check'") == 2
     assert "portable.flag" in text
+    # The installer build uses current stable Inno Setup 7, not Chocolatey's
+    # older 6.7.1 package.
+    assert "choco install innosetup" not in text
+    assert "innosetup-7.1.1-x64.exe" in text
+    assert "Inno Setup 7\\ISCC.exe" in text
 
 
 def test_release_workflow_publishes_only_from_tags_and_feeds_after_publishing():
