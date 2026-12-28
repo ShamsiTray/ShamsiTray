@@ -1893,6 +1893,48 @@ def test_a_watch_wav_edit_invalidates_prepared_samples(
     assert prepared == [(caller, second_payload)]
 
 
+def test_the_prepared_watch_is_created_and_waited_on_by_the_same_live_thread(
+        monkeypatch, tmp_path):
+    """Windows signals change notifications when their creating thread exits.
+
+    The watcher handles must be built on the long-lived watcher thread itself,
+    not on the prewarm worker that returns right after publishing."""
+    wav = tmp_path / "ping.wav"
+    wav.write_bytes(_pcm_wav())
+    _assigned(str(wav))
+    monkeypatch.setattr(ns, "_winmm_play", lambda data, flags: True)
+    entered = threading.Event()
+    seen = {}
+    real_wait = _FakeSoundWatch.wait
+
+    class _ThreadCheckWatch(_FakeSoundWatch):
+        def __init__(self, wav_path):
+            super().__init__(wav_path)
+            self.created_ident = threading.get_ident()
+
+        def wait(self):
+            seen["created"] = self.created_ident
+            seen["waited"] = threading.get_ident()
+            seen["thread"] = threading.current_thread()
+            entered.set()
+            return real_wait(self)
+
+    monkeypatch.setattr(ns, "_CREATE_SOUND_WATCH", _ThreadCheckWatch)
+    worker = ns.prewarm_reminder_sound(exists=lambda path: True)
+    assert worker is not None
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert entered.wait(5), "the watcher never started waiting"
+    watch = _FakeSoundWatch.instances[-1]
+    assert seen["created"] == seen["waited"]
+    assert seen["created"] != worker.ident
+    assert seen["thread"].is_alive()
+    published = ns._PREPARED
+    time.sleep(0.1)
+    assert _FakeSoundWatch.instances == [watch]
+    assert ns._PREPARED is published
+
+
 def test_a_prewarm_read_failure_releases_its_watch(
         monkeypatch, captured, tmp_path):
     wav = tmp_path / "ping.wav"
