@@ -15,7 +15,7 @@ falls back to GitHub's generated notes. Keep the heading shape:
     ## [X.Y.Z] - YYYY-MM-DD
 -->
 
-## [Unreleased]
+## [1.4.0] - 2026-12-28
 
 ### Added
 
@@ -105,7 +105,7 @@ Previous builds of this app were never released on GitHub or public for that mat
 
 I hope you enjoy the app and that it proves useful!
 
-[Unreleased]: https://github.com/ShamsiTray/ShamsiTray/compare/v1.3.1...HEAD
+[1.4.0]: https://github.com/ShamsiTray/ShamsiTray/compare/v1.3.1...v1.4.0
 [1.3.1]: https://github.com/ShamsiTray/ShamsiTray/compare/v1.3...v1.3.1
 [1.3]: https://github.com/ShamsiTray/ShamsiTray/compare/v1.2...v1.3
 [1.2]: https://github.com/ShamsiTray/ShamsiTray/releases/tag/v1.2

@@ -15,12 +15,12 @@
 ShamsiTray is a lightweight Persian (Jalali/Shamsi) calendar app for Windows that displays the current day of the month in the system tray as an icon. It provides an intuitive calendar popup, a date conversion tool, holiday tracking, and the ability to add user events to dates.
 
 ### 
-<a href="https://github.com/ShamsiTray/ShamsiTray/releases/latest">
+<a href="https://github.com/ShamsiTray/ShamsiTray/releases/download/v1.4.0/ShamsiTraySetup-1.4.0.exe">
   <img src="https://img.shields.io/badge/Download-Green?style=flat" width="150" />
 </a>
 <br>
 
-[![Windows Only](https://custom-icon-badges.demolab.com/badge/Windows%20Only-0078D6?logo=windows11&logoColor=white)](#) [![Portable](https://custom-icon-badges.demolab.com/badge/-Portable-3979B8?style=flat&logo=package&logoColor=white)](https://github.com/ShamsiTray/ShamsiTray/releases/latest) [![Downloads](https://img.shields.io/github/downloads/ShamsiTray/ShamsiTray/total?style=flat&logo=github&label=Downloads&labelColor=27303D&color=0D1117)](#)
+[![Windows Only](https://custom-icon-badges.demolab.com/badge/Windows%20Only-0078D6?logo=windows11&logoColor=white)](#) [![Portable](https://custom-icon-badges.demolab.com/badge/-Portable-3979B8?style=flat&logo=package&logoColor=white)](https://github.com/ShamsiTray/ShamsiTray/releases/download/v1.4.0/ShamsiTrayPortable-1.4.0.zip) [![Downloads](https://img.shields.io/github/downloads/ShamsiTray/ShamsiTray/total?style=flat&logo=github&label=Downloads&labelColor=27303D&color=0D1117)](#)
 
 </div>
 
