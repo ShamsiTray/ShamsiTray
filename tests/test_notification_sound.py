@@ -1935,6 +1935,38 @@ def test_the_prepared_watch_is_created_and_waited_on_by_the_same_live_thread(
     assert ns._PREPARED is published
 
 
+def test_the_watch_stop_signal_holds_the_lock_against_handle_release():
+    """A concurrent release must not close and reuse the stop handle while
+    close() is signaling it."""
+    watch = object.__new__(ns._WindowsSoundWatch)
+    watch._lock = threading.Lock()
+    watch._closed = False
+    watch._released = False
+    watch._stop_event = 111
+    watch._reg_key = None
+    watch._reg_event = None
+    watch._file_handle = None
+    watch._handles = [111]
+    signals = []
+
+    class _Kernel:
+        def SetEvent(self, handle):
+            lock_held = not watch._lock.acquire(blocking=False)
+            if not lock_held:
+                watch._lock.release()
+            signals.append((handle, lock_held))
+            return True
+
+        def CloseHandle(self, handle):
+            return True
+
+    watch._kernel = _Kernel()
+    watch._advapi = SimpleNamespace(RegCloseKey=lambda key: 0)
+    watch.close()
+    assert signals == [(111, True)]
+    watch.release()
+
+
 def test_a_prewarm_read_failure_releases_its_watch(
         monkeypatch, captured, tmp_path):
     wav = tmp_path / "ping.wav"

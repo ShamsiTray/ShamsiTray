@@ -339,11 +339,11 @@ class _WindowsSoundWatch:
         with self._lock:
             self._closed = True
             stop = self._stop_event
-        if stop is not None:
-            try:
-                self._kernel.SetEvent(stop)
-            except Exception:
-                pass
+            if stop is not None:
+                try:
+                    self._kernel.SetEvent(stop)
+                except Exception:
+                    pass
 
     def release(self) -> None:
         self._release_handles()
