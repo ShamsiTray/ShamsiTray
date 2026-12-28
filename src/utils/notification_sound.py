@@ -399,8 +399,128 @@ def _stop_prepared_watch():
     return thread
 
 
+class _PreparedWatch:
+    """One prepared-sound watch and the thread that owns and waits on it.
+
+    Windows signals the change notification handles opened by a thread when
+    that thread exits. Creating them on the short-lived prewarm worker would
+    invalidate every preparation as soon as the worker finished, respawning
+    prewarm forever. The watch is built and waited on here, on the same
+    long-lived watcher thread, while prewarm waits for it to be ready before
+    taking its wav snapshot."""
+
+    def __init__(self, target: str):
+        self._target = target
+        self._ready = threading.Event()
+        self._proceed = threading.Event()
+        self._cancelled = threading.Event()
+        self._watch = None
+        self._token = None
+        self._probe = None
+        self._play_method = None
+        self._exists = None
+        self._lock = threading.Lock()
+        self.thread = threading.Thread(target=self._run,
+                                       name="reminder-sound-watch",
+                                       daemon=True)
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def wait_ready(self) -> bool:
+        self._ready.wait()
+        with self._lock:
+            return self._watch is not None
+
+    def start_waiting(self, token, probe, play_method, exists) -> None:
+        with self._lock:
+            self._token = token
+            self._probe = probe
+            self._play_method = play_method
+            self._exists = exists
+        self._proceed.set()
+
+    def close(self) -> None:
+        self._cancelled.set()
+        self._proceed.set()
+        with self._lock:
+            watch = self._watch
+        if watch is not None:
+            try:
+                watch.close()
+            except Exception as exc:
+                logger.debug("Reminder sound watch close failed: %s", exc)
+
+    def discard(self) -> None:
+        self.close()
+        if threading.current_thread() is not self.thread:
+            self.thread.join(timeout=5)
+
+    def _run(self) -> None:
+        watch = None
+        try:
+            try:
+                factory = _CREATE_SOUND_WATCH
+                if factory is not None:
+                    watch = factory(self._target)
+            except Exception as exc:
+                logger.debug("Reminder sound watch not created: %s", exc)
+            with self._lock:
+                self._watch = watch
+            self._ready.set()
+            if watch is None:
+                return
+            self._proceed.wait()
+            if self._cancelled.is_set():
+                return
+            changed = watch.wait()
+            if not changed:
+                return
+            if not self._invalidate():
+                return
+            with self._lock:
+                probe = self._probe
+                play_method = self._play_method
+                exists = self._exists
+            try:
+                prewarm_reminder_sound(probe=probe, method=play_method,
+                                       exists=exists)
+            except Exception as exc:
+                logger.debug("Reminder sound re-prewarm skipped: %s", exc)
+        except Exception as exc:
+            self._invalidate()
+            logger.debug("Reminder sound watch failed: %s", exc)
+        finally:
+            self._ready.set()
+            if watch is not None:
+                try:
+                    watch.release()
+                except Exception as exc:
+                    logger.debug("Reminder sound watch release failed: %s", exc)
+
+    def _invalidate(self) -> bool:
+        global _MEMORY_CACHE, _PREPARED, _PREPARED_WATCH
+        global _PREPARED_WATCH_THREAD
+        with _PREWARM_LOCK:
+            if (_PREWARM_TOKEN is not self._token
+                    or _PREPARED_WATCH is not self):
+                return False
+            _PREPARED = None
+            _MEMORY_CACHE = None
+            _PREPARED_WATCH = None
+            _PREPARED_WATCH_THREAD = None
+        return True
+
+
 def _discard_watch(watch) -> None:
     if watch is None:
+        return
+    discard = getattr(watch, "discard", None)
+    if callable(discard):
+        try:
+            discard()
+        except Exception as exc:
+            logger.debug("Reminder sound watch discard failed: %s", exc)
         return
     try:
         watch.close()
@@ -414,80 +534,37 @@ def _discard_watch(watch) -> None:
 
 def _create_prepared_watch(target: str):
     """Open the change watch off the caller thread; None when unavailable."""
-    factory = _CREATE_SOUND_WATCH
-    if factory is None:
+    if _CREATE_SOUND_WATCH is None:
         return None
+    watch = _PreparedWatch(target)
     try:
-        return factory(target)
+        watch.start()
     except Exception as exc:
-        logger.debug("Reminder sound watch not created: %s", exc)
+        logger.debug("Reminder sound watch thread did not start: %s", exc)
         return None
+    if not watch.wait_ready():
+        watch.thread.join(timeout=5)
+        return None
+    return watch
 
 
 def _publish_prepared(token, watch, key, data, target, route, parsed,
                       probe, play_method, exists) -> bool:
     """Publish the cache and prepared plan together, with their watch.
 
-    The watch is already open before the wav snapshot; starting its thread in
+    The watch is already open before the wav snapshot; arming its thread in
     the same token-checked section as the publish keeps a superseded worker
     from installing a watch the current prewarm replaced."""
     global _MEMORY_CACHE, _PREPARED, _PREPARED_WATCH, _PREPARED_WATCH_THREAD
-
-    def run() -> None:
-        global _MEMORY_CACHE, _PREPARED, _PREPARED_WATCH
-        global _PREPARED_WATCH_THREAD
-        try:
-            changed = watch.wait()
-            if not changed:
-                return
-            with _PREWARM_LOCK:
-                if (_PREWARM_TOKEN is not token
-                        or _PREPARED_WATCH is not watch):
-                    return
-                _PREPARED = None
-                _MEMORY_CACHE = None
-                _PREPARED_WATCH = None
-                _PREPARED_WATCH_THREAD = None
-            try:
-                prewarm_reminder_sound(probe=probe, method=play_method,
-                                       exists=exists)
-            except Exception as exc:
-                logger.debug("Reminder sound re-prewarm skipped: %s", exc)
-        except Exception as exc:
-            with _PREWARM_LOCK:
-                if _PREPARED_WATCH is watch:
-                    _PREPARED = None
-                    _MEMORY_CACHE = None
-                    _PREPARED_WATCH = None
-                    _PREPARED_WATCH_THREAD = None
-            logger.debug("Reminder sound watch failed: %s", exc)
-        finally:
-            try:
-                watch.release()
-            except Exception:
-                pass
-
-    try:
-        worker = threading.Thread(target=run, name="reminder-sound-watch",
-                                  daemon=True)
-    except Exception as exc:
-        worker = None
-        logger.debug("Reminder sound watch thread could not be built: %s", exc)
     with _PREWARM_LOCK:
-        if _PREWARM_TOKEN is not token:
-            return False
-        if worker is None:
-            return False
-        try:
-            worker.start()
-        except Exception as exc:
-            logger.debug("Reminder sound watch thread did not start: %s", exc)
+        if _PREWARM_TOKEN is not token or watch is None:
             return False
         _MEMORY_CACHE = (key, data)
         _PREPARED = _WarmedSound(route, target, key, data, parsed)
         previous = _PREPARED_WATCH
         _PREPARED_WATCH = watch
-        _PREPARED_WATCH_THREAD = worker
+        _PREPARED_WATCH_THREAD = watch.thread
+        watch.start_waiting(token, probe, play_method, exists)
     if previous is not None and previous is not watch:
         try:
             previous.close()
